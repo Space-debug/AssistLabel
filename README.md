@@ -196,6 +196,7 @@ assistlabel run -c run.yaml [选项]
 | `--shard-index I --shard-count N` | 多 GPU 分片：仅处理第 I/N 份图像，写入 `out_dir/shards/shard_I`（完成后用 `merge-shards` 合并） |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
+关键元数据（manifest / COCO / journal）默认执行 fsync 落盘；若使用慢速网络盘等可设环境变量 `ASSISTLABEL_FSYNC=0` 关闭以获得更高吞吐（进程崩溃仍可续跑/`verify` 修复，但不保证掉电瞬间的持久性）。
 
 ### 3.2.1 run-batch — 多配置顺序批处理（复用模型）
 

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
 
-from ..io.dataset import atomic_write
+from ..io.dataset import atomic_write, durable_writes_enabled
 
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
@@ -162,7 +162,10 @@ class Manifest:
         # then write the lines out — file I/O stays outside the critical section
         with self._mu:
             lines = [json.dumps(rec, ensure_ascii=False) for rec in self.records.values()]
-        with atomic_write(self.path, prefix=".manifest_", suffix=".tmp") as f:
+        with atomic_write(
+            self.path, prefix=".manifest_", suffix=".tmp",
+            durable=durable_writes_enabled(),
+        ) as f:
             f.write("\n".join(lines) + ("\n" if lines else ""))
         self._last_save = time.monotonic()
 

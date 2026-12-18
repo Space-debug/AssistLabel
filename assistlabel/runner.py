@@ -65,6 +65,7 @@ from .io.annotations import (
     rle_encode,
 )
 from .io.dataset import (
+    durable_writes_enabled,
     file_hash,
     out_paths,
     output_stem,
@@ -1090,6 +1091,7 @@ class _DetectPhase:
         self.phase_failed = 0
         # Append-only journal: one flushed line per image, annotations.json is
         # rebuilt once at the end (full rewrites here were O(N^2) on big datasets).
+        self.durable = durable_writes_enabled()
         self.journal_path = fragment_store_path(coco_path)
         self.fragments, self.stale_fragment_names = _load_ontology_fragments(
             self.journal_path, ontology_hash, drop_stale_ontology,
@@ -1118,7 +1120,9 @@ class _DetectPhase:
                     "ontology_order_hash": self.order_hash,
                 }
                 try:
-                    fragment_store_append(self.journal_path, stored)
+                    fragment_store_append(
+                        self.journal_path, stored, durable=self.durable
+                    )
                 except Exception as exc:  # noqa: BLE001 - disk full, etc.
                     if _is_disk_full_error(exc):
                         raise

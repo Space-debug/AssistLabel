@@ -17,6 +17,7 @@ from __future__ import annotations
 import errno
 import io
 import json
+import os
 import types
 from pathlib import Path
 
@@ -1365,3 +1366,46 @@ def test_depth_phase_halves_runtime_batch_on_oom(tmp_path):
     assert engine.single_calls == 2  # first batch degraded to per-image calls
     assert manifest.is_done(str(images[0]), "depth")
     assert manifest.is_done(str(images[1]), "depth")
+
+
+def test_atomic_write_durable_fsync_and_env_toggle(tmp_path, monkeypatch):
+    from assistlabel.io.dataset import atomic_write, durable_writes_enabled
+
+    calls = []
+    orig_fsync = os.fsync
+
+    def counting_fsync(fd):
+        calls.append(fd)
+        return orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", counting_fsync)
+    p = tmp_path / "x.json"
+    with atomic_write(p, durable=True) as f:
+        f.write("ok")
+    assert p.read_text(encoding="utf-8") == "ok"
+    assert calls  # at least the temp file (and dir on POSIX)
+    calls.clear()
+    with atomic_write(p, durable=False) as f:
+        f.write("ok2")
+    assert calls == []
+
+    monkeypatch.setenv("ASSISTLABEL_FSYNC", "0")
+    assert durable_writes_enabled() is False
+    monkeypatch.setenv("ASSISTLABEL_FSYNC", "1")
+    assert durable_writes_enabled() is True
+
+
+def test_fragment_store_append_durable_fsync(tmp_path, monkeypatch):
+    from assistlabel.io.annotations import fragment_store_append
+
+    calls = []
+    orig_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (calls.append(fd), orig_fsync(fd))[1])
+    p = tmp_path / "annotations.jsonl"
+    fragment_store_append(p, {"image": {"file_name": "a.png"}, "annotations": []})
+    assert calls == []
+    fragment_store_append(
+        p, {"image": {"file_name": "b.png"}, "annotations": []}, durable=True
+    )
+    assert calls
+    assert len(p.read_text(encoding="utf-8").splitlines()) == 2

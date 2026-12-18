@@ -24,6 +24,32 @@ from pathlib import Path
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
 
+def durable_writes_enabled() -> bool:
+    """Whether metadata writes should fsync (power-loss durability).
+
+    Enabled by default. Set ``ASSISTLABEL_FSYNC=0`` (or false/no/off) to trade
+    durability for throughput on slow/network filesystems.
+    """
+    value = os.environ.get("ASSISTLABEL_FSYNC", "1").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
+def _sync_dir(path: Path) -> None:
+    """Best-effort directory fsync after rename (POSIX; no-op on Windows)."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def atomic_write(
     path: str | Path,
@@ -32,12 +58,15 @@ def atomic_write(
     *,
     prefix: str = ".tmp_",
     suffix: str = ".tmp",
+    durable: bool = False,
 ):
     """Write a file via a sibling temp file + atomic ``os.replace``.
 
     Parent directories are created as needed; the temp file is removed if
     writing or replacing fails. Text mode defaults to UTF-8; pass ``mode="wb"``
-    for binary writers (``encoding`` is then ignored).
+    for binary writers (``encoding`` is then ignored). With ``durable=True``
+    the temp file is flushed+fsynced before the rename and the parent
+    directory is fsynced after it (best effort, POSIX).
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,7 +75,12 @@ def atomic_write(
         open_kwargs = {} if "b" in mode else {"encoding": encoding}
         with os.fdopen(fd, mode, **open_kwargs) as f:
             yield f
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(tmp, path)
+        if durable:
+            _sync_dir(path.parent)
     except BaseException:
         if os.path.exists(tmp):
             os.remove(tmp)

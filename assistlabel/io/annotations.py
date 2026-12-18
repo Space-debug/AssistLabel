@@ -25,7 +25,12 @@ import numpy as np
 
 from ..core.engine import Detection
 from ..core.geometry import mask_to_polygons, mask_to_ultralytics_polygons
-from .dataset import atomic_write, output_stem, resolve_image_path
+from .dataset import (
+    atomic_write,
+    durable_writes_enabled,
+    output_stem,
+    resolve_image_path,
+)
 
 LABELME_VERSION = "5.4.1"
 
@@ -49,7 +54,10 @@ def coco_load(path: str | Path) -> dict:
 
 def coco_save(coco: dict, path: str | Path) -> None:
     """Atomically write a COCO dict (tmp + rename, like the manifest)."""
-    with atomic_write(path, prefix=".coco_", suffix=".json") as f:
+    with atomic_write(
+        path, prefix=".coco_", suffix=".json",
+        durable=durable_writes_enabled(),
+    ) as f:
         json.dump(coco, f, ensure_ascii=False)
 
 
@@ -149,13 +157,16 @@ def fragment_store_load(path: str | Path) -> dict[str, dict]:
     return out
 
 
-def fragment_store_append(path: str | Path, fragment: dict) -> None:
+def fragment_store_append(
+    path: str | Path, fragment: dict, *, durable: bool = False
+) -> None:
     """Append one fragment and flush it to the OS before returning.
 
     If a previous crash left a torn line without a trailing newline, repair
     the separator first: otherwise the new JSON would be glued onto the torn
     bytes and become unparseable too (silently losing a ``done`` image's
-    labels on the next resume).
+    labels on the next resume). With ``durable=True`` the append is fsynced
+    so a power loss cannot lose it after the image is marked done.
     """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -169,11 +180,16 @@ def fragment_store_append(path: str | Path, fragment: dict) -> None:
             f.write("\n")
         f.write(json.dumps(fragment, ensure_ascii=False) + "\n")
         f.flush()
+        if durable:
+            os.fsync(f.fileno())
 
 
 def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None:
     """Atomically compact the journal to one line per image."""
-    with atomic_write(path, prefix=".coco_", suffix=".jsonl") as f:
+    with atomic_write(
+        path, prefix=".coco_", suffix=".jsonl",
+        durable=durable_writes_enabled(),
+    ) as f:
         for name in sorted(fragments):
             f.write(json.dumps(fragments[name], ensure_ascii=False) + "\n")
 
@@ -336,7 +352,10 @@ def coco_write_from_fragments(
     """
     names = sorted(fragments)
     image_ids = {name: i + 1 for i, name in enumerate(names)}
-    with atomic_write(path, prefix=".coco_", suffix=".json") as f:
+    with atomic_write(
+        path, prefix=".coco_", suffix=".json",
+        durable=durable_writes_enabled(),
+    ) as f:
         f.write('{"images": [')
         for i, name in enumerate(names):
             image = fragments[name].get("image") or {}
