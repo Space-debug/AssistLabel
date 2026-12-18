@@ -265,6 +265,69 @@ def test_engine_cache_keyed_by_provider_and_hf_id(tmp_path, monkeypatch):
     assert e3 is e1
 
 
+# -- model reuse / run-batch ------------------------------------------------
+def test_load_engine_reuses_loaded_model(monkeypatch):
+    from assistlabel.core.engine import BaseEngine
+    from assistlabel.core.registry import ModelRegistry
+
+    class _Dummy(BaseEngine):
+        name = "dummy"
+
+        def __init__(self, hf_id, params=None):
+            self.hf_id = hf_id
+            self.params = params or {}
+            self.calls = 0
+            self._model = None
+            self._loaded_sig = None
+
+        def load(self, device="cuda", half=False, source="auto"):
+            self.calls += 1
+            self._model = object()
+
+        def infer(self, image_rgb, **params):
+            return {}
+
+        def unload(self):
+            self._model = None
+
+    dummy = _Dummy("", {})
+    monkeypatch.setattr(runner_mod, "_ENGINE_CACHE", {("mock_detect", ""): dummy})
+    registry = ModelRegistry.load()
+    runner_mod._load_engine(None, registry, "mock-detect", "cpu", False, "auto")
+    runner_mod._load_engine(None, registry, "mock-detect", "cpu", False, "auto")
+    assert dummy.calls == 1  # second call reused the loaded checkpoint
+    runner_mod._load_engine(None, registry, "mock-detect", "cpu", True, "auto")
+    assert dummy.calls == 2  # precision change forces a reload
+    runner_mod.unload_all_engines()
+    assert dummy._model is None
+    runner_mod._load_engine(None, registry, "mock-detect", "cpu", True, "auto")
+    assert dummy.calls == 3  # reloads after unload
+
+
+def test_cli_run_batch_multiple_configs(tmp_path):
+    cfg_paths = []
+    for name in ("a", "b"):
+        d = tmp_path / name
+        raw = d / "raw"
+        raw.mkdir(parents=True)
+        cv2.imwrite(str(raw / "img.png"), np.zeros((20, 24, 3), np.uint8))
+        cfg = d / "run.yaml"
+        cfg.write_text(yaml.safe_dump({
+            "dataset": {"image_dir": "raw", "out_dir": "out"},
+            "tasks": ["detect"],
+            "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
+        }, sort_keys=False), encoding="utf-8")
+        cfg_paths.append(str(cfg))
+
+    res = CliRunner().invoke(app, ["run-batch", *cfg_paths])
+    assert res.exit_code == 0, res.output
+    for name in ("a", "b"):
+        out = tmp_path / name / "out"
+        assert (out / "annotations.json").exists()
+        coco = json.loads((out / "annotations.json").read_text(encoding="utf-8"))
+        assert len(coco["images"]) == 1
+
+
 # -- robustness -------------------------------------------------------------
 def test_fatal_cuda_error_aborts_depth_phase(tmp_path):
     cfg, _ = _viz_project(tmp_path)

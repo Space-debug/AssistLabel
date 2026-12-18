@@ -121,20 +121,48 @@ def quiet_progress() -> None:
         pass
 
 
+def _engine_loaded(engine: BaseEngine) -> bool:
+    if hasattr(engine, "_model"):
+        return getattr(engine, "_model", None) is not None
+    return getattr(engine, "_loaded_sig", None) is not None
+
+
+def _unload_engine(engine: BaseEngine) -> None:
+    engine.unload()
+    try:
+        engine._loaded_sig = None
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def unload_all_engines() -> None:
+    """Release every cached engine and clear its loaded-state signature."""
+    for cached in list(_ENGINE_CACHE.values()):
+        _unload_engine(cached)
+
+
 def _load_engine(cfg, registry: ModelRegistry, model_key: str, device: str,
                  half: bool, source: str, extra_params: dict | None = None) -> BaseEngine:
-    """engine.load with a one-line status instead of raw tqdm bars."""
+    """engine.load with a one-line status; reuses an already-loaded identical
+    checkpoint (e.g. consecutive configs in ``run-batch``)."""
     quiet_progress()  # before build_engine: engine module import reads env vars
     spec = registry.get(model_key)
     params = _engine_params(spec)
     if extra_params:
         params.update({k: v for k, v in extra_params.items() if v is not None})
     engine = build_engine(spec.provider, spec.hf_id, params)
+    sig = (str(device), bool(half), str(source))
+    if _engine_loaded(engine) and getattr(engine, "_loaded_sig", None) == sig:
+        console.print(f"Reusing loaded model [cyan]{model_key}[/] ({spec.hf_id})")
+        return engine
+    if _engine_loaded(engine):
+        _unload_engine(engine)
     import time as _time
 
     console.print(f"Loading model [cyan]{model_key}[/] ({spec.hf_id})...")
     t0 = _time.perf_counter()
     engine.load(device=device, half=half, source=source)
+    engine._loaded_sig = sig
     console.print(f"Model [cyan]{model_key}[/] loaded in {_time.perf_counter() - t0:.1f}s")
     return engine
 
@@ -1069,6 +1097,7 @@ def run_pipeline(
     redo_tasks: list[str] | None = None,
     force: bool = False,
     lock_timeout: float = 0.0,
+    unload_engines: bool = True,
 ) -> RunReport:
     import time as _time
 
@@ -1182,10 +1211,10 @@ def run_pipeline(
                                       drop_stale_ontology=("detect" in redo))
                 if report.failed:
                     progress.update(pid, description=f"{task} · {report.failed} failed")
-            # unload phase engines so the next phase can take the GPU
-            for (provider, _hf_id), cached in list(_ENGINE_CACHE.items()):
-                if provider in ("depth_anything", "depth_anything3", "sam3"):
-                    cached.unload()
+            # unload phase engines so the next phase can take the GPU (unless
+            # the caller is a multi-config batch reusing loaded weights)
+            if unload_engines:
+                unload_all_engines()
     finally:
         manifest.save()  # never lose resume state, even on Ctrl+C
         manifest.release()

@@ -205,6 +205,61 @@ def run(
         raise typer.Exit(code=1)
 
 
+@app.command("run-batch", help="Run multiple run.yaml configs sequentially in one process, reusing loaded models.")
+def run_batch(
+    configs: list[Path] = typer.Argument(..., help="One or more run.yaml paths."),
+    tasks: str = typer.Option(None, "--tasks", help="Comma list overriding each config's tasks."),
+    resume: bool = typer.Option(True, "--resume/--no-resume", help="Skip images already done in manifest."),
+    limit: int = typer.Option(None, "--limit", help="Only process the first N images per config."),
+    redo_detect: bool = typer.Option(False, "--redo-detect", help="Clear detect statuses first in every config."),
+    redo_depth: bool = typer.Option(False, "--redo-depth", help="Clear depth statuses first in every config."),
+    force: bool = typer.Option(False, "--force", help="Skip the free-disk-space precheck."),
+    wait_lock: float = typer.Option(
+        0.0, "--wait-lock",
+        help="Seconds to wait for another process to release a manifest lock (0 = fail fast).",
+    ),
+):
+    """Run several configs sequentially while keeping shared models loaded."""
+    from .runner import run_pipeline, unload_all_engines
+
+    console.clear()
+    redo = []
+    if redo_detect:
+        redo.append("detect")
+    if redo_depth:
+        redo.append("depth")
+    failed_any = False
+    try:
+        for cfg_path in configs:
+            try:
+                cfg = _load_cfg(cfg_path)
+                task_list = [t.strip() for t in tasks.split(",")] if tasks else cfg.tasks
+                console.print(f"[bold]Config:[/] {cfg_path}")
+                report = run_pipeline(
+                    cfg, task_list, resume=resume, limit=limit,
+                    redo_tasks=redo, force=force, lock_timeout=wait_lock,
+                    unload_engines=False,
+                )
+                _report(report)
+                if report.failed:
+                    failed_any = True
+            except typer.Exit:
+                raise
+            except KeyboardInterrupt:
+                console.print("[yellow]Interrupted - manifest saved, rerun with --resume to continue.[/]")
+                raise typer.Exit(code=130) from None
+            except ManifestLockedError as e:
+                err_console.print(f"{cfg_path}: {e}")
+                failed_any = True
+            except Exception as e:
+                err_console.print(f"{cfg_path}: Pipeline error: {e}")
+                failed_any = True
+    finally:
+        unload_all_engines()
+    if failed_any:
+        raise typer.Exit(code=1)
+
+
 @app.command(help="Per-task progress (done/failed/pending/ETA), read-only")
 def status(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),

@@ -190,6 +190,15 @@ assistlabel run -c run.yaml [选项]
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
 
+### 3.2.1 run-batch — 多配置顺序批处理（复用模型）
+
+```bash
+assistlabel run-batch cfg1.yaml cfg2.yaml [...] [--limit N] [--wait-lock SEC]
+```
+
+在同一进程内顺序处理多个 `run.yaml`，模型、设备、精度相同的配置会直接复用
+已加载权重（省去每个目录 ~15-40s 的加载时间）；选项与 `run` 基本一致。
+
 ### 3.3 status — 查看进度（只读，不执行处理）
 
 ```
@@ -320,7 +329,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 132 passed, 4 skipped (GPU tests optional)
+pytest tests/ -q   # 134 passed, 4 skipped (GPU tests optional)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
