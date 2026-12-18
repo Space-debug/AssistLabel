@@ -18,12 +18,41 @@ PALETTE = [
     (120, 255, 180), (255, 120, 255), (180, 255, 120), (90, 90, 90),
 ]
 
-# per-class palette shared with semantic_viz (same hue for the same class,
-# index = class id). Kept in BGR order for cv2.
+# Per-class palette shared with semantic_viz (same BGR color for the same
+# category_id; index 0 = background black). 20-color tab20 base, extended by
+# HSV for higher class ids.
 CLASS_PALETTE = np.array([
-    [0, 0, 0], [180, 119, 31], [14, 127, 255], [44, 160, 44],
-    [40, 39, 214], [189, 103, 148], [75, 86, 140], [194, 119, 227],
+    [0, 0, 0],
+    # tab20 in BGR order (cv2 wants BGR)
+    [180, 119, 31], [232, 199, 174], [14, 127, 255], [120, 187, 255],
+    [44, 160, 44], [138, 223, 152], [40, 39, 214], [150, 152, 255],
+    [189, 103, 148], [213, 176, 197], [75, 86, 140], [148, 156, 196],
+    [194, 119, 227], [210, 182, 247], [127, 127, 127], [199, 199, 199],
+    [34, 189, 188], [141, 219, 219], [207, 190, 23], [229, 218, 158],
 ], dtype=np.uint8)
+
+
+def palette_color(cid: int) -> tuple[int, int, int]:
+    """BGR color for a category_id, matching semantic_viz across class counts."""
+    if cid < 0:
+        cid = 0
+    if cid < len(CLASS_PALETTE):
+        return tuple(int(v) for v in CLASS_PALETTE[cid])
+    hue = int((cid * 137.508) % 180)
+    hsv = np.uint8([[[hue, 200, 230]]])
+    bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0]
+    return (int(bgr[0]), int(bgr[1]), int(bgr[2]))
+
+
+def class_palette(n: int) -> np.ndarray:
+    """(N, 3) BGR palette indexed by category_id (0 = background black)."""
+    n = max(int(n), 1)
+    out = np.zeros((n, 3), dtype=np.uint8)
+    limit = min(n, len(CLASS_PALETTE))
+    out[:limit] = CLASS_PALETTE[:limit]
+    for cid in range(limit, n):
+        out[cid] = palette_color(cid)
+    return out
 
 
 def _color_for(label: str) -> tuple[int, int, int]:
@@ -31,12 +60,12 @@ def _color_for(label: str) -> tuple[int, int, int]:
     return PALETTE[idx]
 
 
-def _color_for_class(label: str, class_ids: dict[str, int] | None):
+def _color_for_class(
+    label: str, class_ids: dict[str, int] | None
+) -> tuple[int, int, int]:
     """BGR color for a label; consistent with semantic_viz when class_ids given."""
     if class_ids and label in class_ids:
-        cid = class_ids[label]
-        b, g, r = [int(v) for v in CLASS_PALETTE[cid % len(CLASS_PALETTE)]]
-        return (r, g, b)  # palette stored RGB for readability; cv2 wants BGR
+        return palette_color(class_ids[label])
     return _color_for(label)
 
 

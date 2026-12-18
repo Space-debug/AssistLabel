@@ -78,7 +78,7 @@ from .io.depth_io import (
     read_depth_png,
     save_depth_png,
 )
-from .viz.overlay import draw_detections
+from .viz.overlay import class_palette, draw_detections
 
 console = Console()
 
@@ -490,26 +490,11 @@ def _run_depth_phase(
 def _semantic_palette(n: int) -> np.ndarray:
     """Color palette indexed by category_id (0 = background black).
 
-    Handles arbitrary class counts instead of clipping everything above the
-    16-color base palette to the same color.
+    Shared with detect_viz (``viz.overlay.class_palette``) so the same class
+    gets the same BGR color in both visualizations; arbitrary class counts are
+    supported via deterministic HSV fallback.
     """
-    base = [
-        [0, 0, 0], [180, 119, 31], [255, 127, 14], [44, 160, 44],
-        [214, 39, 40], [148, 103, 189], [140, 86, 75], [227, 119, 194],
-        [127, 127, 127], [31, 119, 180], [255, 127, 14], [44, 160, 44],
-        [214, 39, 40], [148, 103, 189], [140, 86, 75], [227, 119, 194],
-    ]
-    n = max(int(n), 1)
-    if n <= len(base):
-        return np.array(base[:n], dtype=np.uint8)
-    out = np.zeros((n, 3), dtype=np.uint8)
-    out[:len(base)] = np.array(base, dtype=np.uint8)
-    for cid in range(len(base), n):
-        hue = int((cid * 137.508) % 180)
-        hsv = np.uint8([[[hue, 200, 230]]])
-        bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0]
-        out[cid] = (int(bgr[0]), int(bgr[1]), int(bgr[2]))
-    return out
+    return class_palette(n)
 
 
 def _seg_to_mask(seg, h: int, w: int) -> np.ndarray | None:

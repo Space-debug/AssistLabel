@@ -1215,3 +1215,18 @@ def test_coco_unsafe_filenames_rejected(tmp_path):
     assert stats == {"train": 1, "val": 0}
     lm = export_labelme(coco_path, tmp_path / "lm", image_dir=raw)
     assert lm["images"] == 1
+
+
+def test_palette_is_unique_and_consistent_between_viz_overlays():
+    from assistlabel.viz.overlay import _color_for_class, class_palette, palette_color
+
+    pal = _semantic_palette(40)
+    assert pal.shape == (40, 3)
+    # base colors (background + 20 tab20 classes) must all be distinct
+    base = pal[:21]
+    assert len({tuple(int(v) for v in row) for row in base}) == 21
+    # detect_viz and semantic_viz use the exact same BGR value per category_id
+    for cid in (0, 1, 7, 20, 27):
+        assert tuple(int(v) for v in pal[cid]) == palette_color(cid)
+        assert _color_for_class("car", {"car": cid}) == palette_color(cid)
+    assert np.array_equal(class_palette(32), _semantic_palette(32))
