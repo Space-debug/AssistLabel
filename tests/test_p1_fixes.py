@@ -38,6 +38,7 @@ from assistlabel.io.annotations import (
     coco_upsert_image,
     coco_write_from_fragments,
     export_ultralytics,
+    rle_encode,
 )
 from assistlabel.io.dataset import out_paths, output_stem, scan_images
 from assistlabel.io.depth_io import imwrite_safe, save_depth_png
@@ -119,6 +120,16 @@ def test_build_viz_nested_no_collision_and_limit(tmp_path):
     for kind in ("depth_viz", "detect_viz", "semantic_viz"):
         assert (out / kind / "a__img.jpg").exists()
         assert (out / kind / "b__img.jpg").exists()
+
+
+def test_build_viz_with_worker_threads(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    runner_mod.run_pipeline(cfg, ["depth", "detect"], resume=False)
+    counts = build_viz(cfg, ["depth", "detect", "semantic"], workers=3)
+    assert counts == {"depth": 2, "detect": 2, "semantic": 2}
+    out = cfg.dataset.out_dir
+    for kind in ("depth_viz", "detect_viz", "semantic_viz"):
+        assert len(list((out / kind).glob("*.jpg"))) == 2
 
 
 def test_build_viz_skips_corrupt_depth_file(tmp_path):
@@ -236,6 +247,46 @@ def test_export_ultralytics_nested_no_collision_and_missing_source_skipped(tmp_p
     labels = sorted(p.name for p in (tmp_path / "ultra" / "labels").rglob("*") if p.is_file())
     assert images == ["a__img.jpg", "b__img.jpg"]
     assert labels == ["a__img.txt", "b__img.txt"]
+
+
+def test_export_yolo_seg_supports_polygon_and_rle(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    cv2.imwrite(str(raw / "a.jpg"), np.zeros((100, 100, 3), np.uint8))
+    coco = coco_empty_store(["car"])
+    iid = coco_upsert_image(coco, "a.jpg", 100, 100)
+    # polygon segmentation (flat x,y list)
+    coco["annotations"].append({
+        "id": 1, "image_id": iid, "category_id": 1,
+        "segmentation": [[10.0, 20.0, 40.0, 20.0, 40.0, 60.0, 10.0, 60.0]],
+        "bbox": [10.0, 20.0, 30.0, 40.0], "area": 1200, "iscrowd": 0, "score": 0.9,
+    })
+    # RLE segmentation
+    mask = np.zeros((100, 100), bool)
+    mask[10:30, 50:80] = True
+    coco["annotations"].append({
+        "id": 2, "image_id": iid, "category_id": 1,
+        "segmentation": rle_encode(mask),
+        "bbox": [50.0, 10.0, 30.0, 20.0], "area": int(mask.sum()),
+        "iscrowd": 0, "score": 0.8,
+    })
+    coco_path = tmp_path / "annotations.json"
+    coco_path.write_text(json.dumps(coco), encoding="utf-8")
+
+    export_ultralytics(
+        coco_path, tmp_path / "ultra", image_dir=raw, split=0.5,
+        segmentation=True,
+    )
+    label = next((tmp_path / "ultra" / "labels").rglob("*.txt"))
+    lines = [ln.split() for ln in label.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 2  # one polygon per annotation
+    for tokens in lines:
+        assert tokens[0] == "0"
+        assert len(tokens) >= 7 and (len(tokens) - 1) % 2 == 0
+        coords = [float(v) for v in tokens[1:]]
+        assert all(0.0 <= v <= 1.0 for v in coords)
+        xs, ys = coords[0::2], coords[1::2]
+        assert max(xs) > min(xs) and max(ys) > min(ys)
 
 
 # -- CLI init ---------------------------------------------------------------

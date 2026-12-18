@@ -394,23 +394,25 @@ def detect_config_changed(cfg, manifest) -> bool:
 
 
 
-@app.command(help="Export labels: yolo=ultralytics layout (COCO/depth come from run natively)")
+@app.command(help="Export labels: yolo=detection boxes, yolo-seg=instance segmentation polygons")
 def export(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
-    fmt: str = typer.Option("yolo", "--format", help="yolo (ultralytics training layout)"),
+    fmt: str = typer.Option("yolo", "--format", help="yolo (boxes) | yolo-seg (polygons)"),
     split: float = typer.Option(0.75, "--split", help="Train fraction (<1.0 writes a val split too)."),
 ):
     """从 detect 的 COCO 标注导出 ultralytics 训练布局。
 
     detect/annotations.json 本身就是标准 COCO，可直接用 pycocotools 读取；
-    yolo 布局按需从此派生。
+    yolo / yolo-seg 布局按需从此派生。
     """
     from .io.annotations import export_ultralytics
-    from .io.dataset import scan_images
 
     cfg = _load_cfg(config)
-    if fmt != "yolo":
-        err_console.print(f"Unknown format: {fmt} (COCO annotations and depth are produced natively by run; no export needed)")
+    if fmt not in ("yolo", "yolo-seg"):
+        err_console.print(
+            f"Unknown format: {fmt} (valid: yolo, yolo-seg; COCO annotations "
+            "and depth are produced natively by run)"
+        )
         raise typer.Exit(code=2)
 
     coco_json = Path(cfg.dataset.out_dir) / "annotations.json"
@@ -421,9 +423,10 @@ def export(
     out_dir = Path(cfg.dataset.out_dir) / "ultralytics"
     stats = export_ultralytics(
         coco_json, out_dir, image_dir=cfg.dataset.image_dir, split=split,
+        segmentation=(fmt == "yolo-seg"),
     )
     console.print(
-        f"YOLO -> [cyan]{out_dir}[/]: train={stats['train']} val={stats['val']} "
+        f"{fmt.upper()} -> [cyan]{out_dir}[/]: train={stats['train']} val={stats['val']} "
         "(images/ labels/ data.yaml)"
     )
 
@@ -434,6 +437,7 @@ def viz_cmd(
     kind: str = typer.Option("depth,detect,semantic", "--kind",
                              help="comma list: depth,detect,semantic"),
     limit: int = typer.Option(None, "--limit", help="Only render the first N images per kind."),
+    workers: int = typer.Option(1, "--workers", help="Parallel worker threads for rendering."),
 ):
     """从已有标注产物生成/刷新可视化（depth_viz/detect_viz/semantic_viz），不重新推理。"""
     from .runner import build_viz
@@ -442,7 +446,10 @@ def viz_cmd(
     if limit is not None and limit < 1:
         err_console.print(f"--limit must be >= 1, got {limit}")
         raise typer.Exit(code=2)
-    counts = build_viz(cfg, [k.strip() for k in kind.split(",")], limit=limit)
+    if workers < 1:
+        err_console.print(f"--workers must be >= 1, got {workers}")
+        raise typer.Exit(code=2)
+    counts = build_viz(cfg, [k.strip() for k in kind.split(",")], limit=limit, workers=workers)
     console.print(
         f"Generated: depth_viz={counts['depth']}, detect_viz={counts['detect']}, "
         f"semantic_viz={counts['semantic']}"

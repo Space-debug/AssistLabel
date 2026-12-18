@@ -230,21 +230,24 @@ assistlabel status -c run.yaml [--tasks depth,detect]
 ### 3.4 export — 导出训练格式
 
 ```
-assistlabel export -c run.yaml --format yolo [--split 0.75]
+assistlabel export -c run.yaml --format yolo [--split 0.75]      # 检测框
+assistlabel export -c run.yaml --format yolo-seg [--split 0.75]  # 实例分割 polygon
 ```
 
 从 `annotations.json` 派生 ultralytics 训练布局
-（`images/ labels/ train/val + data.yaml`）。
+（`images/ labels/ train/val + data.yaml`）。`yolo` 写检测框，
+`yolo-seg` 写 YOLO 分割多边形（同时支持 COCO polygon 与 RLE 掩码，缺失掩码时
+回退为 bbox 矩形）。
 
 ### 3.5 viz — 生成可视化
 
 ```
-assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N]
+assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N] [--workers N]
 ```
 
 从已有标注产物生成/刷新三个可视化目录（不重新推理，可重复执行）：
 `depth_viz/`（深度伪彩）、`detect_viz/`（检测叠加）、`semantic_viz/`（语义彩色）。
-适合在 `run` 之后按需生成，也可随时重刷。
+适合在 `run` 之后按需生成，也可随时重刷；`--workers` 可用多线程并行渲染。
 
 ### 3.6 validate — QA 质检
 
@@ -348,7 +351,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 135 passed, 4 skipped (GPU tests optional)
+pytest tests/ -q   # 137 passed, 4 skipped (GPU tests optional)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

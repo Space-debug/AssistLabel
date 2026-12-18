@@ -462,12 +462,14 @@ def build_viz(
     cfg: RunConfig,
     kinds: list[str] | None = None,
     limit: int | None = None,
+    workers: int = 1,
 ) -> dict:
     """Regenerate ``depth_viz/ detect_viz/ semantic_viz/`` from stored
     annotations. Never re-runs inference; safe to repeat (overwrites).
 
     ``kinds`` filters which visualizations to build (default all); ``limit``
-    caps the number of images handled per kind (pilot previews).
+    caps the number of images handled per kind; ``workers`` > 1 renders
+    independent images concurrently with a thread pool.
     """
     from .io.annotations import coco_load
 
@@ -475,6 +477,7 @@ def build_viz(
     out_dir = Path(cfg.dataset.out_dir)
     image_dir = Path(cfg.dataset.image_dir)
     counts = {"depth": 0, "detect": 0, "semantic": 0}
+    workers = max(1, int(workers))
 
     def capped(seq):
         seq = list(seq)
@@ -482,19 +485,37 @@ def build_viz(
             return seq
         return seq[:max(0, int(limit))]
 
+    def run_map(fn, items):
+        if workers <= 1 or len(items) <= 1:
+            return [fn(x) for x in items]
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            return list(ex.map(fn, items))
+
+    def summarize(results) -> int:
+        ok_count = 0
+        for ok, msg in results:
+            if ok:
+                ok_count += 1
+            if msg:
+                console.print(f"[yellow]{msg}[/]")
+        return ok_count
+
     # depth: depth/*.png -> depth_viz/*.jpg（turbo 伪彩）
     if "depth" in tasks:
         depth_dir = out_dir / "depth"
         depth_viz = out_dir / "depth_viz"
         depth_viz.mkdir(parents=True, exist_ok=True)
         files = sorted(depth_dir.glob("*.png")) if depth_dir.is_dir() else []
-        for p in capped(files):
+
+        def one_depth(p: Path):
             try:
                 d = read_depth_png(p)
                 _write_image_jpg(depth_viz / (p.stem + ".jpg"), pseudocolor(d))
-                counts["depth"] += 1
+                return True, None
             except Exception as exc:  # noqa: BLE001 - skip corrupt file, keep going
-                console.print(f"[yellow]depth viz skipped {p.name}: {exc}[/]")
+                return False, f"depth viz skipped {p.name}: {exc}"
+
+        counts["depth"] = summarize(run_map(one_depth, capped(files)))
 
     # annotations.json is shared by semantic and detect previews
     coco = None
@@ -522,11 +543,11 @@ def build_viz(
         for ann in coco.get("annotations", []):
             anns_by_img.setdefault(ann["image_id"], []).append(ann)
 
-        for im in capped(coco.get("images", [])):
+        def one_semantic(im: dict):
             try:
                 h, w = im.get("height", 0), im.get("width", 0)
                 if h <= 0 or w <= 0:
-                    continue
+                    return False, None
                 canvas = np.zeros((h, w), dtype=np.uint8)
                 for ann in anns_by_img.get(im["id"], []):
                     mask = _seg_to_mask(ann["segmentation"], h, w)
@@ -539,9 +560,13 @@ def build_viz(
                 src = image_dir / im["file_name"]
                 stem = output_stem(src, image_dir)
                 _write_image_jpg(sem_viz_dir / (stem + ".jpg"), color)
-                counts["semantic"] += 1
+                return True, None
             except Exception as exc:  # noqa: BLE001
-                console.print(f"[yellow]semantic viz skipped {im.get('file_name')}: {exc}[/]")
+                return False, f"semantic viz skipped {im.get('file_name')}: {exc}"
+
+        counts["semantic"] = summarize(
+            run_map(one_semantic, capped(coco.get("images", [])))
+        )
 
     # detect: COCO anns -> detect_viz/*.jpg（在源图上叠加实例掩码 + 框 + 标签）
     if "detect" in tasks and coco is not None:
@@ -553,11 +578,10 @@ def build_viz(
         detect_viz_dir = out_dir / "detect_viz"
         detect_viz_dir.mkdir(parents=True, exist_ok=True)
 
-        for im in capped(coco.get("images", [])):
+        def one_detect(im: dict):
             src = image_dir / im["file_name"]
             if not src.exists():
-                console.print(f"[yellow]detect: source image missing {im['file_name']}, skipped[/]")
-                continue
+                return False, f"detect: source image missing {im['file_name']}, skipped"
             try:
                 h, w = im.get("height", 0), im.get("width", 0)
                 rgb = _read_image_rgb(src)
@@ -580,9 +604,13 @@ def build_viz(
                 )
                 stem = output_stem(src, image_dir)
                 _write_image_jpg(detect_viz_dir / (stem + ".jpg"), vis)
-                counts["detect"] += 1
+                return True, None
             except Exception as exc:  # noqa: BLE001
-                console.print(f"[yellow]detect viz skipped {im.get('file_name')}: {exc}[/]")
+                return False, f"detect viz skipped {im.get('file_name')}: {exc}"
+
+        counts["detect"] = summarize(
+            run_map(one_detect, capped(coco.get("images", [])))
+        )
     return counts
 
 

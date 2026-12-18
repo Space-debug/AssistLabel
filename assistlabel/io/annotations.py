@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from ..core.engine import Detection
-from ..core.geometry import mask_to_polygons
+from ..core.geometry import mask_to_polygons, mask_to_ultralytics_polygons
 from .dataset import output_stem
 
 LABELME_VERSION = "5.4.1"
@@ -403,6 +403,27 @@ def load_labelme(path: str | Path) -> dict:
 # ---------------------------------------------------------------------------
 # Ultralytics 训练布局导出（从 detect 的 COCO store 派生）
 # ---------------------------------------------------------------------------
+def _segmentation_polygons(ann: dict, w: float, h: float) -> list[np.ndarray]:
+    """Return COCO polygon/mask segmentation as a list of (N,2) pixel arrays."""
+    seg = ann.get("segmentation")
+    polys: list[np.ndarray] = []
+    if isinstance(seg, dict):
+        try:
+            mask = rle_decode(seg)
+            polys = mask_to_ultralytics_polygons(mask)
+        except Exception:  # noqa: BLE001 - malformed RLE -> fall back to bbox
+            polys = []
+    elif isinstance(seg, list) and seg:
+        for poly in seg:
+            try:
+                pts = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
+            except (TypeError, ValueError):
+                continue
+            if len(pts) >= 3 and np.isfinite(pts).all():
+                polys.append(pts)
+    return polys
+
+
 def export_ultralytics(
     coco_json: str | Path,
     out_dir: str | Path,
@@ -410,6 +431,7 @@ def export_ultralytics(
     split: float = 0.8,
     seed: int = 0,
     copy_fallback: bool = True,
+    segmentation: bool = False,
 ) -> dict:
     """Write a ready-to-train ultralytics dataset layout from the detect
     COCO store::
@@ -417,7 +439,13 @@ def export_ultralytics(
         out_dir/
           data.yaml
           images/{train,val}/...   (hard links; falls back to copies)
-          labels/{train,val}/...   (YOLO txt: class cx cy w h, normalized)
+          labels/{train,val}/...   (YOLO txt)
+
+    With ``segmentation=False`` labels are detection boxes
+    (``class cx cy w h``); with ``segmentation=True`` labels are YOLO-seg
+    polygons (``class x1 y1 x2 y2 ...``, normalized; RLE masks and polygon
+    segmentations are both supported, falling back to the bbox rectangle when
+    a usable mask is absent).
 
     Train/val assignment is a seeded random split over images. Returns a
     stats dict: {"train": n, "val": n}.
@@ -457,13 +485,31 @@ def export_ultralytics(
             cid = ann.get("category_id")
             if cid not in yolo_id:  # stale annotation from an older ontology
                 continue
+            if w <= 0 or h <= 0:
+                continue
+            cls = yolo_id[cid]
             x, y, bw, bh = [float(v) for v in ann.get("bbox", [0, 0, 0, 0])]
-            if w <= 0 or h <= 0 or bw <= 0 or bh <= 0:
+            if segmentation:
+                polys = _segmentation_polygons(ann, w, h)
+                if not polys and bw > 0 and bh > 0:
+                    polys = [np.array(
+                        [[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]],
+                        dtype=np.float64,
+                    )]
+                for poly in polys:
+                    xs = np.clip(poly[:, 0] / w, 0.0, 1.0)
+                    ys = np.clip(poly[:, 1] / h, 0.0, 1.0)
+                    coords = " ".join(
+                        f"{float(v):.6f}" for pair in zip(xs, ys) for v in pair
+                    )
+                    lines.append(f"{cls} {coords}")
+                continue
+            if bw <= 0 or bh <= 0:
                 continue
             cx = (x + bw / 2) / w
             cy = (y + bh / 2) / h
             lines.append(
-                f"{yolo_id[ann['category_id']]} "
+                f"{cls} "
                 f"{cx:.6f} {cy:.6f} {bw / w:.6f} {bh / h:.6f}"
             )
         # flattened relative stem keeps nested datasets from colliding
