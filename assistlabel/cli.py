@@ -67,9 +67,10 @@ detect:
   max_objects_per_prompt: 50
   nms_iou: 0.7
   # prompt_batch: 8             # prompts decoded per forward (default 4; 8 is faster on >=16GB)
+  # image_batch: 2              # images sharing one vision forward (default 1; 2-4 on >=24GB)
   seg_format: polygon           # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   prefetch: 2                  # decoded images kept ready ahead of the GPU
-  write_workers: 2             # COCO/semantic write threads overlapping inference
+  write_workers: 2             # COCO fragment/RLE write threads overlapping inference
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
     car: "car"
     pedestrian: "pedestrian walking on the road"
@@ -132,8 +133,16 @@ def _pick_default(registry: ModelRegistry, kind: str, preference: list[str]) -> 
 def init(
     dir: Path = typer.Option(Path("."), "--dir", help="Project directory to scaffold."),
     engine: str = typer.Option("auto", "--engine", help="auto | mock (mock = no GPU deps, for pipeline testing)."),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing run.yaml."),
 ):
     """Scaffold run.yaml for a new dataset project."""
+    run_yaml = dir / "run.yaml"
+    if run_yaml.exists() and not force:
+        err_console.print(
+            f"{run_yaml} already exists - refusing to overwrite it "
+            "(edit it directly, or pass --force to replace it)."
+        )
+        raise typer.Exit(code=1)
     (dir / "data" / "raw").mkdir(parents=True, exist_ok=True)
 
     registry = ModelRegistry.load()
@@ -143,7 +152,6 @@ def init(
         depth_model = _pick_default(registry, "depth", _DEPTH_PREFERENCE) or "da2-metric-indoor-L"
         detect_model = _pick_default(registry, "detect_segment", _DETECT_PREFERENCE) or "sam3"
 
-    run_yaml = dir / "run.yaml"
     run_yaml.write_text(
         RUN_YAML_TEMPLATE.format(depth_model=depth_model, detect_model=detect_model),
         encoding="utf-8",
@@ -203,7 +211,10 @@ def status(
     from .io.dataset import out_paths, scan_images
 
     cfg = _load_cfg(config)
-    images = scan_images(cfg.dataset.image_dir, cfg.dataset.patterns)
+    images = scan_images(
+        cfg.dataset.image_dir, cfg.dataset.patterns,
+        exclude_dir=cfg.dataset.out_dir,
+    )
     manifest = Manifest(out_paths(cfg.dataset.out_dir, "x")["manifest"])
     task_list = [t.strip() for t in tasks.split(",")] if tasks else cfg.tasks
 
@@ -261,7 +272,7 @@ def detect_config_changed(cfg, manifest) -> bool:
 
 
 
-@app.command(help="Export labels: yolo=ultralytics layout (semantic/depth come from run natively)")
+@app.command(help="Export labels: yolo=ultralytics layout (COCO/depth come from run natively)")
 def export(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     fmt: str = typer.Option("yolo", "--format", help="yolo (ultralytics training layout)"),
@@ -277,7 +288,7 @@ def export(
 
     cfg = _load_cfg(config)
     if fmt != "yolo":
-        err_console.print(f"Unknown format: {fmt} (semantic/depth are produced natively by run; no export needed)")
+        err_console.print(f"Unknown format: {fmt} (COCO annotations and depth are produced natively by run; no export needed)")
         raise typer.Exit(code=2)
 
     coco_json = Path(cfg.dataset.out_dir) / "annotations.json"
@@ -300,12 +311,16 @@ def viz_cmd(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     kind: str = typer.Option("depth,detect,semantic", "--kind",
                              help="comma list: depth,detect,semantic"),
+    limit: int = typer.Option(None, "--limit", help="Only render the first N images per kind."),
 ):
     """从已有标注产物生成/刷新可视化（depth_viz/detect_viz/semantic_viz），不重新推理。"""
     from .runner import build_viz
 
     cfg = _load_cfg(config)
-    counts = build_viz(cfg, [k.strip() for k in kind.split(",")])
+    if limit is not None and limit < 1:
+        err_console.print(f"--limit must be >= 1, got {limit}")
+        raise typer.Exit(code=2)
+    counts = build_viz(cfg, [k.strip() for k in kind.split(",")], limit=limit)
     console.print(
         f"Generated: depth_viz={counts['depth']}, detect_viz={counts['detect']}, "
         f"semantic_viz={counts['semantic']}"

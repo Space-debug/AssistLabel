@@ -1,8 +1,9 @@
 """Annotation I/O: COCO (detect 原生产物) + 语义 PNG + RLE 工具。
 
 detect 任务直接产出：
-- ``detect/annotations.json``  COCO（RLE 实例掩码 + bbox + score + 深度统计）
-- ``semantic/<stem>.png``      class-index 语义掩码（0=背景）
+- ``annotations.json``   COCO（polygon/RLE 实例掩码 + bbox + score）
+- ``annotations.jsonl``  每图一行 fragment 的增量日志（崩溃后可重建）
+- ``semantic_viz/``      由 ``assistlabel viz`` 从 COCO 派生，非 run 产物
 
 本模块提供：RLE 编解码、COCO store 增删存取、ultralytics 训练布局导出、
 以及 labelme 兼容读写（互操作用）。
@@ -20,6 +21,7 @@ import numpy as np
 
 from ..core.engine import Detection
 from ..core.geometry import mask_to_polygons
+from .dataset import output_stem
 
 LABELME_VERSION = "5.4.1"
 
@@ -390,6 +392,9 @@ def export_ultralytics(
     image_dir = Path(image_dir)
     yolo_id = {cid: i for i, cid in enumerate(sorted(cats))}  # 0-based
     for im in coco.get("images", []):
+        src_img = image_dir / im["file_name"]
+        if not src_img.exists():
+            continue  # never emit label sidecars for missing source images
         bucket = "train" if rng.random() < split else "val"
         w, h = float(im.get("width", 0)), float(im.get("height", 0))
         lines = []
@@ -406,18 +411,17 @@ def export_ultralytics(
                 f"{yolo_id[ann['category_id']]} "
                 f"{cx:.6f} {cy:.6f} {bw / w:.6f} {bh / h:.6f}"
             )
-        stem = Path(im["file_name"]).stem
+        # flattened relative stem keeps nested datasets from colliding
+        stem = output_stem(src_img, image_dir)
         dst_label = out_dir / "labels" / bucket / f"{stem}.txt"
         dst_label.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
-        src_img = image_dir / im["file_name"]
-        dst_img = out_dir / "images" / bucket / Path(im["file_name"]).name
+        dst_img = out_dir / "images" / bucket / f"{stem}{src_img.suffix}"
         if dst_img.exists():
             dst_img.unlink()  # allow re-export over a previous run
-        if src_img.exists():
-            try:
-                os.link(src_img, dst_img)  # same volume: zero-copy
-            except OSError:  # cross-volume or locked -> copy
-                shutil.copy2(src_img, dst_img)
+        try:
+            os.link(src_img, dst_img)  # same volume: zero-copy
+        except OSError:  # cross-volume or locked -> copy
+            shutil.copy2(src_img, dst_img)
         stats[bucket] += 1
     return stats

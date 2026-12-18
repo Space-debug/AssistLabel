@@ -184,6 +184,58 @@ class Sam3Engine(BaseEngine):
         )
         return [d for dets in flat for d in dets]
 
+    def infer_many(
+        self,
+        images_rgb: list[np.ndarray],
+        prompts: list[str],
+        conf_thres: float = 0.5,
+        max_objects_per_prompt: int = 50,
+        nms_iou: float = 0.7,
+        **params,
+    ) -> list[list[Detection]]:
+        """Run all prompts on each image, batching the vision encoder over
+        ``images_rgb`` in one forward pass.
+
+        The image processor resizes every image to the same 1008x1008 tensor,
+        so vision encoding is batchable regardless of original aspect ratio.
+        Decoding still runs per image with ``prompt_batch`` chunks; text
+        embeddings come from the shared cache.
+        """
+        if self._model is None or self._processor is None:
+            raise EngineError(f"{self.name}: call load() before infer_many()")
+        if len(images_rgb) == 0:
+            return []
+        if not prompts:
+            return [[] for _ in images_rgb]
+
+        torch = self._torch
+        out: list[list[Detection]] = []
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
+            inputs = self._processor(
+                images=list(images_rgb), return_tensors="pt"
+            ).to(self.device)
+            with torch.no_grad():
+                vision = self._model.get_vision_features(
+                    pixel_values=inputs["pixel_values"]
+                )
+            chunk_size = self._prompt_batch
+            for idx, image in enumerate(images_rgb):
+                target = (image.shape[0], image.shape[1])
+                image_vision = self._slice_vision(vision, idx)
+                dets: list[Detection] = []
+                for start in range(0, len(prompts), chunk_size):
+                    chunk = prompts[start:start + chunk_size]
+                    dets_per_prompt = self._decode_chunk(
+                        image_vision, chunk, target, conf_thres,
+                        max_objects_per_prompt, nms_iou,
+                    )
+                    for prompt, prompt_dets in zip(chunk, dets_per_prompt):
+                        for det in prompt_dets:
+                            det.label = prompt
+                        dets.extend(prompt_dets)
+                out.append(dets)
+        return out
+
     def infer_pairs(
         self,
         images_rgb: list[np.ndarray],
@@ -223,30 +275,47 @@ class Sam3Engine(BaseEngine):
                 chunk_size = self._prompt_batch
                 for start in range(i, j, chunk_size):
                     chunk = prompts[start:start + chunk_size]
-                    text_embeds, text_mask = self._text_batch(chunk)
-                    if text_mask is None:  # no padding mask -> per-prompt fallback
-                        dets_per_prompt = [
-                            self._decode_one(vision, p, target, conf_thres,
-                                             max_objects_per_prompt, nms_iou)
-                            for p in chunk
-                        ]
-                    else:
-                        with torch.no_grad():
-                            outputs = self._model(
-                                vision_embeds=self._repeat_vision(vision, len(chunk)),
-                                text_embeds=text_embeds,
-                                attention_mask=text_mask,
-                            )
-                        dets_per_prompt = self._postprocess(
-                            outputs, [target] * len(chunk), conf_thres,
-                            max_objects_per_prompt, nms_iou,
-                        )
+                    dets_per_prompt = self._decode_chunk(
+                        vision, chunk, target, conf_thres,
+                        max_objects_per_prompt, nms_iou,
+                    )
                     for prompt, dets in zip(chunk, dets_per_prompt):
                         for det in dets:
                             det.label = prompt
                         out.append(dets)
                 i = j
         return out
+
+    def _decode_chunk(self, vision, chunk, target, conf_thres, max_objects, nms_iou):
+        """Decode one prompt chunk against one image's vision embedding."""
+        text_embeds, text_mask = self._text_batch(chunk)
+        if text_mask is None:  # no padding mask -> per-prompt fallback
+            return [
+                self._decode_one(vision, p, target, conf_thres, max_objects, nms_iou)
+                for p in chunk
+            ]
+        with self._torch.no_grad():
+            outputs = self._model(
+                vision_embeds=self._repeat_vision(vision, len(chunk)),
+                text_embeds=text_embeds,
+                attention_mask=text_mask,
+            )
+        return self._postprocess(
+            outputs, [target] * len(chunk), conf_thres, max_objects, nms_iou,
+        )
+
+    def _slice_vision(self, vision, idx: int):
+        """Pick image ``idx`` out of a batched vision-encoder output."""
+        return types.SimpleNamespace(
+            fpn_hidden_states=[
+                t[idx:idx + 1] for t in vision.fpn_hidden_states
+            ],
+            fpn_position_encoding=[
+                t[idx:idx + 1] for t in vision.fpn_position_encoding
+            ],
+            hidden_states=None,
+            attentions=None,
+        )
 
     def _vision_embedding(self, image_rgb: np.ndarray):
         """Run the vision encoder once for one image (the expensive part)."""

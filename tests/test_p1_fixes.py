@@ -1,0 +1,380 @@
+"""Regression tests for the P1 fixes:
+
+- scan_images is case-insensitive and can exclude out_dir
+- output stems flatten nested paths consistently for viz/export
+- semantic palette handles more than 16 classes
+- build_viz honors limit and isolates corrupt files
+- imwrite_safe writes atomically (no temp leftovers)
+- depth phase drains in-flight writes on KeyboardInterrupt
+- QA counts zero-detection images and ranks them first for review
+- export_ultralytics keeps nested paths distinct and skips missing sources
+- init refuses to overwrite run.yaml unless --force
+- engine cache is keyed by provider + hf_id
+"""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+import yaml
+from rich.console import Console
+from rich.progress import Progress
+from typer.testing import CliRunner
+
+from assistlabel import runner as runner_mod
+from assistlabel.cli import app
+from assistlabel.core.config import load_run_config
+from assistlabel.core.engine import Detection
+from assistlabel.core.pipeline import Manifest, RunReport
+from assistlabel.engines.mock import MockDepthEngine
+from assistlabel.io.annotations import coco_empty_store, coco_upsert_image, export_ultralytics
+from assistlabel.io.dataset import out_paths, output_stem, scan_images
+from assistlabel.io.depth_io import imwrite_safe, save_depth_png
+from assistlabel.qa import collect_stats, sample_review_list
+from assistlabel.runner import _run_depth_phase, _run_detect_phase, _semantic_palette, build_viz
+
+
+# -- scan_images ------------------------------------------------------------
+def test_scan_images_case_insensitive_patterns_and_exclude(tmp_path):
+    raw = tmp_path / "raw"
+    (raw / "sub").mkdir(parents=True)
+    (raw / "out").mkdir()
+    for name in ["a.JPG", "b.jpg", "sub/C.PNG", "sub/OUT.JPG"]:
+        (raw / name).write_bytes(b"x")
+    (raw / "out" / "generated.jpg").write_bytes(b"x")
+
+    found = [p.relative_to(raw).as_posix() for p in scan_images(raw, ["*.jpg"], exclude_dir=raw / "out")]
+    assert found == ["a.JPG", "b.jpg", "sub/OUT.JPG"]
+    pngs = [p.name for p in scan_images(raw, ["*.png"], exclude_dir=raw / "out")]
+    assert pngs == ["C.PNG"]
+
+
+def test_output_stem_flattens_nested_paths(tmp_path):
+    raw = tmp_path / "raw"
+    (raw / "a").mkdir(parents=True)
+    (raw / "b").mkdir(parents=True)
+    p1 = raw / "a" / "img.png"
+    p2 = raw / "b" / "img.png"
+    assert output_stem(p1, raw) == "a__img"
+    assert output_stem(p2, raw) == "b__img"
+    assert output_stem(raw / "top.png", raw) == "top"
+
+
+# -- visualizations ---------------------------------------------------------
+def _viz_project(tmp_path, nested: bool = False):
+    raw = tmp_path / "raw"
+    raw.mkdir(parents=True)
+    rng = np.random.default_rng(3)
+    if nested:
+        for sub in ("a", "b"):
+            (raw / sub).mkdir()
+            cv2.imwrite(
+                str(raw / sub / "img.png"),
+                rng.integers(0, 255, (40, 60, 3), dtype=np.uint8),
+            )
+    else:
+        for i in range(2):
+            cv2.imwrite(
+                str(raw / f"img{i}.png"),
+                rng.integers(0, 255, (40, 60, 3), dtype=np.uint8),
+            )
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth", "detect"],
+        "depth": {"model": "mock-depth", "device": "cpu"},
+        "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
+    }, sort_keys=False), encoding="utf-8")
+    return load_run_config(cfg_path), cfg_path
+
+
+def test_semantic_palette_covers_many_classes():
+    pal = _semantic_palette(32)
+    assert pal.shape == (32, 3)
+    assert not np.array_equal(pal[16], pal[20])
+    assert not np.array_equal(pal[20], pal[28])
+
+
+def test_build_viz_nested_no_collision_and_limit(tmp_path):
+    cfg, _ = _viz_project(tmp_path, nested=True)
+    runner_mod.run_pipeline(cfg, ["depth", "detect"], resume=False)
+
+    counts = build_viz(cfg, ["depth", "detect", "semantic"], limit=1)
+    assert counts == {"depth": 1, "detect": 1, "semantic": 1}
+
+    counts = build_viz(cfg, ["depth", "detect", "semantic"])
+    assert counts == {"depth": 2, "detect": 2, "semantic": 2}
+    out = cfg.dataset.out_dir
+    for kind in ("depth_viz", "detect_viz", "semantic_viz"):
+        assert (out / kind / "a__img.jpg").exists()
+        assert (out / kind / "b__img.jpg").exists()
+
+
+def test_build_viz_skips_corrupt_depth_file(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    out = cfg.dataset.out_dir
+    save_depth_png(np.full((20, 20), 5.0, np.float32), out / "depth" / "a.png")
+    save_depth_png(np.full((20, 20), 6.0, np.float32), out / "depth" / "b.png")
+    (out / "depth" / "c.png").write_bytes(b"not-a-png")
+    counts = build_viz(cfg, ["depth"])
+    assert counts["depth"] == 2
+    assert (out / "depth_viz" / "a.jpg").exists()
+    assert (out / "depth_viz" / "b.jpg").exists()
+
+
+# -- atomic image write -----------------------------------------------------
+def test_imwrite_safe_atomic_replaces_without_temp_leftovers(tmp_path):
+    p = tmp_path / "x.png"
+    imwrite_safe(p, np.zeros((10, 10, 3), np.uint8))
+    first = p.read_bytes()
+    imwrite_safe(p, np.full((10, 10, 3), 200, np.uint8))
+    assert p.read_bytes() != first
+    leftovers = list(tmp_path.glob(".img_*"))
+    assert leftovers == []
+
+
+# -- depth phase interruption ----------------------------------------------
+class _InterruptDepthEngine(MockDepthEngine):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def infer_batch(self, images, **params):
+        self.calls += 1
+        if self.calls == 2:
+            raise KeyboardInterrupt()
+        return super().infer_batch(images, **params)
+
+
+def test_depth_phase_drains_writes_on_keyboard_interrupt(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    cfg.tasks = ["depth"]
+    cfg.depth.batch_size = 1
+    images = scan_images(cfg.dataset.image_dir)
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=len(images))
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("depth", total=len(images))
+        with pytest.raises(KeyboardInterrupt):
+            _run_depth_phase(cfg, _InterruptDepthEngine(), images, manifest, report, progress, pid)
+
+    assert report.processed == 1
+    assert report.failed == 0
+    assert manifest.is_done(str(images[0]), "depth")
+    paths = out_paths(cfg.dataset.out_dir, images[0], cfg.dataset.image_dir)
+    assert paths["depth_png"].exists()
+
+
+# -- QA ---------------------------------------------------------------------
+def test_qa_counts_zero_detection_images_and_reviews_them_first(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    coco = coco_empty_store(["car"])
+    iid1 = coco_upsert_image(coco, "with.png", 10, 10)
+    coco_upsert_image(coco, "empty.png", 10, 10)
+    coco["annotations"].append({
+        "id": 1, "image_id": iid1, "category_id": 1,
+        "segmentation": [], "bbox": [1, 1, 2, 2], "area": 4,
+        "iscrowd": 0, "score": 0.8,
+    })
+    (out / "annotations.json").write_text(json.dumps(coco), encoding="utf-8")
+
+    stats = collect_stats(out)
+    assert stats["objects_per_image"]["mean"] == 0.5
+    assert stats["objects_per_image"]["min"] == 0
+    assert sample_review_list(out, n=2)[0] == "empty.png"
+
+
+# -- ultralytics export -----------------------------------------------------
+def test_export_ultralytics_nested_no_collision_and_missing_source_skipped(tmp_path):
+    raw = tmp_path / "raw"
+    (raw / "a").mkdir(parents=True)
+    (raw / "b").mkdir(parents=True)
+    for sub in ("a", "b"):
+        cv2.imwrite(str(raw / sub / "img.jpg"), np.zeros((20, 20, 3), np.uint8))
+
+    coco = coco_empty_store(["car"])
+    for name in ("a/img.jpg", "b/img.jpg", "missing/img.jpg"):
+        iid = coco_upsert_image(coco, name, 20, 20)
+        coco["annotations"].append({
+            "id": iid, "image_id": iid, "category_id": 1,
+            "segmentation": [], "bbox": [1, 1, 10, 10], "area": 100,
+            "iscrowd": 0, "score": 0.9,
+        })
+    coco_path = tmp_path / "annotations.json"
+    coco_path.write_text(json.dumps(coco), encoding="utf-8")
+
+    stats = export_ultralytics(coco_path, tmp_path / "ultra", image_dir=raw, split=0.5, seed=0)
+    assert stats["train"] + stats["val"] == 2
+    images = sorted(p.name for p in (tmp_path / "ultra" / "images").rglob("*") if p.is_file())
+    labels = sorted(p.name for p in (tmp_path / "ultra" / "labels").rglob("*") if p.is_file())
+    assert images == ["a__img.jpg", "b__img.jpg"]
+    assert labels == ["a__img.txt", "b__img.txt"]
+
+
+# -- CLI init ---------------------------------------------------------------
+def test_init_refuses_overwrite_without_force(tmp_path):
+    r = CliRunner()
+    res1 = r.invoke(app, ["init", "--dir", str(tmp_path), "--engine", "mock"])
+    assert res1.exit_code == 0, res1.output
+    run_yaml = tmp_path / "run.yaml"
+    run_yaml.write_text("custom: true\n", encoding="utf-8")
+
+    res2 = r.invoke(app, ["init", "--dir", str(tmp_path), "--engine", "mock"])
+    assert res2.exit_code == 1
+    assert run_yaml.read_text(encoding="utf-8") == "custom: true\n"
+
+    res3 = r.invoke(app, ["init", "--dir", str(tmp_path), "--engine", "mock", "--force"])
+    assert res3.exit_code == 0
+    assert "detect:" in run_yaml.read_text(encoding="utf-8")
+
+
+# -- engine cache -----------------------------------------------------------
+def test_engine_cache_keyed_by_provider_and_hf_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner_mod, "_ENGINE_CACHE", {})
+    e1 = runner_mod.build_engine("depth_anything3", "org/model-a", {})
+    e2 = runner_mod.build_engine("depth_anything3", "org/model-b", {})
+    e3 = runner_mod.build_engine("depth_anything3", "org/model-a", {})
+    assert e1 is not e2
+    assert e3 is e1
+
+
+# -- robustness -------------------------------------------------------------
+def test_corrupt_annotations_json_recovered_from_journal(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    runner_mod.run_pipeline(cfg, ["detect"], resume=False)
+    coco_path = cfg.dataset.out_dir / "annotations.json"
+    coco_path.write_text("{truncated", encoding="utf-8")
+
+    report = runner_mod.run_pipeline(cfg, ["detect"], resume=True)
+    assert report.failed == 0
+    backup = coco_path.with_name(coco_path.name + ".corrupt")
+    assert backup.exists()
+    coco = json.loads(coco_path.read_text(encoding="utf-8"))
+    assert len(coco["images"]) == 2
+    from assistlabel.verify import verify_outputs
+    assert verify_outputs(cfg) == []
+
+
+def test_disk_precheck_counts_only_pending_images(tmp_path, monkeypatch):
+    cfg, _ = _viz_project(tmp_path)
+    runner_mod.run_pipeline(cfg, ["detect"], resume=False)
+    monkeypatch.setattr(runner_mod, "_disk_free_bytes", lambda _p: 1)
+    # everything is done -> no pending output estimate, resume must not fail
+    report = runner_mod.run_pipeline(cfg, ["detect"], resume=True)
+    assert report.skipped == 2
+    # a non-resume run still needs space and must abort
+    with pytest.raises(RuntimeError, match="Estimated output"):
+        runner_mod.run_pipeline(cfg, ["detect"], resume=False)
+
+
+def test_detect_image_batch_groups_requests(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(3):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["detect"],
+        "detect": {
+            "model": "mock-detect", "device": "cpu", "image_batch": 2,
+            "classes": {"car": "car"},
+        },
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+    assert cfg.detect.image_batch == 2
+
+    class _BatchEngine:
+        def __init__(self):
+            self.params = {}
+            self.batch_sizes = []
+            self.single_calls = 0
+
+        def validate_prompts(self, prompts):
+            pass
+
+        def _dets(self, prompts):
+            h, w = 20, 24
+            mask = np.zeros((h, w), bool)
+            mask[2:6, 2:6] = True
+            return [Detection(label=prompts[0], score=0.9, box=(2, 2, 6, 6), mask=mask)]
+
+        def infer(self, image_rgb, prompts=None, **kwargs):
+            self.single_calls += 1
+            return self._dets(prompts)
+
+        def infer_many(self, images_rgb, prompts=None, **kwargs):
+            self.batch_sizes.append(len(images_rgb))
+            return [self._dets(prompts) for _ in images_rgb]
+
+    images = scan_images(raw)
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=3)
+    engine = _BatchEngine()
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("detect", total=3)
+        _run_detect_phase(
+            cfg, engine, images, manifest, report, progress, pid,
+            ontology_hash="h", coco_path=cfg.dataset.out_dir / "annotations.json",
+        )
+    assert engine.batch_sizes == [2] and engine.single_calls == 1
+    assert report.processed == 3 and report.failed == 0
+    coco = json.loads((cfg.dataset.out_dir / "annotations.json").read_text(encoding="utf-8"))
+    assert len(coco["images"]) == 3 and len(coco["annotations"]) == 3
+
+
+def test_detect_image_batch_failure_falls_back_per_image(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(2):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["detect"],
+        "detect": {
+            "model": "mock-detect", "device": "cpu", "image_batch": 2,
+            "classes": {"car": "car"},
+        },
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+
+    class _FailingBatchEngine:
+        def __init__(self):
+            self.params = {}
+            self.single_calls = 0
+
+        def validate_prompts(self, prompts):
+            pass
+
+        def infer(self, image_rgb, prompts=None, **kwargs):
+            self.single_calls += 1
+            h, w = image_rgb.shape[:2]
+            mask = np.zeros((h, w), bool)
+            mask[2:6, 2:6] = True
+            return [Detection(label=prompts[0], score=0.9, box=(2, 2, 6, 6), mask=mask)]
+
+        def infer_many(self, images_rgb, prompts=None, **kwargs):
+            raise RuntimeError("simulated vision batch OOM")
+
+    images = scan_images(raw)
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=2)
+    engine = _FailingBatchEngine()
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("detect", total=2)
+        _run_detect_phase(
+            cfg, engine, images, manifest, report, progress, pid,
+            ontology_hash="h", coco_path=cfg.dataset.out_dir / "annotations.json",
+        )
+    assert engine.single_calls == 2
+    assert report.processed == 2 and report.failed == 0

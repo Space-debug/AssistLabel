@@ -4,7 +4,7 @@
 
 - **深度真值**：Depth Anything V3（默认）/ V2 批量刷 16-bit 深度图（毫米，KITTI 约定）
 - **检测 + 实例分割**：SAM3 文本概念提示批量生成框 + polygon/RLE 实例掩码
-- **语义分割**：同步产出按类别索引的单通道语义 PNG（0=背景）
+- **语义分割**：实例掩码写入 COCO（polygon/RLE），`assistlabel viz` 可按类别上色生成 `semantic_viz/`
 - **断点续跑**：manifest.jsonl 驱动，中断后重跑自动跳过已完成图像
 
 设计文档见 [PLAN.md](PLAN.md)，迭代计划见 [IMPROVEMENTS.md](IMPROVEMENTS.md)。
@@ -70,7 +70,8 @@ assistlabel init --dir mydata
 
 # 3) 试跑 20 张：先确认检出/深度合理，再放量（廉价试错）
 assistlabel run -c mydata/run.yaml --limit 20
-#    打开 mydata/labeled/ 下 detect_viz\ 与 depth_viz\ 人工核对
+#    生成预览后打开 mydata/labeled/ 下 detect_viz/ 与 depth_viz/ 人工核对
+assistlabel viz -c mydata/run.yaml --limit 20
 
 # 4) 全量：Ctrl+C 随时中断，重跑自动跳过已完成图像
 assistlabel run -c mydata/run.yaml
@@ -116,6 +117,7 @@ detect:
   max_objects_per_prompt: 50     # 每个提示词最多保留的检测数
   nms_iou: 0.7                   # 类内 NMS
   # prompt_batch: 8              # 每次 forward 解码的提示词数（默认 4；≥16GB 卡可设 8）
+  # image_batch: 2               # 每批视觉编码的图像数（默认 1；≥24GB 卡可设 2-4）
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   prefetch: 2                    # 解码预取队列深度
   write_workers: 2               # COCO/semantic 写盘线程（与推理重叠）
@@ -269,9 +271,11 @@ TF32（Ampere+ 显卡免费加速）、按处理分辨率精确分桶批处理�
 导致的深度错位）、
 批量推理失败自动降级为逐图（防 OOM 连坐）。
 
-SAM3 检测阶段按图调用：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用；
+SAM3 检测阶段：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用；
 多个提示词在 decoder 侧合批（`detect.prompt_batch`，默认 4，≥16GB 卡可设 8）；
-每张图之后只对保留的实例分块做原分辨率插值（不再为全部候选生成 int64 全尺寸掩码）。
+可用 `detect.image_batch`（默认 1，≥24GB 卡可试 2-4）把多张图的视觉编码合批，
+失败会自动减半降级。每张图之后只对保留的实例分块做原分辨率插值（不再为全部候选
+生成 int64 全尺寸掩码）。
 `detect.conf_thres` 调高可进一步减少候选与写盘量。
 
 ---
@@ -314,7 +318,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 76 passed
+pytest tests/ -q   # 110 passed, 3 skipped (GPU tests optional)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

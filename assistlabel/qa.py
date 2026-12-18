@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from .io.dataset import out_paths
+from .io.depth_io import imread_unchanged
 
 SCORE_BUCKETS = [0.5, 0.6, 0.7, 0.8, 0.9, 1.01]
 
@@ -44,8 +45,10 @@ def collect_stats(out_dir: str | Path) -> dict:
                 low = SCORE_BUCKETS[i - 1] if i else 0.0
                 score_hist[f"{low:.1f}-{edge:.1f}"] += 1
                 break
-    per_image = Counter(a["image_id"] for a in coco.get("annotations", [])).values()
-    counts = list(per_image)
+    # include labeled images with zero detections; otherwise the mean is
+    # biased upward and missed-detection images are invisible in QA stats
+    per_image = Counter(a["image_id"] for a in coco.get("annotations", []))
+    counts = [per_image.get(im["id"], 0) for im in coco.get("images", [])]
 
     # depth validity: sampled from the depth PNGs (capped for big sets)
     ratios = _sample_depth_valid_ratios(out_dir, limit=200)
@@ -72,7 +75,7 @@ def _sample_depth_valid_ratios(out_dir: Path, limit: int = 200) -> list[float]:
     if not depth_dir.is_dir():
         return ratios
     for p in sorted(depth_dir.glob("*.png"))[:limit]:
-        raw = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+        raw = imread_unchanged(p)
         if raw is None or raw.dtype != np.uint16:
             continue
         ratios.append(round(float((raw > 0).mean()), 4))
@@ -128,6 +131,11 @@ def sample_review_list(out_dir: str | Path, n: int = 50, seed: int = 0) -> list[
         iid = ann.get("image_id")
         s = float(ann.get("score", 1.0))
         min_score[iid] = min(min_score.get(iid, 1.01), s)
-    ranked = sorted(min_score.items(), key=lambda kv: kv[1])
+    # zero-detection images are the most likely false negatives, so rank them
+    # first (score 0.0) instead of excluding them from the review list
+    ranked = sorted(
+        ((iid, min_score.get(iid, 0.0)) for iid in files),
+        key=lambda kv: kv[1],
+    )
     picked = [files[iid] for iid, _ in ranked[:n]]
     return picked

@@ -83,11 +83,17 @@ class DetectCfg(BaseModel):
         description="Prompts decoded per forward; None = engine default (4). "
         "Raise to 8 on >=16GB GPUs with more classes",
     )
+    image_batch: int = Field(
+        default=1,
+        ge=1,
+        description="Images vision-encoded together per detect batch (default 1; "
+        "try 2-4 on >=24GB GPUs). Vision features are still decoded per image.",
+    )
     seg_format: str = Field(
         default="polygon", description="COCO segmentation format: polygon | rle"
     )
     prefetch: int = Field(default=2, ge=1, description="Decoded images kept ahead of the GPU")
-    write_workers: int = Field(default=2, ge=1, description="Threads writing COCO/semantic while GPU infers")
+    write_workers: int = Field(default=2, ge=1, description="Threads encoding COCO fragments while GPU infers")
     classes: dict[str, str | DetectClassSpec] = Field(
         default_factory=dict,
         description=(

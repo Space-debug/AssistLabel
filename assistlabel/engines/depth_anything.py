@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..core.engine import BaseEngine, EngineError
+from ..core.engine import BaseEngine, EngineError, weight_dtype
 from ..io.depth_io import dequantize_uint16_to_m, quantize_m_to_uint16  # noqa: F401 (re-export convenience)
 
 RELATIVE_NOTE = (
@@ -44,7 +44,8 @@ class DepthAnythingEngine(BaseEngine):
 
         self._torch = torch
         self.device = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
-        dtype = torch.float16 if (half and self.device == "cuda") else torch.float32
+        # same policy as DA3/SAM3: half = bf16 weights on CUDA (fp32 otherwise)
+        dtype = weight_dtype(torch, self.device, half)
 
         if self.device == "cuda":
             torch.backends.cudnn.benchmark = True  # fixed-size inputs -> pick fastest kernels
@@ -70,8 +71,11 @@ class DepthAnythingEngine(BaseEngine):
         torch = self._torch
         inputs = self._processor(images=images_rgb, return_tensors="pt")
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
-        use_autocast = self.device == "cuda" and next(self._model.parameters()).dtype == torch.float16
-        with torch.no_grad():
+        use_bf16 = (
+            self.device == "cuda"
+            and next(self._model.parameters()).dtype == torch.bfloat16
+        )
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16), torch.no_grad():
             outputs = self._model(**inputs)
             pred = outputs.predicted_depth  # (B, h', w') or (h', w') for B=1
             if pred.ndim == 2:
@@ -83,7 +87,10 @@ class DepthAnythingEngine(BaseEngine):
                     mode="bicubic", align_corners=False,
                 )
                 out.append(p[0, 0].float().cpu().numpy())
-        depth_meta = {"model": self.hf_id, "dtype": "fp16" if use_autocast else "fp32"}
+        depth_meta = {
+            "model": self.hf_id,
+            "dtype": "bf16-weights/bf16-autocast" if use_bf16 else "fp32",
+        }
         return [{"depth_m": d.astype(np.float32), "meta": depth_meta} for d in out]
 
     def infer(self, image_rgb: np.ndarray, **params) -> dict:

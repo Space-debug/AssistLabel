@@ -4,23 +4,24 @@ Phases run serially (depth -> detect) so one GPU serves all engines.
 
 Outputs (per the user-facing layout):
 
-- ``annotations.json``  COCO instance seg+det (RLE masks, bbox, score,
-  per-object depth stats)
-- ``semantic/<stem>.png``      class-index masks (0=background, i=ontology order)
-- ``depth/<stem>.png``         16-bit millimeters (KITTI convention)
+- ``annotations.json``  COCO instance seg+det (polygon/RLE masks, bbox, score)
+- ``annotations.jsonl`` append-only detect journal used to rebuild the COCO file
+- ``depth/<stem>.png``  16-bit millimeters (KITTI convention)
 
 The depth phase is a three-stage pipeline for maximum throughput on large
 datasets: a producer thread decodes images ahead of the GPU (``prefetch``),
 the GPU runs true batched inference (``batch_size``, orientation-bucketed),
 and a thread pool writes PNGs while the GPU infers the next batch. The
-detect phase mirrors this: decode -> (image, prompt) pair inference -> COCO /
-semantic / viz writes. Batch-level failures (OOM) degrade to per-image so one
+detect phase mirrors this: decode -> (image, prompt) inference -> journal /
+COCO fragments. Batch-level failures (OOM) degrade to per-image so one
 bad image never poisons its batch.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import queue
 import shutil
 import threading
@@ -53,15 +54,26 @@ from .io.annotations import (
     fragment_store_path,
     fragment_store_rewrite,
 )
-from .io.dataset import file_hash, out_paths, scan_images
-from .io.depth_io import pseudocolor, read_depth_png, save_depth_png
+from .io.dataset import (
+    file_hash,
+    out_paths,
+    output_stem,
+    relative_image_name,
+    scan_images,
+)
+from .io.depth_io import (
+    imwrite_safe,
+    pseudocolor,
+    read_depth_png,
+    save_depth_png,
+)
 from .viz.overlay import draw_detections
-
-import json as _json  # build_viz 读取 detect COCO 使用
 
 console = Console()
 
-_ENGINE_CACHE: dict[str, BaseEngine] = {}
+# keyed by (provider, hf_id): changing model key in one process must not reuse
+# weights from a different checkpoint
+_ENGINE_CACHE: dict[tuple[str, str], BaseEngine] = {}
 
 
 def quiet_progress() -> None:
@@ -121,8 +133,9 @@ def _warmup_task(progress: Progress, label: str):
 
 
 def build_engine(provider: str, hf_id: str, params: dict) -> BaseEngine:
-    if provider in _ENGINE_CACHE:
-        cached = _ENGINE_CACHE[provider]
+    key = (provider, hf_id)
+    if key in _ENGINE_CACHE:
+        cached = _ENGINE_CACHE[key]
         if params and hasattr(cached, "params"):
             cached.params.update(params)  # keep per-run tweaks (e.g. prompt_batch)
         return cached
@@ -138,7 +151,7 @@ def build_engine(provider: str, hf_id: str, params: dict) -> BaseEngine:
         engine = MockDetectEngine(params)
     else:
         raise EngineError(f"Unknown engine provider '{provider}'")
-    _ENGINE_CACHE[provider] = engine
+    _ENGINE_CACHE[key] = engine
     return engine
 
 
@@ -157,22 +170,12 @@ def _read_image_rgb(path: Path) -> np.ndarray:
 
 
 def _write_image_jpg(path: Path, img_bgr: np.ndarray) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    ok, buf = cv2.imencode(path.suffix, img_bgr)
-    if ok:
-        buf.tofile(str(path))
+    imwrite_safe(path, img_bgr)
 
 
 def _relative_name(image_path: Path, image_dir: Path | None) -> str:
     """Portable COCO file_name: relative to image_dir, forward slashes."""
-    import os
-
-    if image_dir is not None:
-        try:
-            return os.path.relpath(image_path, image_dir).replace("\\", "/")
-        except ValueError:
-            pass
-    return image_path.name
+    return relative_image_name(image_path, image_dir)
 
 
 def _engine_params(spec) -> dict:
@@ -319,31 +322,41 @@ def _run_depth_phase(
         items, batch = batch, []
         results = infer_results(items)      # GPU busy
         if prev_futs:
-            collect(prev_futs)              # previous batch's writes (likely done)
+            done_futs, prev_futs = prev_futs, []
+            collect(done_futs)              # previous batch's writes (likely done)
         prev_futs = submit_writes(items, results)
 
-    while True:
-        item = q.get()
-        if item is sentinel:
-            break
-        path, img, err = item
-        if err is not None:
-            manifest.mark(str(path), "depth", STATUS_FAILED, error=str(err))
-            report.failed += 1
-            report.failures.append({"image": str(path), "task": "depth", "error": str(err)})
-            progress.advance(pid, 1)
-            continue
-        # exact processed-resolution bucketing: DA3 center-crops mixed-size
-        # batches to the smallest member, which would corrupt depth geometry
-        key = engine.batch_key(img)
-        if batch and (len(batch) >= runtime_batch[0] or key != batch_key):
-            flush()
-        batch.append((path, img))
-        batch_key = key
-    flush()
-    if prev_futs:
-        collect(prev_futs)
-    write_pool.shutdown(wait=True)
+    try:
+        while True:
+            item = q.get()
+            if item is sentinel:
+                break
+            path, img, err = item
+            if err is not None:
+                manifest.mark(str(path), "depth", STATUS_FAILED, error=str(err))
+                report.failed += 1
+                report.failures.append({"image": str(path), "task": "depth", "error": str(err)})
+                progress.advance(pid, 1)
+                continue
+            # exact processed-resolution bucketing: DA3 center-crops mixed-size
+            # batches to the smallest member, which would corrupt depth geometry
+            key = engine.batch_key(img)
+            if batch and (len(batch) >= runtime_batch[0] or key != batch_key):
+                flush()
+            batch.append((path, img))
+            batch_key = key
+        flush()
+        if prev_futs:
+            done_futs, prev_futs = prev_futs, []
+            collect(done_futs)
+    finally:
+        # always drain in-flight writes on Ctrl+C / engine errors so their
+        # manifest marks land before run_pipeline saves and releases the lock
+        write_pool.shutdown(wait=True)
+        if prev_futs:
+            done_futs, prev_futs = prev_futs, []
+            collect(done_futs)
+        clear_warmup()
 
 
 
@@ -351,6 +364,46 @@ def _run_depth_phase(
 # ---------------------------------------------------------------------------
 # viz builder: 从已有标注产物生成/刷新 *_viz 可视化（不重新推理）
 # ---------------------------------------------------------------------------
+def _semantic_palette(n: int) -> np.ndarray:
+    """Color palette indexed by category_id (0 = background black).
+
+    Handles arbitrary class counts instead of clipping everything above the
+    16-color base palette to the same color.
+    """
+    base = [
+        [0, 0, 0], [180, 119, 31], [255, 127, 14], [44, 160, 44],
+        [214, 39, 40], [148, 103, 189], [140, 86, 75], [227, 119, 194],
+        [127, 127, 127], [31, 119, 180], [255, 127, 14], [44, 160, 44],
+        [214, 39, 40], [148, 103, 189], [140, 86, 75], [227, 119, 194],
+    ]
+    n = max(int(n), 1)
+    if n <= len(base):
+        return np.array(base[:n], dtype=np.uint8)
+    out = np.zeros((n, 3), dtype=np.uint8)
+    out[:len(base)] = np.array(base, dtype=np.uint8)
+    for cid in range(len(base), n):
+        hue = int((cid * 137.508) % 180)
+        hsv = np.uint8([[[hue, 200, 230]]])
+        bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0]
+        out[cid] = (int(bgr[0]), int(bgr[1]), int(bgr[2]))
+    return out
+
+
+def _seg_to_mask(seg, h: int, w: int) -> np.ndarray | None:
+    """Decode one COCO segmentation (RLE dict or polygon list) to bool mask."""
+    from .io.annotations import rle_decode
+
+    if isinstance(seg, dict):
+        return rle_decode(seg)
+    if isinstance(seg, list) and seg:
+        m = np.zeros((h, w), dtype=np.uint8)
+        for poly in seg:
+            pts = np.asarray(poly, dtype=np.int32).reshape(-1, 2)
+            cv2.fillPoly(m, [pts], 1)
+        return m.astype(bool)
+    return None
+
+
 def build_viz(
     cfg: RunConfig,
     kinds: list[str] | None = None,
@@ -359,119 +412,123 @@ def build_viz(
     """Regenerate ``depth_viz/ detect_viz/ semantic_viz/`` from stored
     annotations. Never re-runs inference; safe to repeat (overwrites).
 
-    ``kinds`` filters which visualizations to build (default all).
+    ``kinds`` filters which visualizations to build (default all); ``limit``
+    caps the number of images handled per kind (pilot previews).
     """
-    import json as _json
+    from .io.annotations import coco_load
 
     tasks = set(kinds or ["depth", "detect", "semantic"])
     out_dir = Path(cfg.dataset.out_dir)
+    image_dir = Path(cfg.dataset.image_dir)
     counts = {"depth": 0, "detect": 0, "semantic": 0}
+
+    def capped(seq):
+        seq = list(seq)
+        if limit is None:
+            return seq
+        return seq[:max(0, int(limit))]
 
     # depth: depth/*.png -> depth_viz/*.jpg（turbo 伪彩）
     if "depth" in tasks:
+        depth_dir = out_dir / "depth"
         depth_viz = out_dir / "depth_viz"
         depth_viz.mkdir(parents=True, exist_ok=True)
-        for p in sorted((out_dir / "depth").glob("*.png")):
-            d = read_depth_png(p)
-            _write_image_jpg(depth_viz / (p.stem + ".jpg"), pseudocolor(d))
-            counts["depth"] += 1
+        files = sorted(depth_dir.glob("*.png")) if depth_dir.is_dir() else []
+        for p in capped(files):
+            try:
+                d = read_depth_png(p)
+                _write_image_jpg(depth_viz / (p.stem + ".jpg"), pseudocolor(d))
+                counts["depth"] += 1
+            except Exception as exc:  # noqa: BLE001 - skip corrupt file, keep going
+                console.print(f"[yellow]depth viz skipped {p.name}: {exc}[/]")
 
-    # semantic: semantic_viz/*.jpg（从 COCO RLE 解码按类别上色）
-    if "semantic" in tasks:
-        from .io.annotations import coco_load, rle_decode
-
+    # annotations.json is shared by semantic and detect previews
+    coco = None
+    if tasks & {"semantic", "detect"}:
         coco_path = out_dir / "annotations.json"
-        if not coco_path.exists():
-            console.print(f"[yellow]semantic: skipped ({coco_path} not found) - run the detect task first[/]")
-            return counts
-        coco = coco_load(coco_path)
+        if coco_path.exists():
+            coco = coco_load(coco_path)
+        else:
+            console.print(
+                f"[yellow]viz: skipped semantic/detect ({coco_path} not found) "
+                f"- run the detect task first[/]"
+            )
+
+    # semantic: semantic_viz/*.jpg（从 COCO RLE/polygon 解码按类别上色）
+    if "semantic" in tasks and coco is not None:
         cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
-        palette = np.array([
-            [0, 0, 0], [180, 119, 31], [255, 127, 14], [44, 160, 44],
-            [214, 39, 40], [148, 103, 189], [140, 86, 75], [227, 119, 194],
-            [127, 127, 127], [31, 119, 180], [255, 127, 14], [44, 160, 44],
-            [214, 39, 40], [148, 103, 189], [140, 86, 75], [227, 119, 194],
-        ], dtype=np.uint8)  # 索引 = category_id（0=背景黑）
+        max_cid = max(
+            list(cats) + [a.get("category_id", 0) for a in coco.get("annotations", [])],
+            default=0,
+        )
+        palette = _semantic_palette(max(int(max_cid), 0) + 1)
         sem_viz_dir = out_dir / "semantic_viz"
         sem_viz_dir.mkdir(parents=True, exist_ok=True)
         anns_by_img: dict[int, list[dict]] = {}
         for ann in coco.get("annotations", []):
             anns_by_img.setdefault(ann["image_id"], []).append(ann)
 
-        for im in coco.get("images", []):
-            h, w = im.get("height", 0), im.get("width", 0)
-            if h <= 0 or w <= 0:
-                continue
-            canvas = np.zeros((h, w), dtype=np.uint8)
-            for ann in anns_by_img.get(im["id"], []):
-                seg = ann["segmentation"]
-                if isinstance(seg, dict):
-                    mask = rle_decode(seg)
-                elif isinstance(seg, list) and seg:
-                    # polygon format -> rasterize
-                    m = np.zeros((h, w), dtype=np.uint8)
-                    for poly in seg:
-                        pts = np.asarray(poly, dtype=np.int32).reshape(-1, 2)
-                        cv2.fillPoly(m, [pts], 1)
-                    mask = m.astype(bool)
-                else:
+        for im in capped(coco.get("images", [])):
+            try:
+                h, w = im.get("height", 0), im.get("width", 0)
+                if h <= 0 or w <= 0:
                     continue
-                canvas[mask] = ann.get("category_id", 0)
-            color = palette[np.clip(canvas, 0, len(palette) - 1)]
-            stem = Path(im["file_name"]).stem
-            _write_image_jpg(sem_viz_dir / (stem + ".jpg"), color)
-            counts["semantic"] += 1
+                canvas = np.zeros((h, w), dtype=np.uint8)
+                for ann in anns_by_img.get(im["id"], []):
+                    mask = _seg_to_mask(ann["segmentation"], h, w)
+                    if mask is None:
+                        continue
+                    cid = ann.get("category_id", 0)
+                    if 0 <= cid < len(palette):
+                        canvas[mask] = cid
+                color = palette[np.clip(canvas, 0, len(palette) - 1)]
+                src = image_dir / im["file_name"]
+                stem = output_stem(src, image_dir)
+                _write_image_jpg(sem_viz_dir / (stem + ".jpg"), color)
+                counts["semantic"] += 1
+            except Exception as exc:  # noqa: BLE001
+                console.print(f"[yellow]semantic viz skipped {im.get('file_name')}: {exc}[/]")
 
-    # detect: COCO anns -> detect_viz/*.jpg（在源图上叠加 RLE 实例掩码 + 框 + 标签）
-    if "detect" in tasks:
-        from .io.annotations import coco_load, rle_decode
-
-        coco_path = out_dir / "annotations.json"
-        if not coco_path.exists():
-            console.print(f"[yellow]detect: skipped ({coco_path} not found) - run the detect task first[/]")
-            return counts
-        coco = coco_load(coco_path)
+    # detect: COCO anns -> detect_viz/*.jpg（在源图上叠加实例掩码 + 框 + 标签）
+    if "detect" in tasks and coco is not None:
         cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
+        class_ids = {name: cid for cid, name in cats.items()}
         anns_by_img: dict[int, list[dict]] = {}
         for ann in coco.get("annotations", []):
             anns_by_img.setdefault(ann["image_id"], []).append(ann)
         detect_viz_dir = out_dir / "detect_viz"
         detect_viz_dir.mkdir(parents=True, exist_ok=True)
 
-        from .core.engine import Detection as _Det
-
-        for im in coco.get("images", []):
-            src = Path(cfg.dataset.image_dir) / im["file_name"]
+        for im in capped(coco.get("images", [])):
+            src = image_dir / im["file_name"]
             if not src.exists():
                 console.print(f"[yellow]detect: source image missing {im['file_name']}, skipped[/]")
                 continue
-            rgb = _read_image_rgb(src)
-            dets: list[Detection] = []
-            for ann in anns_by_img.get(im["id"], []):
-                seg = ann["segmentation"]
-                if isinstance(seg, dict):
-                    mask = rle_decode(seg)
-                elif isinstance(seg, list) and seg:
-                    # polygon format -> rasterize
-                    import cv2 as _cv2
-
-                    m = np.zeros((im["height"], im["width"]), dtype=np.uint8)
-                    for poly in seg:
-                        pts = np.asarray(poly, dtype=np.int32).reshape(-1, 2)
-                        _cv2.fillPoly(m, [pts], 1)
-                    mask = m.astype(bool)
-                else:
-                    continue
-                bx = ann.get("bbox", [0, 0, 0, 0])
-                cat = cats.get(ann["category_id"], "?")
-                dets.append(Detection(
-                    label=cat, score=float(ann.get("score", 1.0)),
-                    box=(float(bx[0]), float(bx[1]), float(bx[0] + bx[2]), float(bx[1] + bx[3])),
-                    mask=mask,
-                ))
-            vis = draw_detections(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), dets)
-            _write_image_jpg(detect_viz_dir / (Path(im["file_name"]).stem + ".jpg"), vis)
-            counts["detect"] += 1
+            try:
+                h, w = im.get("height", 0), im.get("width", 0)
+                rgb = _read_image_rgb(src)
+                dets: list[Detection] = []
+                for ann in anns_by_img.get(im["id"], []):
+                    mask = _seg_to_mask(ann["segmentation"], h, w)
+                    if mask is None:
+                        continue
+                    bx = ann.get("bbox", [0, 0, 0, 0])
+                    cat = cats.get(ann["category_id"], "?")
+                    dets.append(Detection(
+                        label=cat, score=float(ann.get("score", 1.0)),
+                        box=(float(bx[0]), float(bx[1]),
+                             float(bx[0] + bx[2]), float(bx[1] + bx[3])),
+                        mask=mask,
+                    ))
+                vis = draw_detections(
+                    cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), dets,
+                    class_ids=class_ids,
+                )
+                stem = output_stem(src, image_dir)
+                _write_image_jpg(detect_viz_dir / (stem + ".jpg"), vis)
+                counts["detect"] += 1
+            except Exception as exc:  # noqa: BLE001
+                console.print(f"[yellow]detect viz skipped {im.get('file_name')}: {exc}[/]")
     return counts
 
 
@@ -485,15 +542,13 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
                        conf_by_class: dict[str, float] | None = None):
     """fn(image_path, rgb, dets) -> fragment for the COCO store.
 
-    Writes ``semantic/<stem>.png`` (class-index annotation) and returns a COCO
-    fragment (image entry + RLE annotations, standard fields only).
-
-    dets arrive labeled with their SAM3 prompt; the prompt -> ontology class
-    mapping (from prompts_by_class) is applied here — single mapping point.
-    ``conf_by_class`` maps every class to its *effective* threshold (per-class
-    override, falling back to the global ``conf_thres``); the phase passes the
-    engine only the floor across classes so no class is cut early.
-    可视化（detect_viz / semantic_viz）不在此处生成，统一由
+    Returns a COCO fragment (image entry + polygon/RLE annotations, standard
+    fields only). dets arrive labeled with their SAM3 prompt; the prompt ->
+    ontology class mapping (from prompts_by_class) is applied here — single
+    mapping point. ``conf_by_class`` maps every class to its *effective*
+    threshold (per-class override, falling back to the global ``conf_thres``);
+    the phase passes the engine only the floor across classes so no class is
+    cut early. 可视化（detect_viz / semantic_viz）不在此处生成，统一由
     ``assistlabel viz`` 按需产出。
     """
     prompt_to_class = {p: c for c, p in prompts_by_class}
@@ -614,6 +669,28 @@ def _detect_write_worker(write, manifest: Manifest, ontology_hash: str,
         return str(image_path), False, str(exc), None
 
 
+def _load_coco_or_recover(coco_path: Path) -> dict:
+    """Load annotations.json; back up an unreadable file and start empty.
+
+    The append-only journal can rebuild everything that was persisted, so a
+    truncated/corrupt COCO aggregate must not block a resumed run.
+    """
+    try:
+        return coco_load(coco_path)
+    except (json.JSONDecodeError, OSError) as exc:
+        backup = coco_path.with_name(coco_path.name + ".corrupt")
+        try:
+            if coco_path.exists():
+                os.replace(coco_path, backup)
+            console.print(
+                f"[yellow]detect: {coco_path.name} unreadable ({exc}); "
+                f"moved to {backup.name}, rebuilding from journal[/]"
+            )
+        except OSError:
+            console.print(f"[yellow]detect: {coco_path.name} unreadable ({exc}); ignoring[/]")
+        return {"images": [], "annotations": [], "categories": []}
+
+
 def _run_detect_phase(
     cfg: RunConfig,
     engine: BaseEngine,
@@ -626,12 +703,11 @@ def _run_detect_phase(
     coco_path: Path,
     drop_stale_ontology: bool = False,
 ) -> None:
-    """Pipelined detect phase: producer decode -> (image, prompt) pair
-    inference -> thread pool writes semantic/viz; COCO fragments merge in the
-    main thread and are throttled-dumped to ``annotations.json``."""
+    """Pipelined detect phase: producer decode -> per-image inference ->
+    journal append; COCO fragments merge once at the end into annotations.json."""
     import queue
 
-    coco = coco_load(coco_path)
+    coco = _load_coco_or_recover(coco_path)
 
     prompts_by_class = [
         (name, prompt) for name, prompt in cfg.detect.class_prompts.items()
@@ -796,6 +872,51 @@ def _run_detect_phase(
         coco_save(coco, coco_path)
         fragment_store_rewrite(journal_path, fragments)
 
+    batch_warned = False
+    runtime_image_batch = [max(1, int(cfg.detect.image_batch))]
+
+    def infer_batch_images(rgbs: list[np.ndarray]):
+        """Infer up to image_batch images together; fall back per image."""
+        nonlocal batch_warned
+        if len(rgbs) <= 1 or not hasattr(engine, "infer_many"):
+            return [infer_image(rgb) for rgb in rgbs]
+        try:
+            dets_list = engine.infer_many(
+                rgbs, prompts=prompt_texts,
+                conf_thres=conf_floor,
+                max_objects_per_prompt=cfg.detect.max_objects_per_prompt,
+                nms_iou=cfg.detect.nms_iou,
+            )
+            return [(dets, None) for dets in dets_list]
+        except Exception as exc:  # noqa: BLE001 - e.g. vision batch OOM
+            runtime_image_batch[0] = max(1, runtime_image_batch[0] // 2)
+            if not batch_warned:
+                batch_warned = True
+                console.print(
+                    f"[yellow]detect: image batch failed ({exc}); "
+                    f"halving image_batch to {runtime_image_batch[0]} "
+                    f"and retrying per image[/]"
+                )
+            return [infer_image(rgb) for rgb in rgbs]
+
+    def process_batch(items: list[tuple[Path, np.ndarray]]) -> None:
+        results = infer_batch_images([rgb for _p, rgb in items])
+        for (path, rgb), (dets, err) in zip(items, results):
+            if err is not None:
+                manifest.mark(str(path), "detect", STATUS_FAILED, error=err)
+                report.failed += 1
+                report.failures.append({"image": str(path), "task": "detect", "error": err})
+                progress.advance(pid, 1)
+                continue
+            clear_warmup()
+            futs.append(write_pool.submit(
+                _detect_write_worker, write, manifest, ontology_hash,
+                path, rgb, dets,
+            ))
+        drain_finished()
+
+    pending_batch: list[tuple[Path, np.ndarray]] = []
+
     try:
         while True:
             item = q.get()
@@ -807,21 +928,17 @@ def _run_detect_phase(
                 report.failed += 1
                 report.failures.append({"image": str(path), "task": "detect", "error": str(err)})
                 progress.advance(pid, 1)
-                continue
-            dets, err = infer_image(rgb)
-            if err is not None:
-                manifest.mark(str(path), "detect", STATUS_FAILED, error=err)
-                report.failed += 1
-                report.failures.append({"image": str(path), "task": "detect", "error": err})
-                progress.advance(pid, 1)
                 drain_finished()
                 continue
-            clear_warmup()
-            futs.append(write_pool.submit(
-                _detect_write_worker, write, manifest, ontology_hash,
-                path, rgb, dets,
-            ))
-            drain_finished()
+            pending_batch.append((path, rgb))
+            if len(pending_batch) >= runtime_image_batch[0]:
+                process_batch(pending_batch)
+                pending_batch.clear()
+            else:
+                drain_finished()
+        if pending_batch:
+            process_batch(pending_batch)
+            pending_batch.clear()
     finally:
         # also runs on Ctrl+C: finish outstanding writes and publish the journal
         write_pool.shutdown(wait=True)
@@ -862,7 +979,7 @@ def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> No
     )
     if not fragments and not stale_names:
         return
-    coco = coco_load(coco_path)
+    coco = _load_coco_or_recover(coco_path)
     coco["categories"] = _detect_categories(cfg)
     apply_fragments_to_coco(coco, fragments, drop_names=stale_names)
     coco_save(coco, coco_path)
@@ -900,23 +1017,16 @@ def run_pipeline(
     if "detect" in tasks and not cfg.detect.classes:
         raise EngineError("detect task requires non-empty detect.classes in run.yaml")
     registry = ModelRegistry.load()
-    images = scan_images(cfg.dataset.image_dir, cfg.dataset.patterns)
+    images = scan_images(
+        cfg.dataset.image_dir, cfg.dataset.patterns,
+        exclude_dir=cfg.dataset.out_dir,
+    )
     if limit is not None:
         if limit < 1:
             raise ValueError(f"--limit must be >= 1, got {limit}")
         images = images[:limit]
     if not images:
         raise RuntimeError(f"No images found under {cfg.dataset.image_dir}")
-
-    # P2-2: cheap disk-space precheck (estimate ~2.2x input volume for outputs)
-    if not force:
-        est = sum(p.stat().st_size for p in images) * 2.2
-        free = _disk_free_bytes(cfg.dataset.out_dir)
-        if est > free:
-            raise RuntimeError(
-                f"Estimated output ~{est / 1e9:.1f} GB exceeds {free / 1e9:.1f} GB free "
-                f"at {cfg.dataset.out_dir}. Free space or rerun with --force."
-            )
 
     manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"], lock=True)
     report = RunReport(total=len(images))
@@ -949,6 +1059,20 @@ def run_pipeline(
         )
 
     try:
+        # P2-2: cheap disk-space precheck, counting only images that still have
+        # work to do so resuming a nearly-finished huge dataset is not blocked
+        if not force:
+            pending_any = [
+                im for im in images
+                if any(not (resume and manifest.is_done(str(im), t)) for t in tasks)
+            ]
+            est = sum(p.stat().st_size for p in pending_any) * 2.2
+            free = _disk_free_bytes(cfg.dataset.out_dir)
+            if est > free:
+                raise RuntimeError(
+                    f"Estimated output ~{est / 1e9:.1f} GB exceeds {free / 1e9:.1f} GB free "
+                    f"at {cfg.dataset.out_dir}. Free space or rerun with --force."
+                )
         # Refuse to mix labels from a different ontology; --redo-detect clears
         # stale statuses and reprocesses them cleanly.
         if resume and "detect" in tasks:
@@ -995,10 +1119,9 @@ def run_pipeline(
                 if report.failed:
                     progress.update(pid, description=f"{task} · {report.failed} failed")
             # unload phase engines so the next phase can take the GPU
-            for provider in ("depth_anything", "depth_anything3", "sam3"):
-                engine = _ENGINE_CACHE.get(provider)
-                if engine is not None:
-                    engine.unload()
+            for (provider, _hf_id), cached in list(_ENGINE_CACHE.items()):
+                if provider in ("depth_anything", "depth_anything3", "sam3"):
+                    cached.unload()
     finally:
         manifest.save()  # never lose resume state, even on Ctrl+C
         manifest.release()

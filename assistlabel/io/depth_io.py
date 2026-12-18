@@ -10,6 +10,8 @@ characters (e.g. Chinese dataset folder names).
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import cv2
@@ -41,13 +43,26 @@ def imread_unchanged(path: str | Path) -> np.ndarray | None:
 
 
 def imwrite_safe(path: str | Path, img: np.ndarray, params: list | None = None) -> None:
-    """cv2.imwrite equivalent that works on Windows non-ASCII paths."""
+    """cv2.imwrite equivalent that works on Windows non-ASCII paths.
+
+    Writes to a temporary file in the destination directory and atomically
+    replaces the target, so a crash or full disk never leaves a torn image
+    file visible at the final path.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ok, buf = cv2.imencode(path.suffix, img, params or [])
     if not ok:
         raise IOError(f"Failed to encode image: {path}")
-    buf.tofile(str(path))
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".img_", suffix=path.suffix)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            buf.tofile(f)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def save_depth_png(depth_m: np.ndarray, path: str | Path, compression: int = 3) -> None:
