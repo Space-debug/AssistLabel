@@ -8,12 +8,12 @@ characters (e.g. Chinese dataset folder names).
 
 from __future__ import annotations
 
-import os
-import tempfile
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+from .dataset import atomic_write
 
 DEPTH_SCALE = 1000.0  # mm per meter
 MAX_UINT16 = 65535  # clip at 65.5 m
@@ -54,19 +54,11 @@ def imwrite_safe(path: str | Path, img: np.ndarray, params: list | None = None) 
     file visible at the final path.
     """
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     ok, buf = cv2.imencode(path.suffix, img, params or [])
     if not ok:
         raise IOError(f"Failed to encode image: {path}")
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".img_", suffix=path.suffix)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            buf.tofile(f)
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
+    with atomic_write(path, "wb", prefix=".img_", suffix=path.suffix) as f:
+        buf.tofile(f)
 
 
 def save_depth_png(depth_m: np.ndarray, path: str | Path, compression: int = 1) -> None:

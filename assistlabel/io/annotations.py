@@ -14,14 +14,13 @@ from __future__ import annotations
 import json
 import os
 import random
-import tempfile
 from pathlib import Path
 
 import numpy as np
 
 from ..core.engine import Detection
 from ..core.geometry import mask_to_polygons, mask_to_ultralytics_polygons
-from .dataset import output_stem
+from .dataset import atomic_write, output_stem
 
 LABELME_VERSION = "5.4.1"
 
@@ -45,17 +44,8 @@ def coco_load(path: str | Path) -> dict:
 
 def coco_save(coco: dict, path: str | Path) -> None:
     """Atomically write a COCO dict (tmp + rename, like the manifest)."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".coco_", suffix=".json")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(coco, f, ensure_ascii=False)
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
+    with atomic_write(path, prefix=".coco_", suffix=".json") as f:
+        json.dump(coco, f, ensure_ascii=False)
 
 
 def coco_empty_store(class_names: list[str]) -> dict:
@@ -180,18 +170,9 @@ def fragment_store_append(path: str | Path, fragment: dict) -> None:
 
 def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None:
     """Atomically compact the journal to one line per image."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".coco_", suffix=".jsonl")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            for name in sorted(fragments):
-                f.write(json.dumps(fragments[name], ensure_ascii=False) + "\n")
-        os.replace(tmp, p)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
+    with atomic_write(path, prefix=".coco_", suffix=".jsonl") as f:
+        for name in sorted(fragments):
+            f.write(json.dumps(fragments[name], ensure_ascii=False) + "\n")
 
 
 def coco_write_from_fragments(
@@ -204,49 +185,40 @@ def coco_write_from_fragments(
     peak RAM stays roughly ``fragments`` instead of ~2-3x for large datasets.
     The output is identical to merging the fragments into an empty COCO store.
     """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".coco_", suffix=".json")
     names = sorted(fragments)
     image_ids = {name: i + 1 for i, name in enumerate(names)}
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write('{"images": [')
-            for i, name in enumerate(names):
-                image = fragments[name].get("image") or {}
-                entry = {
-                    "id": image_ids[name],
-                    "file_name": name,
-                    "width": int(image.get("width", 0)),
-                    "height": int(image.get("height", 0)),
-                }
-                if i:
+    with atomic_write(path, prefix=".coco_", suffix=".json") as f:
+        f.write('{"images": [')
+        for i, name in enumerate(names):
+            image = fragments[name].get("image") or {}
+            entry = {
+                "id": image_ids[name],
+                "file_name": name,
+                "width": int(image.get("width", 0)),
+                "height": int(image.get("height", 0)),
+            }
+            if i:
+                f.write(",")
+            json.dump(entry, f, ensure_ascii=False)
+
+        f.write('], "annotations": [')
+        ann_id = 1
+        first = True
+        for name in names:
+            iid = image_ids[name]
+            for ann in fragments[name].get("annotations", []):
+                item = dict(ann)
+                item["image_id"] = iid
+                item["id"] = ann_id
+                ann_id += 1
+                if not first:
                     f.write(",")
-                json.dump(entry, f, ensure_ascii=False)
+                first = False
+                json.dump(item, f, ensure_ascii=False)
 
-            f.write('], "annotations": [')
-            ann_id = 1
-            first = True
-            for name in names:
-                iid = image_ids[name]
-                for ann in fragments[name].get("annotations", []):
-                    item = dict(ann)
-                    item["image_id"] = iid
-                    item["id"] = ann_id
-                    ann_id += 1
-                    if not first:
-                        f.write(",")
-                    first = False
-                    json.dump(item, f, ensure_ascii=False)
-
-            f.write('], "categories": ')
-            json.dump(categories, f, ensure_ascii=False)
-            f.write("}")
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
+        f.write('], "categories": ')
+        json.dump(categories, f, ensure_ascii=False)
+        f.write("}")
 
 
 def apply_fragments_to_coco(
@@ -432,8 +404,7 @@ def build_labelme(
 
 
 def save_labelme(data: dict, path: str | Path) -> None:
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    with atomic_write(path, prefix=".labelme_", suffix=".json") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 

@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from ..io.dataset import atomic_write
 
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
@@ -114,25 +115,13 @@ class Manifest:
                     self.records[rec["image"]] = rec
 
     def save(self) -> None:
-        import time as _time
-
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         # serialize records under the lock (mark() runs on write-pool threads),
         # then write the lines out — file I/O stays outside the critical section
         with self._mu:
             lines = [json.dumps(rec, ensure_ascii=False) for rec in self.records.values()]
-        fd, tmp = tempfile.mkstemp(
-            dir=str(self.path.parent), prefix=".manifest_", suffix=".tmp"
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines) + ("\n" if lines else ""))
-            os.replace(tmp, self.path)  # atomic on POSIX and Windows
-            self._last_save = _time.monotonic()
-        except BaseException:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-            raise
+        with atomic_write(self.path, prefix=".manifest_", suffix=".tmp") as f:
+            f.write("\n".join(lines) + ("\n" if lines else ""))
+        self._last_save = time.monotonic()
 
     def maybe_save(self, interval: float = 5.0) -> None:
         """Save at most once per ``interval`` seconds.

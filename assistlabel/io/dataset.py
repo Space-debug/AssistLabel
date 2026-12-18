@@ -17,9 +17,40 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import os
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+
+
+@contextmanager
+def atomic_write(
+    path: str | Path,
+    mode: str = "w",
+    encoding: str | None = "utf-8",
+    *,
+    prefix: str = ".tmp_",
+    suffix: str = ".tmp",
+):
+    """Write a file via a sibling temp file + atomic ``os.replace``.
+
+    Parent directories are created as needed; the temp file is removed if
+    writing or replacing fails. Text mode defaults to UTF-8; pass ``mode="wb"``
+    for binary writers (``encoding`` is then ignored).
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=prefix, suffix=suffix)
+    try:
+        open_kwargs = {} if "b" in mode else {"encoding": encoding}
+        with os.fdopen(fd, mode, **open_kwargs) as f:
+            yield f
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def _is_under(path: Path, root: Path) -> bool:
