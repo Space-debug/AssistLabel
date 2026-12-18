@@ -727,12 +727,10 @@ def help_cmd(
     ),
 ):
     """Show command usage (same as --help), supports multi-level subcommands."""
-    import click
-
     import typer.main
 
     root = typer.main.get_command(app)
-    ctx = click.Context(root, info_name="assistlabel")
+    ctx = typer.Context(root, info_name="assistlabel")
     target = root
     for part in command or []:
         # 鸭子类型判断 Group（部分环境下 isinstance 检查不可靠）
@@ -743,7 +741,7 @@ def help_cmd(
         if sub is None:
             err_console.print(f"Unknown command '{part}' (see assistlabel --help)")
             raise typer.Exit(code=2)
-        ctx = click.Context(sub, parent=ctx, info_name=part)
+        ctx = typer.Context(sub, parent=ctx, info_name=part)
         target = sub
     console.print(target.get_help(ctx))
 
