@@ -1,4 +1,4 @@
-name: Create missing GitHub Releases
+name: Sync GitHub Releases
 
 on:
   push:
@@ -24,7 +24,11 @@ jobs:
           git fetch --tags --force
           for tag in $(git tag -l 'v*' --sort=v:refname); do
             if gh release view "$tag" >/dev/null 2>&1; then
-              echo "Release exists for $tag, skipping"
+              cur=$(gh release view "$tag" --json name -q .name 2>/dev/null || true)
+              if [ "$cur" != "$tag" ]; then
+                gh release edit "$tag" --title "$tag"
+                echo "Updated title for $tag"
+              fi
               continue
             fi
             prev=$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)
@@ -35,7 +39,7 @@ jobs:
             fi
             notes=$(git log --pretty='- %s' "$range" 2>/dev/null | head -60)
             gh release create "$tag" --verify-tag \
-              --title "$tag — 批量自动标注工具" \
+              --title "$tag" \
               --notes "$notes"
             echo "Created release $tag"
           done
