@@ -1,0 +1,41 @@
+name: Create missing GitHub Releases
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Create releases for tags without one
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git fetch --tags --force
+          for tag in $(git tag -l 'v*' --sort=v:refname); do
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "Release exists for $tag, skipping"
+              continue
+            fi
+            prev=$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)
+            if [ -n "$prev" ]; then
+              range="${prev}..${tag}"
+            else
+              range="${tag}"
+            fi
+            notes=$(git log --pretty='- %s' "$range" 2>/dev/null | head -60)
+            gh release create "$tag" --verify-tag \
+              --title "$tag — 批量自动标注工具" \
+              --notes "$notes"
+            echo "Created release $tag"
+          done
