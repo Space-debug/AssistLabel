@@ -743,7 +743,9 @@ def help_cmd(
             raise typer.Exit(code=2)
         ctx = typer.Context(sub, parent=ctx, info_name=part)
         target = sub
-    console.print(target.get_help(ctx))
+    help_text = target.get_help(ctx)
+    if help_text:  # newer Typer/Rich prints directly and returns ""
+        console.print(help_text)
 
 
 # ---------------------------------------------------------------------------

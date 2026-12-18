@@ -29,29 +29,4 @@ jobs:
         run: python -m compileall -q assistlabel
 
       - name: Test
-        run: |
-          set +e
-          python -m pytest tests/ -q --tb=short > /tmp/pytest.out 2>&1
-          code=$?
-          cat /tmp/pytest.out
-          if [ "$code" -ne 0 ]; then
-            python - <<'PY' > /tmp/diag.txt
-            import os
-            import typer, rich
-            from typer.testing import CliRunner
-            from assistlabel.cli import app
-            print("versions", typer.__version__, rich.__version__)
-            print("env", {k: os.environ.get(k) for k in ("COLUMNS", "TERM", "FORCE_COLOR", "PY_COLORS", "LANG", "LC_ALL", "CI")})
-            r = CliRunner().invoke(app, ["help", "models", "download"])
-            out = r.output
-            print("exit", r.exit_code, "len", len(out), "source", "--source" in out)
-            print(repr(out)[:700])
-            PY
-            summary=$(grep -E '^(FAILED|ERROR)' /tmp/pytest.out | tr '\n' ' ' | sed 's/%/%25/g')
-            echo "::error title=pytest failure (${{ matrix.python-version }})::$summary"
-            while IFS= read -r line; do
-              msg=$(printf '%s' "$line" | sed 's/%/%25/g')
-              echo "::warning title=diag (${{ matrix.python-version }})::$msg"
-            done < /tmp/diag.txt
-          fi
-          exit "$code"
+        run: python -m pytest tests/ -q

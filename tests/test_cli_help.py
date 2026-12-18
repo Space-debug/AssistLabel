@@ -1,36 +1,43 @@
 """CLI help 查询测试：所有命令与子命令均可查询用法。"""
 
+import re
+
 from typer.testing import CliRunner
 
 from assistlabel.cli import app
 
 runner = CliRunner()
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _plain(result) -> str:
+    return ANSI_RE.sub("", result.output)
 
 
 def test_top_level_help():
     r = runner.invoke(app, ["--help"])
     assert r.exit_code == 0
     for cmd in ("init", "run", "status", "export", "validate", "verify", "models", "help"):
-        assert cmd in r.output
+        assert cmd in _plain(r)
 
 
 def test_help_command_lists_subcommands():
     r = runner.invoke(app, ["help"])
     assert r.exit_code == 0
-    assert "run" in r.output and "models" in r.output
+    assert "run" in _plain(r) and "models" in _plain(r)
 
 
 def test_help_single_command():
     r = runner.invoke(app, ["help", "run"])
     assert r.exit_code == 0
-    assert "--limit" in r.output and "--redo-detect" in r.output
-    assert "--redo-depth" in r.output
+    assert "--limit" in _plain(r) and "--redo-detect" in _plain(r)
+    assert "--redo-depth" in _plain(r)
 
 
 def test_help_multi_level():
     r = runner.invoke(app, ["help", "models", "download"])
     assert r.exit_code == 0
-    assert "--source" in r.output
+    assert "--source" in _plain(r)
 
 
 def test_help_unknown_command_exits_2():
