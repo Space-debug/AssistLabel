@@ -178,6 +178,152 @@ def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None
             f.write(json.dumps(fragments[name], ensure_ascii=False) + "\n")
 
 
+class _JsonStream:
+    """Incremental JSON token reader backed by a sliding text buffer."""
+
+    def __init__(self, f, chunk_size: int):
+        self._f = f
+        self._chunk_size = max(1, int(chunk_size))
+        self._buf = ""
+        self._pos = 0
+        self._eof = False
+
+    def _fill(self) -> bool:
+        if self._eof:
+            return False
+        chunk = self._f.read(self._chunk_size)
+        if not chunk:
+            self._eof = True
+            return False
+        if self._pos:
+            self._buf = self._buf[self._pos:] + chunk
+            self._pos = 0
+        else:
+            self._buf += chunk
+        return True
+
+    def skip_ws(self) -> None:
+        while True:
+            buf, n = self._buf, len(self._buf)
+            pos = self._pos
+            while pos < n and buf[pos] in " \t\r\n":
+                pos += 1
+            self._pos = pos
+            if pos < n:
+                return
+            if not self._fill():
+                return
+
+    def peek(self) -> str:
+        self.skip_ws()
+        if self._pos >= len(self._buf):
+            return ""
+        return self._buf[self._pos]
+
+    def consume(self, ch: str) -> None:
+        self.skip_ws()
+        if self._pos >= len(self._buf) or self._buf[self._pos] != ch:
+            got = self._buf[self._pos:self._pos + 1]
+            raise json.JSONDecodeError(
+                f"Expected {ch!r}, got {got!r}", self._buf, self._pos
+            )
+        self._pos += 1
+
+    def decode(self):
+        decoder = json.JSONDecoder()
+        while True:
+            self.skip_ws()
+            if self._pos >= len(self._buf):
+                raise json.JSONDecodeError(
+                    "Unexpected end of JSON", self._buf, self._pos
+                )
+            try:
+                obj, end = decoder.raw_decode(self._buf, self._pos)
+            except json.JSONDecodeError:
+                if self._fill():
+                    continue
+                raise
+            # A token ending exactly at the buffer boundary may be split (e.g.
+            # a number whose remaining digits live in the next chunk); reload
+            # once before accepting it when not at EOF.
+            if end >= len(self._buf) and not self._eof and self._fill():
+                continue
+            self._pos = end
+            return obj
+
+
+def iter_coco(
+    path: str | Path, chunk_size: int = 1 << 20
+) -> Iterator[tuple[str, str, Any]]:
+    """Stream a COCO JSON file without materializing it.
+
+    Yields ``(event, key, value)`` events:
+
+    - ``("array_start", key, None)`` / ``("array_end", key, None)`` around a
+      top-level JSON array (``images`` / ``annotations`` / ``categories`` ...)
+    - ``("item", key, element)`` for each element of such an array
+    - ``("value", key, value)`` for a non-array top-level member (``info`` ...)
+
+    Memory stays bounded by the chunk size plus the largest single element;
+    malformed input raises :class:`json.JSONDecodeError`.
+    """
+    with open(path, "r", encoding="utf-8") as f:
+        stream = _JsonStream(f, chunk_size)
+        if stream.peek() != "{":
+            raise json.JSONDecodeError(
+                "Expected a JSON object for COCO", stream._buf, stream._pos
+            )
+        stream.consume("{")
+        if stream.peek() == "}":
+            stream.consume("}")
+            if stream.peek() != "":
+                raise json.JSONDecodeError("Extra data after COCO object", stream._buf, stream._pos)
+            return
+        while True:
+            key = stream.decode()
+            if not isinstance(key, str):
+                raise json.JSONDecodeError("COCO keys must be strings", stream._buf, stream._pos)
+            stream.consume(":")
+            if stream.peek() == "[":
+                stream.consume("[")
+                yield "array_start", key, None
+                if stream.peek() == "]":
+                    stream.consume("]")
+                else:
+                    while True:
+                        item = stream.decode()
+                        yield "item", key, item
+                        ch = stream.peek()
+                        if ch == ",":
+                            stream.consume(",")
+                        elif ch == "]":
+                            stream.consume("]")
+                            break
+                        else:
+                            raise json.JSONDecodeError(
+                                f"Expected ',' or ']' in COCO array {key!r}",
+                                stream._buf, stream._pos,
+                            )
+                yield "array_end", key, None
+            else:
+                value = stream.decode()
+                yield "value", key, value
+            ch = stream.peek()
+            if ch == ",":
+                stream.consume(",")
+                continue
+            if ch == "}":
+                stream.consume("}")
+                if stream.peek() != "":
+                    raise json.JSONDecodeError(
+                        "Extra data after COCO object", stream._buf, stream._pos
+                    )
+                return
+            raise json.JSONDecodeError(
+                "Expected ',' or '}' after COCO member", stream._buf, stream._pos
+            )
+
+
 def coco_write_from_fragments(
     path: str | Path, fragments: dict[str, dict], categories: list[dict]
 ) -> None:

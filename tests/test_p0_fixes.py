@@ -381,13 +381,13 @@ def test_verify_loads_coco_once(tmp_path, monkeypatch):
     cfg, _ = _detect_project(tmp_path)
     assert run_pipeline(cfg, ["detect"], resume=False).failed == 0
     calls = []
-    orig = json.load
+    orig = verify_mod.iter_coco
 
-    def counting_load(*args, **kwargs):
+    def counting_stream(*args, **kwargs):
         calls.append(1)
         return orig(*args, **kwargs)
 
-    monkeypatch.setattr(verify_mod.json, "load", counting_load)
+    monkeypatch.setattr(verify_mod, "iter_coco", counting_stream)
     assert verify_outputs(cfg) == []
     assert len(calls) == 1
 

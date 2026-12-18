@@ -621,7 +621,6 @@ def validate(
     seed: int = typer.Option(0, "--seed", help="Random seed for within-stratum review sampling."),
 ):
     """QA statistics, HTML report, and a lowest-confidence review list."""
-    from .io.annotations import coco_load
     from .qa import collect_stats, sample_review_list, write_report
 
     cfg = _load_cfg(config)
@@ -632,14 +631,11 @@ def validate(
             f"run 'assistlabel merge-shards -c {config}' before validate.[/]"
         )
     coco_path = out_dir / "annotations.json"
-    coco = None
-    if coco_path.exists():
-        try:
-            coco = coco_load(coco_path)
-        except Exception as exc:  # noqa: BLE001
-            err_console.print(f"{coco_path} unreadable: {exc}")
-            raise typer.Exit(code=1) from exc
-    stats = collect_stats(out_dir, coco=coco)
+    try:
+        stats = collect_stats(out_dir)
+    except Exception as exc:  # noqa: BLE001
+        err_console.print(f"{coco_path} unreadable: {exc}")
+        raise typer.Exit(code=1) from exc
     report_path = report_path or (out_dir / "report.html")
     write_report(stats, report_path)
     console.print(f"Report -> [cyan]{report_path}[/]")
@@ -658,10 +654,14 @@ def validate(
         )
 
     if sample > 0:
-        review = sample_review_list(out_dir, n=sample, seed=seed, coco=coco)
+        try:
+            review = sample_review_list(out_dir, n=sample, seed=seed)
+        except Exception as exc:  # noqa: BLE001
+            err_console.print(f"{coco_path} unreadable: {exc}")
+            raise typer.Exit(code=1) from exc
         list_path = Path(cfg.dataset.out_dir) / "review_list.txt"
         list_path.write_text("\n".join(review), encoding="utf-8")
-        console.print(f"Review list ({len(review)} images, lowest-confidence first) -> [cyan]{list_path}[/]")
+        console.print(f"Review list ({len(review)} images, stratified) -> [cyan]{list_path}[/]")
 
 
 @app.command(help="Output integrity check: torn writes / source changes; --repair resets bad entries")

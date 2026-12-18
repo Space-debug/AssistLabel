@@ -13,6 +13,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .io.annotations import iter_coco
 from .io.dataset import out_paths
 from .io.depth_io import imread_unchanged
 
@@ -60,32 +61,47 @@ def collect_stats(out_dir: str | Path, coco: dict | None = None) -> dict:
             "objects_per_image": {"mean": 0, "max": 0, "min": 0},
             "depth_valid_ratio_mean": None, "errors": _manifest_errors(out_dir),
         }
-    if coco is None:
-        with open(coco_path, "r", encoding="utf-8") as f:
-            coco = json.load(f)
-    cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
-
-    class_counts: Counter = Counter()
     score_hist: Counter = Counter()
-    per_image: list[int] = []
-    for ann in coco.get("annotations", []):
-        class_counts[cats.get(ann.get("category_id"), "?")] += 1
-        score = float(ann.get("score", 1.0))
-        for i, edge in enumerate(SCORE_BUCKETS):
-            if score < edge:
-                low = SCORE_BUCKETS[i - 1] if i else 0.0
-                score_hist[f"{low:.1f}-{edge:.1f}"] += 1
-                break
-    # include labeled images with zero detections; otherwise the mean is
-    # biased upward and missed-detection images are invisible in QA stats
-    per_image = Counter(a["image_id"] for a in coco.get("annotations", []))
-    counts = [per_image.get(im["id"], 0) for im in coco.get("images", [])]
+    if coco is None:
+        cats: dict = {}
+        class_counts_by_id: Counter = Counter()
+        per_image = Counter()
+        image_ids: list = []
+        for event, section, value in iter_coco(coco_path):
+            if event != "item" or not isinstance(value, dict):
+                continue
+            if section == "categories":
+                cats[value.get("id")] = value.get("name")
+            elif section == "images":
+                image_ids.append(value.get("id"))
+            elif section == "annotations":
+                class_counts_by_id[value.get("category_id")] += 1
+                _add_score_hist(score_hist, float(value.get("score", 1.0)))
+                per_image[value.get("image_id")] += 1
+        class_counts: Counter = Counter()
+        for cid, n in class_counts_by_id.items():
+            class_counts[cats.get(cid, "?")] += n
+        n_images = len(image_ids)
+        counts = [per_image.get(iid, 0) for iid in image_ids]
+    else:
+        cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
+        class_counts = Counter()
+        per_image = Counter()
+        for ann in coco.get("annotations", []):
+            class_counts[cats.get(ann.get("category_id"), "?")] += 1
+            _add_score_hist(score_hist, float(ann.get("score", 1.0)))
+        # include labeled images with zero detections; otherwise the mean is
+        # biased upward and missed-detection images are invisible in QA stats
+        per_image = Counter(a["image_id"] for a in coco.get("annotations", []))
+        image_ids = [im["id"] for im in coco.get("images", [])]
+        n_images = len(image_ids)
+        counts = [per_image.get(iid, 0) for iid in image_ids]
 
     # depth validity: sampled from the depth PNGs (capped for big sets)
     ratios = _sample_depth_valid_ratios(out_dir, limit=200)
 
     return {
-        "images": len(coco.get("images", [])),
+        "images": n_images,
         "class_counts": dict(class_counts.most_common()),
         "score_hist": dict(score_hist),
         "objects_per_image": {
@@ -98,6 +114,14 @@ def collect_stats(out_dir: str | Path, coco: dict | None = None) -> dict:
         ),
         "errors": _manifest_errors(out_dir),
     }
+
+
+def _add_score_hist(score_hist: Counter, score: float) -> None:
+    for i, edge in enumerate(SCORE_BUCKETS):
+        if score < edge:
+            low = SCORE_BUCKETS[i - 1] if i else 0.0
+            score_hist[f"{low:.1f}-{edge:.1f}"] += 1
+            return
 
 
 def _sample_depth_valid_ratios(out_dir: Path, limit: int = 200) -> list[float]:
@@ -178,19 +202,28 @@ def sample_review_list(
     """
     out_dir = Path(out_dir)
     coco_path = _coco_path(out_dir)
-    if coco is None:
-        if not coco_path.exists():
-            return []
-        with open(coco_path, "r", encoding="utf-8") as f:
-            coco = json.load(f)
     if n <= 0:
         return []
-    files = {im["id"]: im["file_name"] for im in coco.get("images", [])}
+    files: dict = {}
     min_score: dict[int, float] = {}
-    for ann in coco.get("annotations", []):
-        iid = ann.get("image_id")
-        s = float(ann.get("score", 1.0))
-        min_score[iid] = min(min_score.get(iid, 1.01), s)
+    if coco is not None:
+        files = {im["id"]: im["file_name"] for im in coco.get("images", [])}
+        for ann in coco.get("annotations", []):
+            iid = ann.get("image_id")
+            s = float(ann.get("score", 1.0))
+            min_score[iid] = min(min_score.get(iid, 1.01), s)
+    else:
+        if not coco_path.exists():
+            return []
+        for event, section, value in iter_coco(coco_path):
+            if event != "item" or not isinstance(value, dict):
+                continue
+            if section == "images":
+                files[value["id"]] = value["file_name"]
+            elif section == "annotations":
+                iid = value.get("image_id")
+                s = float(value.get("score", 1.0))
+                min_score[iid] = min(min_score.get(iid, 1.01), s)
     strata: dict[int, list[tuple[float, str, int]]] = {}
     for iid, name in files.items():
         has_ann = iid in min_score

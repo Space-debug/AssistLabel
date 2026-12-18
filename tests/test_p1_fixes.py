@@ -1260,3 +1260,70 @@ def test_review_list_is_stratified_and_seed_reproducible(tmp_path):
     # all 30 selected when n >= dataset
     assert len(sample_review_list(out, n=100, seed=7)) == 30
     assert sample_review_list(out, n=0) == []
+
+
+def test_iter_coco_streams_across_small_chunks(tmp_path):
+    from assistlabel.io.annotations import iter_coco
+
+    data = {
+        "info": {"description": "测试数据", "nums": [1, 2, 3]},
+        "images": [
+            {"id": 1, "file_name": "a.png", "width": 10, "height": 10},
+            {"id": 2, "file_name": "子目录/b.png", "width": 20, "height": 20},
+        ],
+        "annotations": [
+            {"id": 1, "image_id": 1, "category_id": 1,
+             "segmentation": {"size": [10, 10], "counts": "abc"},
+             "bbox": [1, 1, 2, 2], "area": 4, "iscrowd": 0, "score": 0.9},
+            {"id": 2, "image_id": 2, "category_id": 1,
+             "segmentation": [], "bbox": [0, 0, 1, 1], "area": 1,
+             "iscrowd": 0, "score": 0.5},
+        ],
+        "categories": [{"id": 1, "name": "car", "supercategory": ""}],
+    }
+    path = tmp_path / "annotations.json"
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    for chunk in (1, 3, 17, 4096):
+        sections = {}
+        for event, key, value in iter_coco(path, chunk_size=chunk):
+            if event == "array_start":
+                sections[key] = []
+            elif event == "item":
+                sections[key].append(value)
+            elif event == "value":
+                sections[key] = value
+        assert sections == data
+
+
+def test_iter_coco_rejects_malformed(tmp_path):
+    from assistlabel.io.annotations import iter_coco
+
+    truncated = tmp_path / "truncated.json"
+    truncated.write_text('{"images": [{"id": 1', encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        list(iter_coco(truncated, chunk_size=4))
+
+    not_object = tmp_path / "list.json"
+    not_object.write_text("[]", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        list(iter_coco(not_object))
+
+
+def test_streaming_stats_matches_in_memory(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    coco = coco_empty_store(["car", "pedestrian"])
+    ids = [coco_upsert_image(coco, f"img{i}.png", 10, 10) for i in range(3)]
+    for n, (iid, score) in enumerate(zip(ids, [0.8, 0.65, 0.95]), start=1):
+        coco["annotations"].append({
+            "id": n, "image_id": iid, "category_id": 1 + (n % 2),
+            "segmentation": [], "bbox": [0, 0, 2, 2], "area": 4,
+            "iscrowd": 0, "score": score,
+        })
+    (out / "annotations.json").write_text(json.dumps(coco), encoding="utf-8")
+
+    streamed = collect_stats(out)
+    in_memory = collect_stats(out, coco=coco)
+    assert streamed == in_memory
+    assert sample_review_list(out, n=2) == sample_review_list(out, n=2, coco=coco)

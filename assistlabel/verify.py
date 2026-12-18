@@ -18,7 +18,7 @@ import numpy as np
 
 from .core.config import RunConfig
 from .core.pipeline import STATUS_DONE, Manifest
-from .io.annotations import fragment_store_iter, fragment_store_path
+from .io.annotations import fragment_store_iter, fragment_store_path, iter_coco
 from .io.dataset import file_hash, out_paths, relative_image_name
 from .io.depth_io import imread_unchanged
 
@@ -137,23 +137,33 @@ def _verify_detect_all(
     if not cj.exists():
         return [Issue(key, "detect", "missing", f"{cj.name} not found")
                 for key, _rec in records]
+    images_by_name: dict = {}
+    ann_counts: Counter = Counter()
+    annotations_is_list = False
+    has_categories = False
     try:
-        with open(cj, "r", encoding="utf-8") as f:
-            coco = json.load(f)
-    except (json.JSONDecodeError, OSError) as exc:
+        for event, section, value in iter_coco(cj):
+            if section == "categories":
+                if event == "item" or (event == "value" and value):
+                    has_categories = True
+            elif section == "images":
+                if event == "item" and isinstance(value, dict):
+                    images_by_name[value.get("file_name")] = value
+            elif section == "annotations":
+                if event == "array_start":
+                    annotations_is_list = True
+                elif event == "item":
+                    if not isinstance(value, dict):
+                        raise ValueError("COCO annotation entry is not an object")
+                    ann_counts[value.get("image_id")] += 1
+                elif event == "value":
+                    annotations_is_list = False
+    except (ValueError, OSError) as exc:
         return [Issue(key, "detect", "corrupt", f"COCO unreadable: {exc}")
                 for key, _rec in records]
-    if not isinstance(coco, dict) or not isinstance(coco.get("annotations"), list) \
-            or not coco.get("categories"):
+    if not annotations_is_list or not has_categories:
         return [Issue(key, "detect", "corrupt", "COCO missing annotations or categories")
                 for key, _rec in records]
-
-    images_by_name = {
-        im.get("file_name"): im
-        for im in coco.get("images", [])
-        if isinstance(im, dict)
-    }
-    ann_counts = Counter(a.get("image_id") for a in coco.get("annotations", []))
     issues: list[Issue] = []
     for key, rec in records:
         rel = relative_image_name(key, cfg.dataset.image_dir)
