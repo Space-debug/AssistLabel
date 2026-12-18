@@ -351,6 +351,168 @@ def _depth_write_worker(
         return str(image_path), False, str(exc)
 
 
+class _DepthPhase:
+    """Depth phase pipeline: prefetch decode -> batched GPU -> async writes.
+
+    Kept as a class (instead of nested closures) so each stage can be tested
+    and reasoned about independently while ``_run_depth_phase`` remains the
+    stable entry point used by the orchestrator and tests.
+    """
+
+    def __init__(
+        self,
+        cfg: RunConfig,
+        engine: BaseEngine,
+        images: list[Path],
+        manifest: Manifest,
+        report: RunReport,
+        progress: Progress,
+        pid,
+    ):
+        self.cfg = cfg
+        self.engine = engine
+        self.manifest = manifest
+        self.report = report
+        self.progress = progress
+        self.pid = pid
+        self.write = make_depth_writer(cfg)
+        self.batch_size = max(1, cfg.depth.batch_size)
+        self.phase_failed = 0
+        self.q, self.sentinel = _start_decode_producer(images, cfg.depth.prefetch)
+        self.write_pool = ThreadPoolExecutor(
+            max_workers=max(1, cfg.depth.write_workers)
+        )
+        self.prev_futs: list[Future] = []
+        self.runtime_batch = self.batch_size  # halved on OOM for the rest of the run
+        self.clear_warmup = _warmup_task(progress, "depth warmup")
+
+    def _collect(self, futs: list[Future]) -> None:
+        """Wait for a batch's writes, absorb outcomes, persist the manifest."""
+        n = 0
+        for f in futs:
+            path, ok, err = f.result()
+            n += 1
+            if ok:
+                self.report.processed += 1
+            else:
+                self.phase_failed += 1
+                _add_failure(self.report, "depth", path, err)
+        self.progress.advance(self.pid, n)
+        if self.phase_failed:
+            self.progress.update(
+                self.pid, description=f"depth · {self.phase_failed} failed"
+            )
+        # throttled: save() rewrites the whole manifest, so per-batch saves are
+        # O(N^2) on large datasets. Crash-safe final save happens in run_pipeline.
+        self.manifest.maybe_save(5.0)
+
+    def _infer_results(
+        self, items: list[tuple[Path, np.ndarray]]
+    ) -> list[dict[str, Any]]:
+        imgs = [im for _p, im in items]
+        try:
+            t0 = time.perf_counter()
+            out: list[Any] = self.engine.infer_batch(imgs)
+            per = round((time.perf_counter() - t0) / max(len(out), 1), 4)
+            for res in out:
+                if isinstance(res, dict):
+                    res.setdefault("_seconds", per)
+        except Exception as exc:  # batch-level failure (OOM, size quirks): degrade
+            if _is_fatal_cuda_error(exc):
+                raise
+            self.runtime_batch = max(1, self.runtime_batch // 2)
+            console.print(
+                f"[yellow]depth: batch inference failed, halving runtime batch to "
+                f"{self.runtime_batch} for the rest of this run[/]"
+            )
+            out = []
+            for _p, im in items:
+                try:
+                    t0 = time.perf_counter()
+                    res = self.engine.infer(im)
+                    if isinstance(res, dict):
+                        res.setdefault("_seconds", round(time.perf_counter() - t0, 4))
+                    out.append(res)
+                except Exception as exc2:  # noqa: BLE001
+                    if _is_fatal_cuda_error(exc2):
+                        raise
+                    out.append({"__error__": str(exc2)})
+        self.clear_warmup()
+        return out
+
+    def _submit_writes(
+        self,
+        items: list[tuple[Path, np.ndarray]],
+        results: list[dict[str, Any]],
+    ) -> list[Future]:
+        futs: list[Future] = []
+        for (path, _img), res in zip(items, results):
+            if isinstance(res, dict) and "__error__" in res:
+                self.phase_failed += 1
+                _fail_image(
+                    self.manifest, self.report, self.progress, self.pid,
+                    "depth", path, res["__error__"],
+                )
+                continue
+            futs.append(
+                self.write_pool.submit(
+                    _depth_write_worker, self.write, self.manifest, path, res
+                )
+            )
+        return futs
+
+    def _flush(self, batch: list[tuple[Path, np.ndarray]]) -> None:
+        if not batch:
+            return
+        results = self._infer_results(batch)      # GPU busy
+        if self.prev_futs:
+            done_futs, self.prev_futs = self.prev_futs, []
+            self._collect(done_futs)              # previous batch's writes
+        self.prev_futs = self._submit_writes(batch, results)
+
+    def _drain(self) -> None:
+        if self.prev_futs:
+            done_futs, self.prev_futs = self.prev_futs, []
+            self._collect(done_futs)
+
+    def run(self) -> int:
+        batch: list[tuple[Path, np.ndarray]] = []
+        batch_key: tuple | None = None
+        try:
+            while True:
+                item = self.q.get()
+                if item is self.sentinel:
+                    break
+                path, img, err = item
+                if err is not None:
+                    self.phase_failed += 1
+                    _fail_image(
+                        self.manifest, self.report, self.progress, self.pid,
+                        "depth", path, str(err),
+                    )
+                    continue
+                # exact processed-resolution bucketing: DA3 center-crops
+                # mixed-size batches to the smallest member, which would
+                # corrupt depth geometry
+                key = self.engine.batch_key(img)
+                if batch and (
+                    len(batch) >= self.runtime_batch or key != batch_key
+                ):
+                    self._flush(batch)
+                    batch = []
+                batch.append((path, img))
+                batch_key = key
+            self._flush(batch)
+            self._drain()
+        finally:
+            # always drain in-flight writes on Ctrl+C / engine errors so their
+            # manifest marks land before run_pipeline saves and releases the lock
+            self.write_pool.shutdown(wait=True)
+            self._drain()
+            self.clear_warmup()
+        return self.phase_failed
+
+
 def _run_depth_phase(
     cfg: RunConfig,
     engine: BaseEngine,
@@ -359,127 +521,11 @@ def _run_depth_phase(
     report: RunReport,
     progress: Progress,
     pid,
-) -> None:
-    write = make_depth_writer(cfg)
-    batch_size = max(1, cfg.depth.batch_size)
-    phase_failed = 0
+) -> int:
+    return _DepthPhase(
+        cfg, engine, images, manifest, report, progress, pid
+    ).run()
 
-    # stage 1: producer thread keeps decoded images ready for the GPU
-    q, sentinel = _start_decode_producer(images, cfg.depth.prefetch)
-
-    write_pool = ThreadPoolExecutor(max_workers=max(1, cfg.depth.write_workers))
-    prev_futs: list[Future] = []
-    runtime_batch = [batch_size]  # halved on OOM so the run keeps going (P2-1)
-    clear_warmup = _warmup_task(progress, "depth warmup")
-
-    def collect(futs: list[Future]) -> None:
-        """Wait for a batch's writes, absorb outcomes, persist the manifest."""
-        nonlocal phase_failed
-        n = 0
-        for f in futs:
-            path, ok, err = f.result()
-            n += 1
-            if ok:
-                report.processed += 1
-            else:
-                phase_failed += 1
-                _add_failure(report, "depth", path, err)
-        progress.advance(pid, n)
-        if phase_failed:
-            progress.update(pid, description=f"depth · {phase_failed} failed")
-        # throttled: save() rewrites the whole manifest, so per-batch saves are
-        # O(N^2) on large datasets. Crash-safe final save happens in run_pipeline.
-        manifest.maybe_save(5.0)
-
-    def infer_results(items: list[tuple[Path, np.ndarray]]) -> list[dict[str, Any]]:
-        imgs = [im for _p, im in items]
-        try:
-            t0 = time.perf_counter()
-            out: list[Any] = engine.infer_batch(imgs)
-            per = round((time.perf_counter() - t0) / max(len(out), 1), 4)
-            for res in out:
-                if isinstance(res, dict):
-                    res.setdefault("_seconds", per)
-        except Exception as exc:  # batch-level failure (OOM, size quirks): degrade
-            if _is_fatal_cuda_error(exc):
-                raise
-            runtime_batch[0] = max(1, runtime_batch[0] // 2)  # P2-1: remember the smaller batch
-            console.print(
-                f"[yellow]depth: batch inference failed, halving runtime batch to "
-                f"{runtime_batch[0]} for the rest of this run[/]"
-            )
-            out = []
-            for _p, im in items:
-                try:
-                    t0 = time.perf_counter()
-                    res = engine.infer(im)
-                    if isinstance(res, dict):
-                        res.setdefault("_seconds", round(time.perf_counter() - t0, 4))
-                    out.append(res)
-                except Exception as exc2:  # noqa: BLE001
-                    if _is_fatal_cuda_error(exc2):
-                        raise
-                    out.append({"__error__": str(exc2)})
-        clear_warmup()
-        return out
-
-    def submit_writes(
-        items: list[tuple[Path, np.ndarray]], results: list[dict[str, Any]]
-    ) -> list[Future]:
-        nonlocal phase_failed
-        futs: list[Future] = []
-        for (path, _img), res in zip(items, results):
-            if isinstance(res, dict) and "__error__" in res:
-                phase_failed += 1
-                _fail_image(manifest, report, progress, pid, "depth", path, res["__error__"])
-                continue
-            futs.append(write_pool.submit(_depth_write_worker, write, manifest, path, res))
-        return futs
-
-    batch: list[tuple[Path, np.ndarray]] = []
-    batch_key: tuple | None = None
-
-    def flush() -> None:
-        nonlocal batch, prev_futs
-        if not batch:
-            return
-        items, batch = batch, []
-        results = infer_results(items)      # GPU busy
-        if prev_futs:
-            done_futs, prev_futs = prev_futs, []
-            collect(done_futs)              # previous batch's writes (likely done)
-        prev_futs = submit_writes(items, results)
-
-    try:
-        while True:
-            item = q.get()
-            if item is sentinel:
-                break
-            path, img, err = item
-            if err is not None:
-                phase_failed += 1
-                _fail_image(manifest, report, progress, pid, "depth", path, str(err))
-                continue
-            # exact processed-resolution bucketing: DA3 center-crops mixed-size
-            # batches to the smallest member, which would corrupt depth geometry
-            key = engine.batch_key(img)
-            if batch and (len(batch) >= runtime_batch[0] or key != batch_key):
-                flush()
-            batch.append((path, img))
-            batch_key = key
-        flush()
-        if prev_futs:
-            done_futs, prev_futs = prev_futs, []
-            collect(done_futs)
-    finally:
-        # always drain in-flight writes on Ctrl+C / engine errors so their
-        # manifest marks land before run_pipeline saves and releases the lock
-        write_pool.shutdown(wait=True)
-        if prev_futs:
-            done_futs, prev_futs = prev_futs, []
-            collect(done_futs)
-        clear_warmup()
-    return phase_failed
 
 
 
@@ -865,6 +911,341 @@ def _load_coco_or_recover(coco_path: Path) -> dict[str, Any]:
         return {"images": [], "annotations": [], "categories": []}
 
 
+class _DetectInference:
+    """Detect inference unit: prompt setup + OOM fallback policy."""
+
+    def __init__(
+        self,
+        cfg: RunConfig,
+        engine: BaseEngine,
+        prompt_texts: list[str],
+        conf_floor: float,
+    ):
+        self.cfg = cfg
+        self.engine = engine
+        self.prompt_texts = prompt_texts
+        self.conf_floor = conf_floor
+        self.runtime_image_batch = max(1, int(cfg.detect.image_batch))
+        self.fallback_warned = False
+        self.batch_warned = False
+
+    def _infer_kwargs(self) -> dict[str, Any]:
+        return {
+            "prompts": self.prompt_texts,
+            "conf_thres": self.conf_floor,
+            "max_objects_per_prompt": self.cfg.detect.max_objects_per_prompt,
+            "nms_iou": self.cfg.detect.nms_iou,
+        }
+
+    def infer_image(
+        self, rgb: np.ndarray
+    ) -> tuple[list[Detection] | None, str | None]:
+        """All prompts for one image in a single engine call, so the SAM3
+        vision encoding is computed once and reused across prompts."""
+        kwargs = self._infer_kwargs()
+        try:
+            dets = self.engine.infer(rgb, **kwargs)
+            return dets, None
+        except Exception as exc:  # batch-level failure (OOM): degrade
+            if _is_fatal_cuda_error(exc):
+                raise
+            # Remember a smaller prompt_batch for the rest of the run; otherwise
+            # every subsequent image pays the same failing batched decode first.
+            params = getattr(self.engine, "params", None)
+            cur_batch = params.get("prompt_batch") if isinstance(params, dict) else None
+            retried_batch = None
+            if isinstance(cur_batch, int) and cur_batch > 1:
+                retried_batch = max(1, cur_batch // 2)
+                params["prompt_batch"] = retried_batch
+            if not self.fallback_warned:
+                self.fallback_warned = True
+                shown_batch = (
+                    params.get("prompt_batch", 1) if isinstance(params, dict) else 1
+                )
+                console.print(
+                    f"[yellow]detect: batched decode failed ({exc}); "
+                    f"halving prompt_batch to {shown_batch} and retrying "
+                    f"(per-prompt fallback if needed)[/]"
+                )
+            if retried_batch is not None:
+                try:
+                    dets = self.engine.infer(rgb, **kwargs)
+                    return dets, None
+                except Exception as exc_retry:  # noqa: BLE001
+                    if _is_fatal_cuda_error(exc_retry):
+                        raise
+            if hasattr(self.engine, "infer_fallback"):
+                # shares one vision encoding across all per-prompt retries
+                dets, errors = self.engine.infer_fallback(rgb, **kwargs)
+                if errors:
+                    return None, "; ".join(errors)
+                return dets, None
+            dets, errors = [], []
+            for text in self.prompt_texts:
+                try:
+                    dets.extend(self.engine.infer(rgb, prompts=[text],
+                                                  **{k: v for k, v in kwargs.items()
+                                                     if k != "prompts"}))
+                except Exception as exc2:  # noqa: BLE001
+                    if _is_fatal_cuda_error(exc2):
+                        raise
+                    errors.append(str(exc2))
+            if errors:
+                return None, "; ".join(errors)
+            return dets, None
+
+    def infer_batch_images(
+        self, rgbs: list[np.ndarray]
+    ) -> list[tuple[list[Detection] | None, str | None]]:
+        """Infer up to image_batch images together; fall back per image."""
+        if len(rgbs) <= 1 or not hasattr(self.engine, "infer_many"):
+            return [self.infer_image(rgb) for rgb in rgbs]
+        try:
+            dets_list = self.engine.infer_many(rgbs, **self._infer_kwargs())
+            return [(dets, None) for dets in dets_list]
+        except Exception as exc:  # noqa: BLE001 - e.g. vision batch OOM
+            if _is_fatal_cuda_error(exc):
+                raise
+            self.runtime_image_batch = max(1, self.runtime_image_batch // 2)
+            if not self.batch_warned:
+                self.batch_warned = True
+                console.print(
+                    f"[yellow]detect: image batch failed ({exc}); "
+                    f"halving image_batch to {self.runtime_image_batch} "
+                    f"and retrying per image[/]"
+                )
+            return [self.infer_image(rgb) for rgb in rgbs]
+
+
+class _DetectPhase:
+    """Detect phase pipeline: prefetch decode -> inference -> journal ingest."""
+
+    def __init__(
+        self,
+        cfg: RunConfig,
+        engine: BaseEngine,
+        images: list[Path],
+        manifest: Manifest,
+        report: RunReport,
+        progress: Progress,
+        pid,
+        ontology_hash: str,
+        coco_path: Path,
+        drop_stale_ontology: bool = False,
+    ):
+        self.cfg = cfg
+        self.engine = engine
+        self.manifest = manifest
+        self.report = report
+        self.progress = progress
+        self.pid = pid
+        self.ontology_hash = ontology_hash
+        self.coco_path = coco_path
+        self.drop_stale_ontology = drop_stale_ontology
+        # Old annotations.json is loaded lazily in _persist_coco only when it
+        # actually needs merging (fresh runs/redo stream straight from journal).
+        self.coco: dict[str, Any] = {"images": [], "annotations": [], "categories": []}
+        self.params_hash = _detect_params_hash(cfg)
+        self.order_hash = _ontology_order_hash(cfg)
+        self.geometry_hash = _detect_geometry_hash(cfg)
+
+        self.prompts_by_class = [
+            (name, prompt) for name, prompt in cfg.detect.class_prompts.items()
+        ]
+        prompt_texts = [p for _c, p in self.prompts_by_class]
+        # fail before touching any image: overlong prompts used to raise a
+        # per-image tokenizer error, which marked every single image failed
+        if hasattr(engine, "validate_prompts"):
+            engine.validate_prompts(prompt_texts)
+        if cfg.detect.seg_format == "rle":
+            _check_rle_dependency()
+        self.class_ids = {name: i + 1 for i, name in enumerate(cfg.detect.classes)}
+        # 每类的有效阈值：单独覆盖 or 全局 conf_thres；引擎请求只用全类最低下限
+        conf_overrides = cfg.detect.class_conf_overrides
+        self.conf_by_class = {
+            name: conf_overrides.get(name, cfg.detect.conf_thres)
+            for name in cfg.detect.classes
+        }
+        self.conf_floor = (
+            min(self.conf_by_class.values()) if self.conf_by_class
+            else cfg.detect.conf_thres
+        )
+        # categories 是导出的权威定义（ontology 顺序，id 从 1 开始）
+        self.coco["categories"] = [
+            {"id": i + 1, "name": name, "supercategory": ""}
+            for i, name in enumerate(cfg.detect.classes)
+        ]
+
+        _write_classes_txt(cfg)
+        self.write = make_detect_writer(
+            cfg, self.prompts_by_class, self.class_ids, self.conf_by_class
+        )
+        self.q, self.sentinel = _start_decode_producer(images, cfg.detect.prefetch)
+        self.write_pool = ThreadPoolExecutor(
+            max_workers=max(1, cfg.detect.write_workers)
+        )
+        self.futs: list[Future] = []
+        self.detect_seconds: dict[str, float] = {}
+        self.clear_warmup = _warmup_task(progress, "sam3 warmup")
+        self.phase_failed = 0
+        # Append-only journal: one flushed line per image, annotations.json is
+        # rebuilt once at the end (full rewrites here were O(N^2) on big datasets).
+        self.journal_path = fragment_store_path(coco_path)
+        self.fragments, self.stale_fragment_names = _load_ontology_fragments(
+            self.journal_path, ontology_hash, drop_stale_ontology,
+            ontology_order_hash=self.order_hash,
+        )
+        self.inference = _DetectInference(cfg, engine, prompt_texts, self.conf_floor)
+
+    def _ingest(self, done: list) -> None:
+        """Persist each fragment, then publish ``done``; advance progress."""
+        n = 0
+        for f in done:
+            path, ok, err, fragment = f.result()
+            sec = self.detect_seconds.pop(path, None)
+            n += 1
+            if not ok:
+                self.phase_failed += 1
+                _add_failure(self.report, "detect", path, err)
+                continue
+            self.report.processed += 1
+            n_objects = 0
+            if fragment:
+                name = fragment["image"]["file_name"]
+                stored = {
+                    **fragment,
+                    "ontology_hash": self.ontology_hash,
+                    "ontology_order_hash": self.order_hash,
+                }
+                try:
+                    fragment_store_append(self.journal_path, stored)
+                except Exception as exc:  # noqa: BLE001 - disk full, etc.
+                    if _is_disk_full_error(exc):
+                        raise
+                    error = f"journal write failed: {exc}"
+                    self.manifest.mark(path, "detect", STATUS_FAILED, error=error)
+                    self.report.processed -= 1
+                    self.phase_failed += 1
+                    _add_failure(self.report, "detect", path, error)
+                    continue
+                self.fragments[name] = stored
+                n_objects = len(fragment["annotations"])
+            # done only after the fragment is on disk
+            extra = {
+                "n_objects": n_objects,
+                "ontology_hash": self.ontology_hash,
+                "ontology_order_hash": self.order_hash,
+                "detect_params_hash": self.params_hash,
+                "detect_geometry_hash": self.geometry_hash,
+            }
+            if sec is not None:
+                extra["seconds"] = sec
+            try:
+                extra["source_image_hash"] = file_hash(path)
+            except OSError:
+                pass
+            self.manifest.mark(path, "detect", STATUS_DONE, **extra)
+        self.progress.advance(self.pid, n)
+        self.manifest.maybe_save(5.0)
+
+    def _drain_finished(self) -> None:
+        """Non-blocking: ingest write results already done so the progress
+        bar advances while inference continues."""
+        if not self.futs:
+            return
+        done = [f for f in self.futs if f.done()]
+        for f in done:
+            self.futs.remove(f)
+        if done:
+            self._ingest(done)
+
+    def _persist_coco(self) -> None:
+        """Merge the journal once and write annotations.json atomically."""
+        if not self.drop_stale_ontology and self.coco_path.exists():
+            old = _load_coco_or_recover(self.coco_path)
+            if old.get("images") or old.get("annotations"):
+                old["categories"] = self.coco["categories"]
+                apply_fragments_to_coco(
+                    old, self.fragments, drop_names=self.stale_fragment_names
+                )
+                coco_save(old, self.coco_path)
+                fragment_store_rewrite(self.journal_path, self.fragments)
+                return
+        # fresh run / redo / recovered from corrupt file: stream straight from
+        # journal fragments without building a second in-memory annotation list
+        coco_write_from_fragments(
+            self.coco_path, self.fragments, self.coco["categories"]
+        )
+        fragment_store_rewrite(self.journal_path, self.fragments)
+
+    def _process_batch(self, items: list[tuple[Path, np.ndarray]]) -> None:
+        t0 = time.perf_counter()
+        results = self.inference.infer_batch_images([rgb for _p, rgb in items])
+        per = round((time.perf_counter() - t0) / max(len(items), 1), 4)
+        for (path, rgb), (dets, err) in zip(items, results):
+            if err is not None:
+                self.phase_failed += 1
+                _fail_image(
+                    self.manifest, self.report, self.progress, self.pid,
+                    "detect", path, err,
+                )
+                continue
+            self.clear_warmup()
+            self.detect_seconds[str(path)] = per
+            self.futs.append(self.write_pool.submit(
+                _detect_write_worker, self.write, self.manifest,
+                self.ontology_hash, path, rgb, dets,
+            ))
+        self._drain_finished()
+
+    def run(self) -> int:
+        pending_batch: list[tuple[Path, np.ndarray]] = []
+        pending_exc: BaseException | None = None
+        try:
+            while True:
+                item = self.q.get()
+                if item is self.sentinel:
+                    break
+                path, rgb, err = item
+                if err is not None:
+                    self.phase_failed += 1
+                    _fail_image(
+                        self.manifest, self.report, self.progress, self.pid,
+                        "detect", path, str(err),
+                    )
+                    self._drain_finished()
+                    continue
+                pending_batch.append((path, rgb))
+                if len(pending_batch) >= self.inference.runtime_image_batch:
+                    self._process_batch(pending_batch)
+                    pending_batch.clear()
+                else:
+                    self._drain_finished()
+            if pending_batch:
+                self._process_batch(pending_batch)
+                pending_batch.clear()
+        except BaseException as exc:
+            pending_exc = exc
+            raise
+        finally:
+            # also runs on Ctrl+C: finish outstanding writes and publish journal
+            try:
+                self.write_pool.shutdown(wait=True)
+                if self.futs:
+                    self._ingest(self.futs)
+                    self.futs.clear()
+                self._persist_coco()
+            except Exception as cleanup_exc:
+                if pending_exc is None:
+                    raise
+                # don't mask the original error (e.g. fatal CUDA / Ctrl+C) with
+                # a secondary persist failure; still surface it for diagnosis
+                console.print(
+                    f"[yellow]detect: cleanup after abort failed: {cleanup_exc}[/]"
+                )
+        return self.phase_failed
+
+
 def _run_detect_phase(
     cfg: RunConfig,
     engine: BaseEngine,
@@ -876,305 +1257,13 @@ def _run_detect_phase(
     ontology_hash: str,
     coco_path: Path,
     drop_stale_ontology: bool = False,
-) -> None:
-    """Pipelined detect phase: producer decode -> per-image inference ->
-    journal append; COCO fragments merge once at the end into annotations.json."""
-    # Old annotations.json is loaded lazily in persist_coco only when it
-    # actually needs merging (fresh runs/redo stream straight from journal).
-    coco = {"images": [], "annotations": [], "categories": []}
-    params_hash = _detect_params_hash(cfg)
-    order_hash = _ontology_order_hash(cfg)
-    geometry_hash = _detect_geometry_hash(cfg)
+) -> int:
+    return _DetectPhase(
+        cfg, engine, images, manifest, report, progress, pid,
+        ontology_hash=ontology_hash, coco_path=coco_path,
+        drop_stale_ontology=drop_stale_ontology,
+    ).run()
 
-    prompts_by_class = [
-        (name, prompt) for name, prompt in cfg.detect.class_prompts.items()
-    ]
-    prompt_texts = [p for _c, p in prompts_by_class]
-    # fail before touching any image: overlong prompts used to raise a
-    # per-image tokenizer error, which marked every single image failed
-    if hasattr(engine, "validate_prompts"):
-        engine.validate_prompts(prompt_texts)
-    if cfg.detect.seg_format == "rle":
-        _check_rle_dependency()
-    class_ids = {name: i + 1 for i, name in enumerate(cfg.detect.classes)}
-    # 每类的有效阈值：单独覆盖 or 全局 conf_thres；引擎请求只用全类最低下限
-    conf_overrides = cfg.detect.class_conf_overrides
-    conf_by_class = {
-        name: conf_overrides.get(name, cfg.detect.conf_thres)
-        for name in cfg.detect.classes
-    }
-    conf_floor = min(conf_by_class.values()) if conf_by_class else cfg.detect.conf_thres
-    # categories 是导出的权威定义（ontology 顺序，id 从 1 开始）
-    coco["categories"] = [
-        {"id": i + 1, "name": name, "supercategory": ""}
-        for i, name in enumerate(cfg.detect.classes)
-    ]
-
-    _write_classes_txt(cfg)
-    write = make_detect_writer(cfg, prompts_by_class, class_ids, conf_by_class)
-
-    q, sentinel = _start_decode_producer(images, cfg.detect.prefetch)
-
-    write_pool = ThreadPoolExecutor(max_workers=max(1, cfg.detect.write_workers))
-    futs: list = []
-    detect_seconds: dict[str, float] = {}
-    clear_warmup = _warmup_task(progress, "sam3 warmup")
-    phase_failed = 0
-
-    # Append-only journal: one flushed line per image, annotations.json is
-    # rebuilt once at the end (full rewrites here were O(N^2) on big datasets).
-    journal_path = fragment_store_path(coco_path)
-    fragments, stale_fragment_names = _load_ontology_fragments(
-        journal_path, ontology_hash, drop_stale_ontology,
-        ontology_order_hash=order_hash,
-    )
-
-    def ingest(done: list) -> None:
-        """Persist each fragment, then publish ``done``; advance progress."""
-        nonlocal phase_failed
-        n = 0
-        for f in done:
-            path, ok, err, fragment = f.result()
-            sec = detect_seconds.pop(path, None)
-            n += 1
-            if not ok:
-                phase_failed += 1
-                _add_failure(report, "detect", path, err)
-                continue
-            report.processed += 1
-            n_objects = 0
-            if fragment:
-                name = fragment["image"]["file_name"]
-                stored = {
-                    **fragment,
-                    "ontology_hash": ontology_hash,
-                    "ontology_order_hash": order_hash,
-                }
-                try:
-                    fragment_store_append(journal_path, stored)
-                except Exception as exc:  # noqa: BLE001 - disk full, etc.
-                    if _is_disk_full_error(exc):
-                        raise
-                    error = f"journal write failed: {exc}"
-                    manifest.mark(path, "detect", STATUS_FAILED, error=error)
-                    report.processed -= 1
-                    phase_failed += 1
-                    _add_failure(report, "detect", path, error)
-                    continue
-                fragments[name] = stored
-                n_objects = len(fragment["annotations"])
-            # done only after the fragment is on disk
-            extra = {
-                "n_objects": n_objects,
-                "ontology_hash": ontology_hash,
-                "ontology_order_hash": order_hash,
-                "detect_params_hash": params_hash,
-                "detect_geometry_hash": geometry_hash,
-            }
-            if sec is not None:
-                extra["seconds"] = sec
-            try:
-                extra["source_image_hash"] = file_hash(path)
-            except OSError:
-                pass
-            manifest.mark(path, "detect", STATUS_DONE, **extra)
-        progress.advance(pid, n)
-        manifest.maybe_save(5.0)
-
-    def drain_finished() -> None:
-        """Non-blocking: ingest write results already done so the progress
-        bar advances while inference continues."""
-        if not futs:
-            return
-        done = [f for f in futs if f.done()]
-        for f in done:
-            futs.remove(f)
-        if done:
-            ingest(done)
-
-    fallback_warned = False
-
-    def infer_image(rgb: np.ndarray) -> tuple[list[Detection] | None, str | None]:
-        """All prompts for one image in a single engine call, so the SAM3
-        vision encoding is computed once and reused across prompts."""
-        nonlocal fallback_warned
-        try:
-            dets = engine.infer(
-                rgb, prompts=prompt_texts,
-                conf_thres=conf_floor,
-                max_objects_per_prompt=cfg.detect.max_objects_per_prompt,
-                nms_iou=cfg.detect.nms_iou,
-            )
-            return dets, None
-        except Exception as exc:  # batch-level failure (OOM): degrade
-            if _is_fatal_cuda_error(exc):
-                raise
-            # Remember a smaller prompt_batch for the rest of the run; otherwise
-            # every subsequent image pays the same failing batched decode first.
-            params = getattr(engine, "params", None)
-            cur_batch = params.get("prompt_batch") if isinstance(params, dict) else None
-            retried_batch = None
-            if isinstance(cur_batch, int) and cur_batch > 1:
-                retried_batch = max(1, cur_batch // 2)
-                params["prompt_batch"] = retried_batch
-            if not fallback_warned:
-                fallback_warned = True
-                shown_batch = (
-                    params.get("prompt_batch", 1) if isinstance(params, dict) else 1
-                )
-                console.print(
-                    f"[yellow]detect: batched decode failed ({exc}); "
-                    f"halving prompt_batch to {shown_batch} and retrying "
-                    f"(per-prompt fallback if needed)[/]"
-                )
-            if retried_batch is not None:
-                try:
-                    dets = engine.infer(
-                        rgb, prompts=prompt_texts,
-                        conf_thres=conf_floor,
-                        max_objects_per_prompt=cfg.detect.max_objects_per_prompt,
-                        nms_iou=cfg.detect.nms_iou,
-                    )
-                    return dets, None
-                except Exception as exc_retry:  # noqa: BLE001
-                    if _is_fatal_cuda_error(exc_retry):
-                        raise
-            if hasattr(engine, "infer_fallback"):
-                # shares one vision encoding across all per-prompt retries
-                dets, errors = engine.infer_fallback(
-                    rgb, prompt_texts,
-                    conf_thres=conf_floor,
-                    max_objects_per_prompt=cfg.detect.max_objects_per_prompt,
-                    nms_iou=cfg.detect.nms_iou,
-                )
-                if errors:
-                    return None, "; ".join(errors)
-                return dets, None
-            dets, errors = [], []
-            for text in prompt_texts:
-                try:
-                    dets.extend(engine.infer(
-                        rgb, prompts=[text], conf_thres=conf_floor,
-                        max_objects_per_prompt=cfg.detect.max_objects_per_prompt,
-                        nms_iou=cfg.detect.nms_iou,
-                    ))
-                except Exception as exc2:  # noqa: BLE001
-                    if _is_fatal_cuda_error(exc2):
-                        raise
-                    errors.append(str(exc2))
-            if errors:
-                return None, "; ".join(errors)
-            return dets, None
-
-    def persist_coco() -> None:
-        """Merge the journal once and write annotations.json atomically."""
-        if not drop_stale_ontology and coco_path.exists():
-            old = _load_coco_or_recover(coco_path)
-            if old.get("images") or old.get("annotations"):
-                old["categories"] = coco["categories"]
-                apply_fragments_to_coco(
-                    old, fragments, drop_names=stale_fragment_names
-                )
-                coco_save(old, coco_path)
-                fragment_store_rewrite(journal_path, fragments)
-                return
-        # fresh run / redo / recovered from corrupt file: stream straight from
-        # journal fragments without building a second in-memory annotation list
-        coco_write_from_fragments(coco_path, fragments, coco["categories"])
-        fragment_store_rewrite(journal_path, fragments)
-
-    batch_warned = False
-    runtime_image_batch = [max(1, int(cfg.detect.image_batch))]
-
-    def infer_batch_images(
-        rgbs: list[np.ndarray],
-    ) -> list[tuple[list[Detection] | None, str | None]]:
-        """Infer up to image_batch images together; fall back per image."""
-        nonlocal batch_warned
-        if len(rgbs) <= 1 or not hasattr(engine, "infer_many"):
-            return [infer_image(rgb) for rgb in rgbs]
-        try:
-            dets_list = engine.infer_many(
-                rgbs, prompts=prompt_texts,
-                conf_thres=conf_floor,
-                max_objects_per_prompt=cfg.detect.max_objects_per_prompt,
-                nms_iou=cfg.detect.nms_iou,
-            )
-            return [(dets, None) for dets in dets_list]
-        except Exception as exc:  # noqa: BLE001 - e.g. vision batch OOM
-            if _is_fatal_cuda_error(exc):
-                raise
-            runtime_image_batch[0] = max(1, runtime_image_batch[0] // 2)
-            if not batch_warned:
-                batch_warned = True
-                console.print(
-                    f"[yellow]detect: image batch failed ({exc}); "
-                    f"halving image_batch to {runtime_image_batch[0]} "
-                    f"and retrying per image[/]"
-                )
-            return [infer_image(rgb) for rgb in rgbs]
-
-    def process_batch(items: list[tuple[Path, np.ndarray]]) -> None:
-        nonlocal phase_failed
-        t0 = time.perf_counter()
-        results = infer_batch_images([rgb for _p, rgb in items])
-        per = round((time.perf_counter() - t0) / max(len(items), 1), 4)
-        for (path, rgb), (dets, err) in zip(items, results):
-            if err is not None:
-                phase_failed += 1
-                _fail_image(manifest, report, progress, pid, "detect", path, err)
-                continue
-            clear_warmup()
-            detect_seconds[str(path)] = per
-            futs.append(write_pool.submit(
-                _detect_write_worker, write, manifest, ontology_hash,
-                path, rgb, dets,
-            ))
-        drain_finished()
-
-    pending_batch: list[tuple[Path, np.ndarray]] = []
-    pending_exc: BaseException | None = None
-
-    try:
-        while True:
-            item = q.get()
-            if item is sentinel:
-                break
-            path, rgb, err = item
-            if err is not None:
-                phase_failed += 1
-                _fail_image(manifest, report, progress, pid, "detect", path, str(err))
-                drain_finished()
-                continue
-            pending_batch.append((path, rgb))
-            if len(pending_batch) >= runtime_image_batch[0]:
-                process_batch(pending_batch)
-                pending_batch.clear()
-            else:
-                drain_finished()
-        if pending_batch:
-            process_batch(pending_batch)
-            pending_batch.clear()
-    except BaseException as exc:
-        pending_exc = exc
-        raise
-    finally:
-        # also runs on Ctrl+C: finish outstanding writes and publish the journal
-        try:
-            write_pool.shutdown(wait=True)
-            if futs:
-                ingest(futs)
-                futs.clear()
-            persist_coco()
-        except Exception as cleanup_exc:
-            if pending_exc is None:
-                raise
-            # don't mask the original error (e.g. fatal CUDA / Ctrl+C) with a
-            # secondary persist failure; still surface it for diagnosis
-            console.print(
-                f"[yellow]detect: cleanup after abort failed: {cleanup_exc}[/]"
-            )
-    return phase_failed
 
 
 # ---------------------------------------------------------------------------

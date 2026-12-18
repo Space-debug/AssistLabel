@@ -1327,3 +1327,41 @@ def test_streaming_stats_matches_in_memory(tmp_path):
     in_memory = collect_stats(out, coco=coco)
     assert streamed == in_memory
     assert sample_review_list(out, n=2) == sample_review_list(out, n=2, coco=coco)
+
+
+def test_depth_phase_halves_runtime_batch_on_oom(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    cfg.tasks = ["depth"]
+    cfg.depth.batch_size = 2
+    images = scan_images(cfg.dataset.image_dir)
+
+    class _OOMOnce(MockDepthEngine):
+        def __init__(self):
+            super().__init__()
+            self.batch_calls = 0
+            self.single_calls = 0
+
+        def infer_batch(self, images, **params):
+            self.batch_calls += 1
+            if self.batch_calls == 1:
+                raise RuntimeError("CUDA out of memory")
+            return super().infer_batch(images, **params)
+
+        def infer(self, image_rgb, **params):
+            self.single_calls += 1
+            return super().infer(image_rgb, **params)
+
+    engine = _OOMOnce()
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=len(images))
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("depth", total=len(images))
+        phase_failed = _run_depth_phase(
+            cfg, engine, images, manifest, report, progress, pid
+        )
+    assert phase_failed == 0
+    assert report.processed == 2 and report.failed == 0
+    assert engine.single_calls == 2  # first batch degraded to per-image calls
+    assert manifest.is_done(str(images[0]), "depth")
+    assert manifest.is_done(str(images[1]), "depth")
