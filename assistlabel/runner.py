@@ -1126,6 +1126,7 @@ def _run_detect_phase(
         drain_finished()
 
     pending_batch: list[tuple[Path, np.ndarray]] = []
+    pending_exc: BaseException | None = None
 
     try:
         while True:
@@ -1147,13 +1148,25 @@ def _run_detect_phase(
         if pending_batch:
             process_batch(pending_batch)
             pending_batch.clear()
+    except BaseException as exc:
+        pending_exc = exc
+        raise
     finally:
         # also runs on Ctrl+C: finish outstanding writes and publish the journal
-        write_pool.shutdown(wait=True)
-        if futs:
-            ingest(futs)
-            futs.clear()
-        persist_coco()
+        try:
+            write_pool.shutdown(wait=True)
+            if futs:
+                ingest(futs)
+                futs.clear()
+            persist_coco()
+        except Exception as cleanup_exc:
+            if pending_exc is None:
+                raise
+            # don't mask the original error (e.g. fatal CUDA / Ctrl+C) with a
+            # secondary persist failure; still surface it for diagnosis
+            console.print(
+                f"[yellow]detect: cleanup after abort failed: {cleanup_exc}[/]"
+            )
     return phase_failed
 
 
@@ -1437,9 +1450,11 @@ def run_pipeline(
             if unload_engines:
                 unload_all_engines()
     finally:
-        manifest.save()  # never lose resume state, even on Ctrl+C
-        manifest.release()
-        report.seconds = time.perf_counter() - started
+        try:
+            manifest.save()  # never lose resume state, even on Ctrl+C
+        finally:
+            manifest.release()
+            report.seconds = time.perf_counter() - started
 
     return report
 

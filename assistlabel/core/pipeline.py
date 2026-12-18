@@ -12,6 +12,7 @@ import json
 import os
 import threading
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -100,17 +101,32 @@ class Manifest:
         self.records = {}
         if not self.path.exists():
             return
+        corrupt_middle = 0
+        pending_bad = False
         with open(self.path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
+                if pending_bad:
+                    corrupt_middle += 1
+                    pending_bad = False
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
-                    continue  # tolerate a torn final line from a crash
+                    pending_bad = True  # tolerate a torn final line from a crash
+                    continue
                 if isinstance(rec, dict) and "image" in rec:
                     self.records[rec["image"]] = rec
+                else:
+                    pending_bad = True
+        if corrupt_middle:
+            warnings.warn(
+                f"{self.path}: ignored {corrupt_middle} corrupted manifest line(s) "
+                "in the middle",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def save(self) -> None:
         # serialize records under the lock (mark() runs on write-pool threads),
