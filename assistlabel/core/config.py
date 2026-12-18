@@ -53,7 +53,7 @@ class DepthCfg(BaseModel):
         "raise for finer depth at the cost of speed/memory)",
     )
     prefetch: int = Field(default=4, ge=1, description="Decoded images kept ahead of the GPU")
-    write_workers: int = Field(default=2, ge=1, description="Threads writing PNGs while GPU infers")
+    write_workers: int = Field(default=4, ge=1, description="Threads writing PNGs while GPU infers")
     png_compression: int = Field(
         default=1, ge=0, le=9,
         description="PNG compression (0 fastest/largest, 1 balanced default, 9 smallest/slowest)",
@@ -88,8 +88,8 @@ class DetectCfg(BaseModel):
     prompt_batch: int | None = Field(
         default=None,
         ge=1,
-        description="Prompts decoded per forward; None = engine default (4). "
-        "Raise to 8 on >=16GB GPUs with more classes",
+        description="Prompts decoded per forward; None = engine default (8). "
+        "Lower on <16GB GPUs; OOM automatically falls back to halved batches",
     )
     image_batch: int = Field(
         default=1,

@@ -57,7 +57,7 @@ depth:
   batch_size: 4                # GPU batch; raise on big VRAM (8-16), lower on OOM
   # process_res: 504           # DA3 processing resolution (longest edge)
   prefetch: 4                  # decoded images kept ready ahead of the GPU
-  write_workers: 2             # PNG/meta write threads overlapping inference
+  write_workers: 4             # PNG write threads overlapping inference (2 for low-core CPUs)
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
 
 detect:
@@ -67,7 +67,7 @@ detect:
   conf_thres: 0.5
   max_objects_per_prompt: 50
   nms_iou: 0.7
-  # prompt_batch: 8             # prompts decoded per forward (default 4; 8 is faster on >=16GB)
+  # prompt_batch: 8             # prompts decoded per forward (default 8; lower on <16GB)
   # image_batch: 2              # images sharing one vision forward (default 1; 2-4 on >=24GB)
   seg_format: polygon           # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.0      # polygon Douglas-Peucker epsilon (0=exact; 0.002 shrinks JSON)

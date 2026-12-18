@@ -107,7 +107,7 @@ depth:
   batch_size: 4                  # GPU 批量；显存充足可调到 8~16，OOM 则减小
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
   prefetch: 4                    # 解码预取队列深度（GPU 前保持的就绪图像数）
-  write_workers: 2               # PNG/元数据写盘线程（与推理重叠）
+  write_workers: 4               # PNG 写盘线程（与推理重叠；低核数 CPU 可设 2）
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
 
 detect:
@@ -117,7 +117,7 @@ detect:
   conf_thres: 0.5                # 置信度阈值
   max_objects_per_prompt: 50     # 每个提示词最多保留的检测数
   nms_iou: 0.7                   # 类内 NMS
-  # prompt_batch: 8              # 每次 forward 解码的提示词数（默认 4；≥16GB 卡可设 8）
+  # prompt_batch: 8              # 每次 forward 解码的提示词数（默认 8；<16GB 卡可设 4）
   # image_batch: 2               # 每批视觉编码的图像数（默认 1；≥24GB 卡可设 2-4）
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.0        # polygon Douglas-Peucker 比例（0=精确；0.002 可显著减小 JSON）
@@ -306,7 +306,7 @@ assistlabel help models download  # 多级子命令
 | `batch_size` | 4 | 显存允尽量调大（8~16）；OOM 则减半。对吞吐影响最大 |
 | `half` | true | bf16 权重（SAM3 生效；DA3 权重固定 fp32、计算走 bf16 autocast） |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
-| `write_workers` | 2 | NVMe/多核可调到 4（PNG 压缩/写盘是 CPU 侧主要开销） |
+| `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；低核数 CPU 可降为 2 |
 | `png_compression` | 1 | 0 最快但文件大 6-7 倍；1 平衡（推荐）；9 很慢 |
 
 其他已在引擎内启用的优化：DA3 预处理改用 cv2/torch 直接实现（跳过 PIL/ToTensor
@@ -316,7 +316,8 @@ cuDNN benchmark、TF32、按处理分辨率精确分桶批处理、批量推理 
 权重已缓存时直接从本地 ModelScope/HF 缓存目录解析，跳过每次 ~10s 的网络校验。
 
 SAM3 检测阶段：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用；
-多个提示词在 decoder 侧合批（`detect.prompt_batch`，默认 4，≥16GB 卡可设 8）；
+多个提示词在 decoder 侧合批（`detect.prompt_batch`，默认 8；<16GB 卡可降到 4，
+OOM 会自动减半重试）；
 可用 `detect.image_batch`（默认 1，≥24GB 卡可试 2-4）把多张图的视觉+解码合批，
 内部按 decoder batch ≤16 自动分组（跨图合批显存增长快，4 图×8 提示约 22GB，
 分组后峰值约 14GB）；解码失败会先减半 `prompt_batch` 重试，再降级逐提示词。

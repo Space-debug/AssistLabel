@@ -39,6 +39,7 @@ from rich.progress import (
     Progress,
     TextColumn,
     TimeElapsedColumn,
+    TimeRemainingColumn,
 )
 
 from .core.config import RunConfig
@@ -1280,6 +1281,7 @@ def run_pipeline(
         BarColumn(),
         MofNCompleteColumn(),
         TimeElapsedColumn(),
+        TimeRemainingColumn(),
     )
 
     # count skipped images once (an image is skipped only when every requested
