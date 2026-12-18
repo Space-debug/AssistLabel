@@ -379,6 +379,21 @@ def test_cli_run_batch_multiple_configs(tmp_path):
         assert len(coco["images"]) == 1
 
 
+def test_manifest_records_seconds_and_status_shows_avg(tmp_path):
+    cfg, cfg_path = _viz_project(tmp_path)
+    runner_mod.run_pipeline(cfg, ["depth", "detect"], resume=False)
+    lines = (cfg.dataset.out_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+    recs = [json.loads(line) for line in lines if line.strip()]
+    assert len(recs) == 2
+    for rec in recs:
+        for task in ("depth", "detect"):
+            assert isinstance(rec["tasks"][task]["seconds"], (int, float))
+            assert rec["tasks"][task]["seconds"] >= 0
+    res = CliRunner().invoke(app, ["status", "-c", str(cfg_path)])
+    assert res.exit_code == 0, res.output
+    assert "0.00" in res.output  # avg s/img no longer "-"
+
+
 def test_cli_shards_and_merge(tmp_path):
     from assistlabel.verify import verify_outputs
 
@@ -404,6 +419,8 @@ def test_cli_shards_and_merge(tmp_path):
     assert (out / "shards" / "shard_0" / "manifest.jsonl").exists()
     assert (out / "shards" / "shard_1" / "manifest.jsonl").exists()
     assert not (out / "annotations.json").exists()
+    status_res = runner.invoke(app, ["status", "-c", str(cfg_path)])
+    assert status_res.exit_code == 0 and "merge-shards" in status_res.output
 
     res = runner.invoke(app, ["merge-shards", "-c", str(cfg_path)])
     assert res.exit_code == 0, res.output

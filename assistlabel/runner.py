@@ -25,6 +25,7 @@ import os
 import queue
 import shutil
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
@@ -273,6 +274,8 @@ def _depth_write_worker(write, manifest: Manifest, image_path: Path, result: dic
     """Runs inside the write pool: write outputs, then mark the manifest."""
     try:
         extra = write(image_path, result)
+        if isinstance(result, dict) and "_seconds" in result:
+            extra.setdefault("seconds", result["_seconds"])
         manifest.mark(str(image_path), "depth", STATUS_DONE, **extra)
         return str(image_path), True, None
     except Exception as exc:  # noqa: BLE001
@@ -332,7 +335,12 @@ def _run_depth_phase(
     def infer_results(items: list[tuple[Path, np.ndarray]]) -> list[dict]:
         imgs = [im for _p, im in items]
         try:
+            t0 = time.perf_counter()
             out = engine.infer_batch(imgs)
+            per = round((time.perf_counter() - t0) / max(len(out), 1), 4)
+            for res in out:
+                if isinstance(res, dict):
+                    res.setdefault("_seconds", per)
         except Exception as exc:  # batch-level failure (OOM, size quirks): degrade
             if _is_fatal_cuda_error(exc):
                 raise
@@ -344,7 +352,11 @@ def _run_depth_phase(
             out = []
             for _p, im in items:
                 try:
-                    out.append(engine.infer(im))
+                    t0 = time.perf_counter()
+                    res = engine.infer(im)
+                    if isinstance(res, dict):
+                        res.setdefault("_seconds", round(time.perf_counter() - t0, 4))
+                    out.append(res)
                 except Exception as exc2:  # noqa: BLE001
                     if _is_fatal_cuda_error(exc2):
                         raise
@@ -852,6 +864,7 @@ def _run_detect_phase(
 
     write_pool = ThreadPoolExecutor(max_workers=max(1, cfg.detect.write_workers))
     futs: list = []
+    detect_seconds: dict[str, float] = {}
     clear_warmup = _warmup_task(progress, "sam3 warmup")
 
     # Append-only journal: one flushed line per image, annotations.json is
@@ -866,6 +879,7 @@ def _run_detect_phase(
         n = 0
         for f in done:
             path, ok, err, fragment = f.result()
+            sec = detect_seconds.pop(path, None)
             n += 1
             if not ok:
                 report.failed += 1
@@ -890,6 +904,8 @@ def _run_detect_phase(
                 n_objects = len(fragment["annotations"])
             # done only after the fragment is on disk
             extra = {"n_objects": n_objects, "ontology_hash": ontology_hash}
+            if sec is not None:
+                extra["seconds"] = sec
             try:
                 extra["source_image_hash"] = file_hash(path)
             except OSError:
@@ -1012,7 +1028,9 @@ def _run_detect_phase(
             return [infer_image(rgb) for rgb in rgbs]
 
     def process_batch(items: list[tuple[Path, np.ndarray]]) -> None:
+        t0 = time.perf_counter()
         results = infer_batch_images([rgb for _p, rgb in items])
+        per = round((time.perf_counter() - t0) / max(len(items), 1), 4)
         for (path, rgb), (dets, err) in zip(items, results):
             if err is not None:
                 manifest.mark(str(path), "detect", STATUS_FAILED, error=err)
@@ -1021,6 +1039,7 @@ def _run_detect_phase(
                 progress.advance(pid, 1)
                 continue
             clear_warmup()
+            detect_seconds[str(path)] = per
             futs.append(write_pool.submit(
                 _detect_write_worker, write, manifest, ontology_hash,
                 path, rgb, dets,

@@ -339,6 +339,15 @@ def status(
     )
     manifest = Manifest(out_paths(cfg.dataset.out_dir, "x")["manifest"])
     task_list = [t.strip() for t in tasks.split(",")] if tasks else cfg.tasks
+    current = {str(im) for im in images}
+
+    shard_dirs = _unmerged_shard_dirs(cfg)
+    if shard_dirs:
+        console.print(
+            f"[yellow]{len(shard_dirs)} unmerged shard(s) found under "
+            f"{Path(cfg.dataset.out_dir) / 'shards'}; run "
+            f"'assistlabel merge-shards -c {config}' to combine them.[/]"
+        )
 
     if detect_config_changed(cfg, manifest):
         console.print(
@@ -355,6 +364,8 @@ def status(
         done = failed = 0
         seconds = []
         for rec in manifest.records.values():
+            if rec.get("image") not in current:
+                continue
             entry = rec.get("tasks", {}).get(task, {})
             if entry.get("status") == "done":
                 done += 1
@@ -377,6 +388,13 @@ def _fmt_eta(seconds: float) -> str:
     if seconds < 5400:
         return f"{seconds // 60}min"
     return f"{seconds / 3600:.1f}h"
+
+
+def _unmerged_shard_dirs(cfg) -> list[Path]:
+    shards = Path(cfg.dataset.out_dir) / "shards"
+    if not shards.is_dir():
+        return []
+    return [p for p in shards.iterdir() if p.is_dir() and p.name.startswith("shard_")]
 
 
 def detect_config_changed(cfg, manifest) -> bool:
@@ -468,6 +486,11 @@ def validate(
 
     cfg = _load_cfg(config)
     out_dir = Path(cfg.dataset.out_dir)
+    if _unmerged_shard_dirs(cfg) and not (out_dir / "annotations.json").exists():
+        console.print(
+            f"[yellow]Unmerged shard outputs found under {out_dir / 'shards'}; "
+            f"run 'assistlabel merge-shards -c {config}' before validate.[/]"
+        )
     coco_path = out_dir / "annotations.json"
     coco = None
     if coco_path.exists():
@@ -511,6 +534,13 @@ def verify(
     from rich.table import Table as RichTable
 
     cfg = _load_cfg(config)
+    shard_dirs = _unmerged_shard_dirs(cfg)
+    if shard_dirs:
+        console.print(
+            f"[yellow]Note: {len(shard_dirs)} unmerged shard(s) under "
+            f"{Path(cfg.dataset.out_dir) / 'shards'} are not checked; run "
+            f"'assistlabel merge-shards -c {config}' first.[/]"
+        )
     issues = verify_outputs(cfg)
     if not issues:
         console.print("[green]All outputs intact.[/]")
