@@ -88,16 +88,19 @@ detect:
 
 def _parse_task_list(tasks: str | None, default: list[str]) -> list[str]:
     """Parse/validate CLI --tasks against the supported task names."""
+    from .core.config import VALID_TASKS
+
     if not tasks:
         return list(default)
     out = [t.strip() for t in tasks.split(",") if t.strip()]
+    valid = ", ".join(VALID_TASKS)
     if not out:
-        err_console.print("--tasks must not be empty (valid: depth, detect)")
+        err_console.print(f"--tasks must not be empty (valid: {valid})")
         raise typer.Exit(code=2)
-    bad = [t for t in out if t not in ("depth", "detect")]
+    bad = [t for t in out if t not in VALID_TASKS]
     if bad:
         err_console.print(
-            f"Unknown task(s): {', '.join(bad)} (valid: depth, detect)"
+            f"Unknown task(s): {', '.join(bad)} (valid: {valid})"
         )
         raise typer.Exit(code=2)
     return out

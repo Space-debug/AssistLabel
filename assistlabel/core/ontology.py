@@ -1,5 +1,9 @@
-"""Ontology: dataset class name <-> natural-language concept prompt mapping
-(autodistill-style). Keeps the label taxonomy decoupled from SAM3 prompts.
+"""Legacy ontology YAML loader (compatibility layer).
+
+New projects configure ``detect.classes`` directly in ``run.yaml``; this
+module remains for existing ontology files and external imports. It keeps the
+dataset class name <-> natural-language concept prompt mapping decoupled from
+SAM3 prompts.
 
 YAML format::
 
