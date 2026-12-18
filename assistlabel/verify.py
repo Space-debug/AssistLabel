@@ -9,7 +9,6 @@ reprocesses exactly those images.
 from __future__ import annotations
 
 import json
-import os
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +19,7 @@ import numpy as np
 from .core.config import RunConfig
 from .core.pipeline import STATUS_DONE, Manifest
 from .io.annotations import fragment_store_iter, fragment_store_path
-from .io.dataset import file_hash, out_paths
+from .io.dataset import file_hash, out_paths, relative_image_name
 from .io.depth_io import imread_unchanged
 
 
@@ -67,7 +66,7 @@ def _verify_journal(cfg: RunConfig, records: list[tuple[str, dict]]) -> list[Iss
         )]
     expected: dict[str, tuple[str, object]] = {}
     for key, rec in records:
-        rel = _relative_name(Path(key), cfg.dataset.image_dir)
+        rel = relative_image_name(key, cfg.dataset.image_dir)
         expected[rel] = (
             key, rec.get("tasks", {}).get("detect", {}).get("n_objects"),
         )
@@ -123,15 +122,6 @@ def _verify_depth(cfg: RunConfig, key: str, rec: dict) -> list[Issue]:
     return issues
 
 
-def _relative_name(image_path: Path, image_dir: Path | None) -> str:
-    """Match runner._relative_name: portable COCO file_name from manifest key."""
-    if image_dir is not None:
-        try:
-            return os.path.relpath(str(image_path), str(image_dir)).replace("\\", "/")
-        except ValueError:
-            pass
-    return image_path.name
-
 
 def _verify_detect_all(
     cfg: RunConfig, records: list[tuple[str, dict]]
@@ -166,7 +156,7 @@ def _verify_detect_all(
     ann_counts = Counter(a.get("image_id") for a in coco.get("annotations", []))
     issues: list[Issue] = []
     for key, rec in records:
-        rel = _relative_name(Path(key), cfg.dataset.image_dir)
+        rel = relative_image_name(key, cfg.dataset.image_dir)
         image = images_by_name.get(rel)
         if image is None:
             issues.append(Issue(

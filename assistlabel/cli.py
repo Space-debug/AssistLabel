@@ -668,7 +668,6 @@ def verify(
 ):
     """Check every 'done' record's files are intact (crash / torn-write detection)."""
     from .verify import Issue, repair as do_repair, verify_outputs
-    from rich.table import Table as RichTable
 
     cfg = _load_cfg(config)
     shard_dirs = _unmerged_shard_dirs(cfg)
@@ -698,7 +697,7 @@ def verify(
     if not issues:
         console.print("[green]All outputs intact.[/]")
         return
-    table = RichTable(title=f"{len(issues)} integrity issue(s)")
+    table = Table(title=f"{len(issues)} integrity issue(s)")
     for col in ("image", "task", "kind", "detail"):
         table.add_column(col)
     for issue in issues[:30]:

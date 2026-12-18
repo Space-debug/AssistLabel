@@ -44,6 +44,7 @@ from rich.progress import (
 
 from .core.config import RunConfig
 from .core.engine import BaseEngine, Detection, EngineError
+from .core.geometry import mask_to_coco_segmentation
 from .core.pipeline import STATUS_DONE, STATUS_FAILED, Manifest, RunReport, run_image_tasks
 from .core.registry import ModelRegistry
 from .engines.mock import MockDepthEngine, MockDetectEngine
@@ -57,6 +58,9 @@ from .io.annotations import (
     fragment_store_load,
     fragment_store_path,
     fragment_store_rewrite,
+    rle_area,
+    rle_decode,
+    rle_encode,
 )
 from .io.dataset import (
     file_hash,
@@ -111,8 +115,6 @@ def _is_fatal_cuda_error(exc: BaseException) -> bool:
 def quiet_progress() -> None:
     """Silence third-party noise (tqdm/hub bars, info-level chatter) so the
     run output only shows AssistLabel's own progress."""
-    import os
-
     os.environ.setdefault("TQDM_DISABLE", "1")
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     os.environ.setdefault("DA3_LOG_LEVEL", "ERROR")  # DA3 官方包自身的 INFO 噪音
@@ -167,13 +169,11 @@ def _load_engine(cfg, registry: ModelRegistry, model_key: str, device: str,
         return engine
     if _engine_loaded(engine):
         _unload_engine(engine)
-    import time as _time
-
     console.print(f"Loading model [cyan]{model_key}[/] ({spec.hf_id})...")
-    t0 = _time.perf_counter()
+    t0 = time.perf_counter()
     engine.load(device=device, half=half, source=source)
     engine._loaded_sig = sig
-    console.print(f"Model [cyan]{model_key}[/] loaded in {_time.perf_counter() - t0:.1f}s")
+    console.print(f"Model [cyan]{model_key}[/] loaded in {time.perf_counter() - t0:.1f}s")
     return engine
 
 
@@ -232,11 +232,6 @@ def _read_image_rgb(path: Path) -> np.ndarray:
 
 def _write_image_jpg(path: Path, img_bgr: np.ndarray) -> None:
     imwrite_safe(path, img_bgr)
-
-
-def _relative_name(image_path: Path, image_dir: Path | None) -> str:
-    """Portable COCO file_name: relative to image_dir, forward slashes."""
-    return relative_image_name(image_path, image_dir)
 
 
 def _engine_params(spec) -> dict:
@@ -481,8 +476,6 @@ def _semantic_palette(n: int) -> np.ndarray:
 
 def _seg_to_mask(seg, h: int, w: int) -> np.ndarray | None:
     """Decode one COCO segmentation (RLE dict or polygon list) to bool mask."""
-    from .io.annotations import rle_decode
-
     if isinstance(seg, dict):
         return rle_decode(seg)
     if isinstance(seg, list) and seg:
@@ -507,8 +500,6 @@ def build_viz(
     caps the number of images handled per kind; ``workers`` > 1 renders
     independent images concurrently with a thread pool.
     """
-    from .io.annotations import coco_load
-
     tasks = set(kinds or ["depth", "detect", "semantic"])
     out_dir = Path(cfg.dataset.out_dir)
     image_dir = Path(cfg.dataset.image_dir)
@@ -697,8 +688,6 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
                 except Exception:  # noqa: BLE001 - missing/corrupt depth must not fail detect
                     pass
 
-        from .io.annotations import rle_area, rle_encode
-
         anns: list[dict] = []
         for det in sorted(dets, key=lambda d: class_ids.get(d.label, 10_000)):
             if det.mask is None:
@@ -722,8 +711,6 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
                 segmentation = rle_encode(mask)
                 area: float = rle_area(segmentation)
             else:
-                from .core.geometry import mask_to_coco_segmentation
-
                 segmentation, poly_area = mask_to_coco_segmentation(
                     mask, epsilon_ratio=cfg.detect.polygon_simplify
                 )
@@ -746,7 +733,7 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
             anns.append(ann)
 
         return {
-            "image": {"file_name": _relative_name(image_path, cfg.dataset.image_dir),
+            "image": {"file_name": relative_image_name(image_path, cfg.dataset.image_dir),
                       "width": w, "height": h},
             "annotations": anns,
         }
@@ -859,8 +846,6 @@ def _run_detect_phase(
 ) -> None:
     """Pipelined detect phase: producer decode -> per-image inference ->
     journal append; COCO fragments merge once at the end into annotations.json."""
-    import queue
-
     # Old annotations.json is loaded lazily in persist_coco only when it
     # actually needs merging (fresh runs/redo stream straight from journal).
     coco = {"images": [], "annotations": [], "categories": []}
@@ -1290,9 +1275,7 @@ def run_pipeline(
     shard_count: int = 1,
     exclude_dir: Path | None = None,
 ) -> RunReport:
-    import time as _time
-
-    started = _time.perf_counter()
+    started = time.perf_counter()
     tasks = tasks or cfg.tasks
     if "detect" in tasks and not cfg.detect.classes:
         raise EngineError("detect task requires non-empty detect.classes in run.yaml")
@@ -1436,7 +1419,7 @@ def run_pipeline(
     finally:
         manifest.save()  # never lose resume state, even on Ctrl+C
         manifest.release()
-        report.seconds = _time.perf_counter() - started
+        report.seconds = time.perf_counter() - started
 
     return report
 

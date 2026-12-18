@@ -14,8 +14,11 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
+import warnings
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from ..core.engine import Detection
@@ -104,8 +107,6 @@ def fragment_store_iter(path: str | Path):
     in the middle are skipped with a RuntimeWarning so they do not hide data
     loss. Later duplicate lines for the same image simply yield later.
     """
-    import warnings
-
     p = Path(path)
     if not p.exists():
         return
@@ -517,8 +518,6 @@ def _simplify_polygon(poly: np.ndarray, ratio: float) -> np.ndarray:
     """Douglas-Peucker simplify an (N,2) polygon; ratio is fraction of perimeter."""
     if ratio <= 0 or len(poly) < 4:
         return poly
-    import cv2
-
     contour = poly.reshape(-1, 1, 2).astype(np.float32)
     eps = float(ratio) * cv2.arcLength(contour, True)
     approx = cv2.approxPolyDP(contour, eps, True)
@@ -555,8 +554,6 @@ def export_ultralytics(
     Train/val assignment is a seeded random split over images. Returns a
     stats dict: {"train": n, "val": n}.
     """
-    import shutil
-
     coco = coco_load(coco_json)
     out_dir = Path(out_dir)
     # clear previous layout so a changed split/seed/class set cannot leave

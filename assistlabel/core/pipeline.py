@@ -46,11 +46,9 @@ class Manifest:
         each other's progress. The lock file is created next to the manifest
         and is harmless to delete once no instance is running.
         """
-        import time as _time
-
         lock_path = self.path.with_name(self.path.name + ".lock")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        deadline = _time.monotonic() + max(0.0, float(timeout))
+        deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
             fh = open(lock_path, "a+")
             try:
@@ -71,14 +69,14 @@ class Manifest:
                 return
             except OSError as exc:
                 fh.close()
-                remaining = deadline - _time.monotonic()
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ManifestLockedError(
                         f"Manifest is locked by another AssistLabel process ({lock_path}). "
                         "Stop it, pass --wait-lock <seconds>, or delete the .lock file "
                         "if it was left behind by a crash."
                     ) from exc
-                _time.sleep(min(0.5, remaining))
+                time.sleep(min(0.5, remaining))
 
     def release(self) -> None:
         if self._lock_fh is None:
@@ -131,9 +129,7 @@ class Manifest:
         few seconds of status after a crash is harmless — affected images are
         simply reprocessed on resume.
         """
-        import time as _time
-
-        if _time.monotonic() - self._last_save >= interval:
+        if time.monotonic() - self._last_save >= interval:
             self.save()
 
     # -- record access -----------------------------------------------------
