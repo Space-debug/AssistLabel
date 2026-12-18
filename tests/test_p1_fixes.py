@@ -304,6 +304,29 @@ def test_global_detect_params_change_requires_redo(tmp_path):
     assert report.failed == 0 and report.processed == 2
 
 
+def test_class_order_change_requires_redo(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    cfg.detect.classes = {"car": "car", "pedestrian": "pedestrian"}
+    assert runner_mod.run_pipeline(cfg, ["detect"], resume=False).failed == 0
+    cfg2 = cfg.model_copy(deep=True)
+    cfg2.detect.classes = {"pedestrian": "pedestrian", "car": "car"}
+    with pytest.raises(RuntimeError, match="redo-detect"):
+        runner_mod.run_pipeline(cfg2, ["detect"], resume=True)
+    report = runner_mod.run_pipeline(cfg2, ["detect"], resume=True, redo_tasks=["detect"])
+    assert report.failed == 0 and report.processed == 2
+    coco = json.loads((cfg2.dataset.out_dir / "annotations.json").read_text(encoding="utf-8"))
+    assert [c["name"] for c in coco["categories"]] == ["pedestrian", "car"]
+
+
+def test_polygon_simplify_change_requires_redo(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    assert runner_mod.run_pipeline(cfg, ["detect"], resume=False).failed == 0
+    cfg2 = cfg.model_copy(deep=True)
+    cfg2.detect.polygon_simplify = 0.002
+    with pytest.raises(RuntimeError, match="redo-detect"):
+        runner_mod.run_pipeline(cfg2, ["detect"], resume=True)
+
+
 def test_shard_limit_is_global(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()

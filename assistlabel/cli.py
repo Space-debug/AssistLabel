@@ -491,17 +491,28 @@ def _unmerged_shard_dirs(cfg) -> list[Path]:
 
 def detect_config_changed(cfg, manifest) -> bool:
     """True when classes or label-affecting detect params differ from labels."""
-    from .runner import _detect_params_hash, _ontology_hash
+    from .runner import (
+        _detect_geometry_hash,
+        _detect_params_hash,
+        _ontology_hash,
+        _ontology_order_hash,
+    )
 
     current_ont = _ontology_hash(cfg)
+    current_order = _ontology_order_hash(cfg)
     current_params = _detect_params_hash(cfg)
+    current_geometry = _detect_geometry_hash(cfg)
     for rec in manifest.records.values():
         entry = rec.get("tasks", {}).get("detect", {})
         if entry.get("status") != "done":
             continue
         if entry.get("ontology_hash") not in (None, current_ont):
             return True
+        if entry.get("ontology_order_hash") not in (None, current_order):
+            return True
         if entry.get("detect_params_hash") not in (None, current_params):
+            return True
+        if entry.get("detect_geometry_hash") not in (None, current_geometry):
             return True
     return False
 

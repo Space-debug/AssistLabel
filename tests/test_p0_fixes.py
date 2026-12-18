@@ -255,12 +255,18 @@ def test_rebuild_updates_classes_and_drops_stale_after_redo(tmp_path):
     # journal has one old-hash fragment and one new-hash fragment only
     cfg2 = load_run_config(run_yaml)
     cfg2.detect.classes = {"pedestrian": "person"}
-    new_hash = __import__("assistlabel.runner", fromlist=["_ontology_hash"])._ontology_hash(cfg2)
+    runner_mod = __import__("assistlabel.runner", fromlist=["_ontology_hash"])
+    new_hash = runner_mod._ontology_hash(cfg2)
+    new_order_hash = runner_mod._ontology_order_hash(cfg2)
     journal = fragment_store_path(cfg2.dataset.out_dir / "annotations.json")
     lines = journal.read_text(encoding="utf-8").splitlines()
     old = [json.loads(l) for l in lines if l.strip()]
     # replace second image fragment with a new-hash fragment
-    new_frag = {**old[1], "ontology_hash": new_hash}
+    new_frag = {
+        **old[1],
+        "ontology_hash": new_hash,
+        "ontology_order_hash": new_order_hash,
+    }
     journal.write_text(
         "\n".join([json.dumps(old[0]), json.dumps(new_frag)]) + "\n",
         encoding="utf-8",

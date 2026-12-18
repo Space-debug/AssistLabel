@@ -776,7 +776,10 @@ def _check_rle_dependency() -> None:
 
 
 def _load_ontology_fragments(
-    journal_path: Path, ontology_hash: str, drop_stale: bool
+    journal_path: Path,
+    ontology_hash: str,
+    drop_stale: bool,
+    ontology_order_hash: str | None = None,
 ) -> tuple[dict[str, dict], set[str]]:
     """Load journal fragments; when re-running under a changed ontology
     (``--redo-detect``), discard fragments recorded with another hash and
@@ -788,8 +791,16 @@ def _load_ontology_fragments(
     dropped: set[str] = set()
     for name, frag in raw.items():
         # While redoing, legacy fragments (no hash) are unknown and must not
-        # be mixed with the new ontology either.
-        if frag.get("ontology_hash") == ontology_hash:
+        # be mixed with the new ontology either. Fragments that predate
+        # ontology_order_hash keep the legacy order-insensitive check.
+        same_ont = frag.get("ontology_hash") == ontology_hash
+        stored_order = frag.get("ontology_order_hash")
+        same_order = (
+            ontology_order_hash is None
+            or stored_order is None
+            or stored_order == ontology_order_hash
+        )
+        if same_ont and same_order:
             kept[name] = frag
         else:
             dropped.add(name)
@@ -854,6 +865,8 @@ def _run_detect_phase(
     # actually needs merging (fresh runs/redo stream straight from journal).
     coco = {"images": [], "annotations": [], "categories": []}
     params_hash = _detect_params_hash(cfg)
+    order_hash = _ontology_order_hash(cfg)
+    geometry_hash = _detect_geometry_hash(cfg)
 
     prompts_by_class = [
         (name, prompt) for name, prompt in cfg.detect.class_prompts.items()
@@ -904,7 +917,8 @@ def _run_detect_phase(
     # rebuilt once at the end (full rewrites here were O(N^2) on big datasets).
     journal_path = fragment_store_path(coco_path)
     fragments, stale_fragment_names = _load_ontology_fragments(
-        journal_path, ontology_hash, drop_stale_ontology
+        journal_path, ontology_hash, drop_stale_ontology,
+        ontology_order_hash=order_hash,
     )
 
     def ingest(done: list) -> None:
@@ -922,7 +936,11 @@ def _run_detect_phase(
             n_objects = 0
             if fragment:
                 name = fragment["image"]["file_name"]
-                stored = {**fragment, "ontology_hash": ontology_hash}
+                stored = {
+                    **fragment,
+                    "ontology_hash": ontology_hash,
+                    "ontology_order_hash": order_hash,
+                }
                 try:
                     fragment_store_append(journal_path, stored)
                 except Exception as exc:  # noqa: BLE001 - disk full, etc.
@@ -941,7 +959,9 @@ def _run_detect_phase(
             extra = {
                 "n_objects": n_objects,
                 "ontology_hash": ontology_hash,
+                "ontology_order_hash": order_hash,
                 "detect_params_hash": params_hash,
+                "detect_geometry_hash": geometry_hash,
             }
             if sec is not None:
                 extra["seconds"] = sec
@@ -1163,7 +1183,8 @@ def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> No
     coco_path = Path(cfg.dataset.out_dir) / "annotations.json"
     journal_path = fragment_store_path(coco_path)
     fragments, stale_names = _load_ontology_fragments(
-        journal_path, _ontology_hash(cfg), drop_stale_ontology
+        journal_path, _ontology_hash(cfg), drop_stale_ontology,
+        ontology_order_hash=_ontology_order_hash(cfg),
     )
     if not fragments and not stale_names:
         return
@@ -1180,23 +1201,53 @@ def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> No
 def ontology_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
     """Detect records whose labels predate an ontology change."""
     current = _ontology_hash(cfg)
-    return sum(
-        1 for rec in manifest.records.values()
-        if rec.get("tasks", {}).get("detect", {}).get("status") == STATUS_DONE
-        and rec["tasks"]["detect"].get("ontology_hash") not in (None, current)
-    )
+    current_order = _ontology_order_hash(cfg)
+    count = 0
+    for rec in manifest.records.values():
+        entry = rec.get("tasks", {}).get("detect", {})
+        if entry.get("status") != STATUS_DONE:
+            continue
+        if entry.get("ontology_hash") not in (None, current):
+            count += 1
+            continue
+        # order_hash is absent on records written by older versions; those
+        # keep the legacy order-insensitive check so upgrades don't false-positive
+        stored_order = entry.get("ontology_order_hash")
+        if stored_order is not None and stored_order != current_order:
+            count += 1
+    return count
 
 
 def _ontology_hash(cfg: RunConfig) -> str:
-    import hashlib
-
+    """Legacy order-insensitive ontology hash (kept for compatibility with
+    manifests/journals written before ontology_order_hash existed)."""
     return hashlib.sha1(repr(sorted(cfg.detect.classes.items())).encode()).hexdigest()[:12]
+
+
+def _ontology_order_hash(cfg: RunConfig) -> str:
+    """Order-sensitive ontology hash.
+
+    Class order assigns COCO category_ids, so reordering ``detect.classes``
+    changes label semantics even though the set of classes is unchanged.
+    """
+    payload = [
+        [name, v if isinstance(v, str) else v.model_dump()]
+        for name, v in cfg.detect.classes.items()
+    ]
+    return hashlib.sha1(
+        json.dumps(payload, ensure_ascii=False).encode()
+    ).hexdigest()[:12]
+
+
+def _detect_geometry_hash(cfg: RunConfig) -> str:
+    """Hash geometry-affecting detect params (tracked separately so adding a
+    field here does not invalidate hashes in existing manifests)."""
+    data = {"polygon_simplify": cfg.detect.polygon_simplify}
+    return hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
 
 
 def _detect_params_hash(cfg: RunConfig) -> str:
     """Hash detect parameters that affect label content (not perf knobs)."""
-    import hashlib
-
     data = {
         "model": cfg.detect.model,
         "conf_thres": cfg.detect.conf_thres,
@@ -1211,11 +1262,19 @@ def _detect_params_hash(cfg: RunConfig) -> str:
 def detect_params_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
     """Done detect records whose label-affecting params differ from current."""
     current = _detect_params_hash(cfg)
-    return sum(
-        1 for rec in manifest.records.values()
-        if rec.get("tasks", {}).get("detect", {}).get("status") == STATUS_DONE
-        and rec["tasks"]["detect"].get("detect_params_hash") not in (None, current)
-    )
+    current_geometry = _detect_geometry_hash(cfg)
+    count = 0
+    for rec in manifest.records.values():
+        entry = rec.get("tasks", {}).get("detect", {})
+        if entry.get("status") != STATUS_DONE:
+            continue
+        if entry.get("detect_params_hash") not in (None, current):
+            count += 1
+            continue
+        stored_geometry = entry.get("detect_geometry_hash")
+        if stored_geometry is not None and stored_geometry != current_geometry:
+            count += 1
+    return count
 
 
 def run_pipeline(
@@ -1510,16 +1569,23 @@ def merge_shards(
             except (json.JSONDecodeError, OSError):
                 root_frags = {}
         current_hash = _ontology_hash(cfg)
+        current_order_hash = _ontology_order_hash(cfg)
         for name, frag in root_frags.items():
             h = frag.get("ontology_hash")
-            if h not in (None, current_hash):
+            order_h = frag.get("ontology_order_hash")
+            if h not in (None, current_hash) or (
+                order_h is not None and order_h != current_order_hash
+            ):
                 skipped_stale += 1
                 continue
             fragments[name] = frag
         for shard in dirs:
             for name, frag in _shard_fragments(shard).items():
                 h = frag.get("ontology_hash")
-                if h not in (None, current_hash):
+                order_h = frag.get("ontology_order_hash")
+                if h not in (None, current_hash) or (
+                    order_h is not None and order_h != current_order_hash
+                ):
                     skipped_stale += 1
                     continue
                 fragments[name] = frag
