@@ -19,7 +19,7 @@ import numpy as np
 
 from .core.config import RunConfig
 from .core.pipeline import STATUS_DONE, Manifest
-from .io.annotations import fragment_store_load, fragment_store_path
+from .io.annotations import fragment_store_iter, fragment_store_path
 from .io.dataset import file_hash, out_paths
 from .io.depth_io import imread_unchanged
 
@@ -54,7 +54,10 @@ def verify_outputs(cfg: RunConfig, deep: bool = False) -> list[Issue]:
 
 
 def _verify_journal(cfg: RunConfig, records: list[tuple[str, dict]]) -> list[Issue]:
-    """Cross-check done detect records against the append-only journal."""
+    """Stream the append-only journal and cross-check done detect records.
+
+    Streaming keeps memory flat even when annotations.jsonl is hundreds of MB.
+    """
     out_dir = Path(cfg.dataset.out_dir)
     journal = fragment_store_path(out_dir / "annotations.json")
     if not journal.exists():
@@ -62,24 +65,29 @@ def _verify_journal(cfg: RunConfig, records: list[tuple[str, dict]]) -> list[Iss
             records[0][0], "detect", "journal",
             f"{journal.name} not found (cannot verify fragments)",
         )]
-    fragments = fragment_store_load(journal)
-    issues: list[Issue] = []
+    expected: dict[str, tuple[str, object]] = {}
     for key, rec in records:
         rel = _relative_name(Path(key), cfg.dataset.image_dir)
-        frag = fragments.get(rel)
-        if frag is None:
+        expected[rel] = (
+            key, rec.get("tasks", {}).get("detect", {}).get("n_objects"),
+        )
+    last_counts: dict[str, int] = {}
+    for frag in fragment_store_iter(journal):
+        name = (frag.get("image") or {}).get("file_name")
+        if name in expected:
+            last_counts[name] = len(frag.get("annotations", []))
+    issues: list[Issue] = []
+    for rel, (key, exp) in expected.items():
+        if rel not in last_counts:
             issues.append(Issue(
                 key, "detect", "journal", f"journal missing fragment for {rel}",
             ))
             continue
-        expected = rec.get("tasks", {}).get("detect", {}).get("n_objects")
-        if isinstance(expected, int):
-            actual = len(frag.get("annotations", []))
-            if actual != expected:
-                issues.append(Issue(
-                    key, "detect", "journal",
-                    f"journal has {actual} annotations, manifest expects {expected}",
-                ))
+        if isinstance(exp, int) and last_counts[rel] != exp:
+            issues.append(Issue(
+                key, "detect", "journal",
+                f"journal has {last_counts[rel]} annotations, manifest expects {exp}",
+            ))
     return issues
 
 

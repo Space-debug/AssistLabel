@@ -107,18 +107,18 @@ def fragment_store_path(coco_path: str | Path) -> Path:
     return Path(coco_path).with_suffix(".jsonl")
 
 
-def fragment_store_load(path: str | Path) -> dict[str, dict]:
-    """Load fragments keyed by COCO ``file_name``; later lines win.
+def fragment_store_iter(path: str | Path):
+    """Yield journal fragments line by line (streaming, O(1) memory).
 
     A torn final line (crash mid-write) is ignored silently; corrupted lines
-    in the middle are skipped with a warning so they do not hide data loss.
+    in the middle are skipped with a RuntimeWarning so they do not hide data
+    loss. Later duplicate lines for the same image simply yield later.
     """
     import warnings
 
-    out: dict[str, dict] = {}
     p = Path(path)
     if not p.exists():
-        return out
+        return
     corrupt_middle = 0
     pending_bad = False
     with open(p, "r", encoding="utf-8") as f:
@@ -137,15 +137,22 @@ def fragment_store_load(path: str | Path) -> dict[str, dict]:
             if not isinstance(frag, dict):
                 pending_bad = True
                 continue
-            name = (frag.get("image") or {}).get("file_name")
-            if name:
-                out[name] = frag
+            yield frag
     if corrupt_middle:
         warnings.warn(
             f"{p}: ignored {corrupt_middle} corrupted journal line(s) in the middle",
             RuntimeWarning,
             stacklevel=2,
         )
+
+
+def fragment_store_load(path: str | Path) -> dict[str, dict]:
+    """Load fragments keyed by COCO ``file_name``; later lines win."""
+    out: dict[str, dict] = {}
+    for frag in fragment_store_iter(path):
+        name = (frag.get("image") or {}).get("file_name")
+        if name:
+            out[name] = frag
     return out
 
 
