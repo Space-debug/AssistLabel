@@ -1098,6 +1098,9 @@ def run_pipeline(
     force: bool = False,
     lock_timeout: float = 0.0,
     unload_engines: bool = True,
+    shard_index: int = 0,
+    shard_count: int = 1,
+    exclude_dir: Path | None = None,
 ) -> RunReport:
     import time as _time
 
@@ -1105,11 +1108,17 @@ def run_pipeline(
     tasks = tasks or cfg.tasks
     if "detect" in tasks and not cfg.detect.classes:
         raise EngineError("detect task requires non-empty detect.classes in run.yaml")
+    if shard_count < 1 or not (0 <= shard_index < shard_count):
+        raise ValueError(
+            f"Invalid shard {shard_index}/{shard_count}: need 0 <= index < count"
+        )
     registry = ModelRegistry.load()
     images = scan_images(
         cfg.dataset.image_dir, cfg.dataset.patterns,
-        exclude_dir=cfg.dataset.out_dir,
+        exclude_dir=exclude_dir if exclude_dir is not None else cfg.dataset.out_dir,
     )
+    if shard_count > 1:
+        images = images[shard_index::shard_count]
     if limit is not None:
         if limit < 1:
             raise ValueError(f"--limit must be >= 1, got {limit}")
@@ -1132,10 +1141,11 @@ def run_pipeline(
                 rec.get("tasks", {}).pop(task, None)
         manifest.save()
 
+    shard_note = f" | shard: [cyan]{shard_index + 1}/{shard_count}[/]" if shard_count > 1 else ""
     console.print(
         f"[bold]AssistLabel[/] | images: [cyan]{len(images)}[/] | tasks: [cyan]{','.join(tasks)}[/] "
         f"| depth batch: [cyan]{cfg.depth.batch_size}[/] | source: [cyan]{cfg.download.source}[/] "
-        f"| resume: {resume}"
+        f"| resume: {resume}{shard_note}"
     )
     columns = (
         TextColumn("[progress.description]{task.description}"),
@@ -1221,3 +1231,141 @@ def run_pipeline(
         report.seconds = _time.perf_counter() - started
 
     return report
+
+
+def _fragments_from_coco(coco: dict) -> dict[str, dict]:
+    """Fallback: reconstruct journal-style fragments from an existing COCO file."""
+    images = {im.get("id"): im for im in coco.get("images", []) if isinstance(im, dict)}
+    frags: dict[str, dict] = {}
+    for im in images.values():
+        name = im.get("file_name")
+        if not name:
+            continue
+        frags[name] = {
+            "image": {
+                "file_name": name,
+                "width": int(im.get("width", 0)),
+                "height": int(im.get("height", 0)),
+            },
+            "annotations": [],
+        }
+    for ann in coco.get("annotations", []):
+        im = images.get(ann.get("image_id"))
+        if not im or im.get("file_name") not in frags:
+            continue
+        item = {k: v for k, v in ann.items() if k not in ("image_id", "id")}
+        frags[im["file_name"]]["annotations"].append(item)
+    return frags
+
+
+def _shard_fragments(shard_dir: Path) -> dict[str, dict]:
+    frags = fragment_store_load(shard_dir / "annotations.jsonl")
+    if frags:
+        return frags
+    coco_path = shard_dir / "annotations.json"
+    if coco_path.exists():
+        try:
+            return _fragments_from_coco(coco_load(coco_path))
+        except (json.JSONDecodeError, OSError):
+            return {}
+    return {}
+
+
+def merge_shards(cfg: RunConfig, lock_timeout: float = 0.0) -> dict:
+    """Merge ``<out_dir>/shards/shard_*`` outputs into the root out_dir.
+
+    Shards write complete per-shard layouts (manifest, journal/COCO, depth
+    PNGs) so parallel GPU processes never contend on the root manifest lock.
+    This merges them idempotently: manifest records, detect annotations, and
+    depth PNGs (hard-linked where possible).
+    """
+    root = Path(cfg.dataset.out_dir)
+    shards_root = root / "shards"
+    if not shards_root.is_dir():
+        raise RuntimeError(f"No shard directory found: {shards_root}")
+    dirs = [p for p in shards_root.iterdir() if p.is_dir() and p.name.startswith("shard_")]
+    if not dirs:
+        raise RuntimeError(f"No shard_* directories found under {shards_root}")
+
+    def _shard_num(p: Path) -> int:
+        try:
+            return int(p.name.split("_", 1)[1])
+        except (IndexError, ValueError):
+            return 10**9
+
+    dirs.sort(key=_shard_num)
+    manifest_path = out_paths(root, "x")["manifest"]
+    manifest = Manifest(manifest_path, lock=True, lock_timeout=lock_timeout)
+    merged_manifest = 0
+    depth_merged = 0
+    fragments: dict[str, dict] = {}
+    skipped_stale = 0
+    try:
+        for shard in dirs:
+            mpath = shard / "manifest.jsonl"
+            if mpath.exists():
+                with open(mpath, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(rec, dict) and "image" in rec:
+                            manifest.records[rec["image"]] = rec
+                            merged_manifest += 1
+        manifest.save()
+
+        # detect journal / COCO fragments
+        root_coco_path = root / "annotations.json"
+        root_journal = fragment_store_path(root_coco_path)
+        root_frags = fragment_store_load(root_journal)
+        if not root_frags and root_coco_path.exists():
+            try:
+                root_frags = _fragments_from_coco(coco_load(root_coco_path))
+            except (json.JSONDecodeError, OSError):
+                root_frags = {}
+        fragments.update(root_frags)
+        current_hash = _ontology_hash(cfg)
+        for shard in dirs:
+            for name, frag in _shard_fragments(shard).items():
+                h = frag.get("ontology_hash")
+                if h not in (None, current_hash):
+                    skipped_stale += 1
+                    continue
+                fragments[name] = frag
+        if fragments:
+            fragment_store_rewrite(root_journal, fragments)
+            coco_write_from_fragments(
+                root_coco_path, fragments, _detect_categories(cfg)
+            )
+            _write_classes_txt(cfg)
+
+        # depth PNGs: hard-link into root/depth (fallback copy across volumes)
+        depth_dst = root / "depth"
+        for shard in dirs:
+            sdep = shard / "depth"
+            if not sdep.is_dir():
+                continue
+            for png in sorted(sdep.glob("*.png")):
+                depth_dst.mkdir(parents=True, exist_ok=True)
+                dst = depth_dst / png.name
+                if dst.exists():
+                    dst.unlink()
+                try:
+                    os.link(png, dst)
+                except OSError:
+                    shutil.copy2(png, dst)
+                depth_merged += 1
+    finally:
+        manifest.release()
+
+    return {
+        "shards": len(dirs),
+        "manifest_images": merged_manifest,
+        "detect_images": len(fragments),
+        "depth_pngs": depth_merged,
+        "skipped_stale_fragments": skipped_stale,
+    }

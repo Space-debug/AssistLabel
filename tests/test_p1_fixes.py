@@ -328,6 +328,43 @@ def test_cli_run_batch_multiple_configs(tmp_path):
         assert len(coco["images"]) == 1
 
 
+def test_cli_shards_and_merge(tmp_path):
+    from assistlabel.verify import verify_outputs
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(3):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth", "detect"],
+        "depth": {"model": "mock-depth", "device": "cpu"},
+        "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
+    }, sort_keys=False), encoding="utf-8")
+    runner = CliRunner()
+    for i in range(2):
+        res = runner.invoke(app, [
+            "run", "-c", str(cfg_path),
+            "--shard-index", str(i), "--shard-count", "2",
+        ])
+        assert res.exit_code == 0, res.output
+    out = tmp_path / "out"
+    assert (out / "shards" / "shard_0" / "manifest.jsonl").exists()
+    assert (out / "shards" / "shard_1" / "manifest.jsonl").exists()
+    assert not (out / "annotations.json").exists()
+
+    res = runner.invoke(app, ["merge-shards", "-c", str(cfg_path)])
+    assert res.exit_code == 0, res.output
+    cfg = load_run_config(cfg_path)
+    assert verify_outputs(cfg) == []
+    coco = json.loads((out / "annotations.json").read_text(encoding="utf-8"))
+    assert len(coco["images"]) == 3 and len(coco["annotations"]) == 3
+    assert len(list((out / "depth").glob("*.png"))) == 3
+    report = runner_mod.run_pipeline(cfg, ["depth", "detect"], resume=True)
+    assert report.skipped == 3 and report.processed == 0 and report.failed == 0
+
+
 # -- robustness -------------------------------------------------------------
 def test_fatal_cuda_error_aborts_depth_phase(tmp_path):
     cfg, _ = _viz_project(tmp_path)

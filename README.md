@@ -187,6 +187,7 @@ assistlabel run -c run.yaml [选项]
 | `--redo-depth` | 清除全部 depth 状态后重跑（分桶/精度策略修复后使用） |
 | `--force` | 跳过磁盘剩余空间预检 |
 | `--wait-lock SEC` | 等待其他进程释放 manifest 锁的最长秒数（默认 0 立即失败） |
+| `--shard-index I --shard-count N` | 多 GPU 分片：仅处理第 I/N 份图像，写入 `out_dir/shards/shard_I`（完成后用 `merge-shards` 合并） |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
 
@@ -198,6 +199,24 @@ assistlabel run-batch cfg1.yaml cfg2.yaml [...] [--limit N] [--wait-lock SEC]
 
 在同一进程内顺序处理多个 `run.yaml`，模型、设备、精度相同的配置会直接复用
 已加载权重（省去每个目录 ~15-40s 的加载时间）；选项与 `run` 基本一致。
+
+### 3.2.2 多 GPU 分片：run --shard-* + merge-shards
+
+```bash
+# 8 卡并行处理同一个数据集（各 shard 独立 manifest/锁，互不冲突）
+for i in $(seq 0 7); do
+  CUDA_VISIBLE_DEVICES=$i assistlabel run -c run.yaml \
+    --shard-index $i --shard-count 8 &
+done
+wait
+# 合并 manifest / annotations / depth 到根目录，之后 verify/viz/validate/export 照常使用
+assistlabel merge-shards -c run.yaml
+assistlabel verify -c run.yaml
+```
+
+每个 shard 写到 `<out_dir>/shards/shard_<i>/`，`merge-shards` 幂等合并（depth PNG
+优先硬链接，不额外占空间；合并后确认无误可删除 `shards/` 目录）。支持断点续跑：
+中断后对未完成 shard 用同样的 `--shard-index/--shard-count` 重跑即可。
 
 ### 3.3 status — 查看进度（只读，不执行处理）
 
@@ -329,7 +348,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 134 passed, 4 skipped (GPU tests optional)
+pytest tests/ -q   # 135 passed, 4 skipped (GPU tests optional)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

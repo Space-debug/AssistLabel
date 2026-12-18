@@ -176,11 +176,25 @@ def run(
         0.0, "--wait-lock",
         help="Seconds to wait for another process to release the manifest lock (0 = fail fast).",
     ),
+    shard_index: int = typer.Option(
+        0, "--shard-index",
+        help="Zero-based shard index for multi-GPU parallel runs (use with --shard-count).",
+    ),
+    shard_count: int = typer.Option(
+        1, "--shard-count",
+        help="Total shards; each shard writes under <out_dir>/shards/shard_<i> for merge-shards.",
+    ),
 ):
     """Run the batch labeling pipeline (resumable, crash-safe)."""
     from .runner import run_pipeline
 
     console.clear()  # 上次中断残留的进度条帧会让新运行看起来“提前出条”，启动即清屏
+    if shard_count < 1 or not (0 <= shard_index < shard_count):
+        err_console.print(
+            f"Invalid shard {shard_index}/{shard_count}: need shard_count >= 1 "
+            "and 0 <= shard_index < shard_count."
+        )
+        raise typer.Exit(code=2)
     cfg = _load_cfg(config)
     task_list = [t.strip() for t in tasks.split(",")] if tasks else cfg.tasks
     redo = []
@@ -188,9 +202,23 @@ def run(
         redo.append("detect")
     if redo_depth:
         redo.append("depth")
+    run_cfg = cfg
+    exclude_dir = None
+    if shard_count > 1:
+        root_out = cfg.dataset.out_dir
+        run_cfg = cfg.model_copy(deep=True)
+        run_cfg.dataset.out_dir = root_out / "shards" / f"shard_{shard_index}"
+        exclude_dir = root_out
+        console.print(
+            f"Shard [cyan]{shard_index}/{shard_count}[/] -> {run_cfg.dataset.out_dir}"
+        )
     try:
-        report = run_pipeline(cfg, task_list, resume=resume, limit=limit,
-                              redo_tasks=redo, force=force, lock_timeout=wait_lock)
+        report = run_pipeline(
+            run_cfg, task_list, resume=resume, limit=limit,
+            redo_tasks=redo, force=force, lock_timeout=wait_lock,
+            shard_index=shard_index, shard_count=shard_count,
+            exclude_dir=exclude_dir,
+        )
     except KeyboardInterrupt:
         console.print("[yellow]Interrupted - manifest saved, rerun with --resume to continue.[/]")
         raise typer.Exit(code=130) from None
@@ -201,6 +229,11 @@ def run(
         err_console.print(f"Pipeline error: {e}")
         raise typer.Exit(code=1) from e
     _report(report)
+    if shard_count > 1:
+        console.print(
+            f"Shard {shard_index}/{shard_count} finished. After all shards complete run:\n"
+            f"  assistlabel merge-shards -c {config}"
+        )
     if report.failed:
         raise typer.Exit(code=1)
 
@@ -258,6 +291,35 @@ def run_batch(
         unload_all_engines()
     if failed_any:
         raise typer.Exit(code=1)
+
+
+@app.command("merge-shards", help="Merge sharded outputs (run --shard-index) into the root out_dir.")
+def merge_shards_cmd(
+    config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
+    wait_lock: float = typer.Option(
+        0.0, "--wait-lock",
+        help="Seconds to wait for another process to release the root manifest lock.",
+    ),
+):
+    """Merge <out_dir>/shards/shard_* into the root manifest/annotations/depth."""
+    from .runner import merge_shards
+
+    cfg = _load_cfg(config)
+    try:
+        stats = merge_shards(cfg, lock_timeout=wait_lock)
+    except Exception as e:
+        err_console.print(f"Merge failed: {e}")
+        raise typer.Exit(code=1) from e
+    console.print(
+        f"Merged [cyan]{stats['shards']}[/] shard(s) -> {cfg.dataset.out_dir}\n"
+        f"  manifest records: {stats['manifest_images']} | detect images: "
+        f"{stats['detect_images']} | depth PNGs: {stats['depth_pngs']}"
+    )
+    if stats["skipped_stale_fragments"]:
+        console.print(
+            f"[yellow]Skipped {stats['skipped_stale_fragments']} fragment(s) from a "
+            f"different detect.classes ontology; rerun the affected shards with --redo-detect.[/]"
+        )
 
 
 @app.command(help="Per-task progress (done/failed/pending/ETA), read-only")
