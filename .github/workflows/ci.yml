@@ -29,4 +29,13 @@ jobs:
         run: python -m compileall -q assistlabel
 
       - name: Test
-        run: python -m pytest tests/ -q
+        run: |
+          set +e
+          python -m pytest tests/ -q --tb=short > /tmp/pytest.out 2>&1
+          code=$?
+          cat /tmp/pytest.out
+          if [ "$code" -ne 0 ]; then
+            summary=$(tail -c 1500 /tmp/pytest.out | tr '\n' ' ' | sed 's/%/%25/g')
+            echo "::error title=pytest failure (${{ matrix.python-version }})::$summary"
+          fi
+          exit "$code"
