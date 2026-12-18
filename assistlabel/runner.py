@@ -192,6 +192,47 @@ def _warmup_task(progress: Progress, label: str):
     return clear
 
 
+def _start_decode_producer(images: list[Path], maxsize: int):
+    """Start a daemon thread decoding images ahead of the GPU.
+
+    Returns ``(queue, sentinel)``; items are ``(path, rgb, error)`` tuples
+    (``rgb`` is None on decode failure) and ``sentinel`` marks completion.
+    """
+    q: queue.Queue = queue.Queue(maxsize=max(2, maxsize))
+    sentinel = object()
+
+    def produce() -> None:
+        for p in images:
+            try:
+                q.put((p, _read_image_rgb(p), None))
+            except Exception as exc:  # noqa: BLE001 - corrupt / undecodable file
+                q.put((p, None, exc))
+        q.put(sentinel)
+
+    threading.Thread(target=produce, daemon=True).start()
+    return q, sentinel
+
+
+def _add_failure(report: RunReport, task: str, path: Path | str, error: str) -> None:
+    report.failed += 1
+    report.failures.append({"image": str(path), "task": task, "error": error})
+
+
+def _fail_image(
+    manifest: Manifest,
+    report: RunReport,
+    progress: Progress,
+    pid,
+    task: str,
+    path: Path | str,
+    error: str,
+) -> None:
+    """Common failure bookkeeping: manifest + report + progress."""
+    manifest.mark(str(path), task, STATUS_FAILED, error=error)
+    _add_failure(report, task, path, error)
+    progress.advance(pid, 1)
+
+
 def build_engine(provider: str, hf_id: str, params: dict) -> BaseEngine:
     ms_id = str((params or {}).get("ms_id", "") or "")
     key = (provider, hf_id, ms_id)
@@ -313,20 +354,10 @@ def _run_depth_phase(
 ) -> None:
     write = make_depth_writer(cfg)
     batch_size = max(1, cfg.depth.batch_size)
+    phase_failed = 0
 
     # stage 1: producer thread keeps decoded images ready for the GPU
-    q: queue.Queue = queue.Queue(maxsize=max(2, cfg.depth.prefetch))
-    sentinel = object()
-
-    def produce() -> None:
-        for p in images:
-            try:
-                q.put((p, _read_image_rgb(p), None))
-            except Exception as exc:  # corrupt / undecodable file
-                q.put((p, None, exc))
-        q.put(sentinel)
-
-    threading.Thread(target=produce, daemon=True).start()
+    q, sentinel = _start_decode_producer(images, cfg.depth.prefetch)
 
     write_pool = ThreadPoolExecutor(max_workers=max(1, cfg.depth.write_workers))
     prev_futs: list[Future] = []
@@ -335,6 +366,7 @@ def _run_depth_phase(
 
     def collect(futs: list[Future]) -> None:
         """Wait for a batch's writes, absorb outcomes, persist the manifest."""
+        nonlocal phase_failed
         n = 0
         for f in futs:
             path, ok, err = f.result()
@@ -342,11 +374,11 @@ def _run_depth_phase(
             if ok:
                 report.processed += 1
             else:
-                report.failed += 1
-                report.failures.append({"image": path, "task": "depth", "error": err})
+                phase_failed += 1
+                _add_failure(report, "depth", path, err)
         progress.advance(pid, n)
-        if report.failed:
-            progress.update(pid, description=f"depth · {report.failed} failed")
+        if phase_failed:
+            progress.update(pid, description=f"depth · {phase_failed} failed")
         # throttled: save() rewrites the whole manifest, so per-batch saves are
         # O(N^2) on large datasets. Crash-safe final save happens in run_pipeline.
         manifest.maybe_save(5.0)
@@ -384,15 +416,12 @@ def _run_depth_phase(
         return out
 
     def submit_writes(items, results) -> list[Future]:
+        nonlocal phase_failed
         futs: list[Future] = []
         for (path, _img), res in zip(items, results):
             if isinstance(res, dict) and "__error__" in res:
-                manifest.mark(str(path), "depth", STATUS_FAILED, error=res["__error__"])
-                report.failed += 1
-                report.failures.append(
-                    {"image": str(path), "task": "depth", "error": res["__error__"]}
-                )
-                progress.advance(pid, 1)
+                phase_failed += 1
+                _fail_image(manifest, report, progress, pid, "depth", path, res["__error__"])
                 continue
             futs.append(write_pool.submit(_depth_write_worker, write, manifest, path, res))
         return futs
@@ -418,10 +447,8 @@ def _run_depth_phase(
                 break
             path, img, err = item
             if err is not None:
-                manifest.mark(str(path), "depth", STATUS_FAILED, error=str(err))
-                report.failed += 1
-                report.failures.append({"image": str(path), "task": "depth", "error": str(err)})
-                progress.advance(pid, 1)
+                phase_failed += 1
+                _fail_image(manifest, report, progress, pid, "depth", path, str(err))
                 continue
             # exact processed-resolution bucketing: DA3 center-crops mixed-size
             # batches to the smallest member, which would corrupt depth geometry
@@ -442,6 +469,7 @@ def _run_depth_phase(
             done_futs, prev_futs = prev_futs, []
             collect(done_futs)
         clear_warmup()
+    return phase_failed
 
 
 
@@ -880,23 +908,13 @@ def _run_detect_phase(
     _write_classes_txt(cfg)
     write = make_detect_writer(cfg, prompts_by_class, class_ids, conf_by_class)
 
-    q: queue.Queue = queue.Queue(maxsize=max(2, cfg.detect.prefetch))
-    sentinel = object()
-
-    def produce() -> None:
-        for p in images:
-            try:
-                q.put((p, _read_image_rgb(p), None))
-            except Exception as exc:  # noqa: BLE001
-                q.put((p, None, exc))
-        q.put(sentinel)
-
-    threading.Thread(target=produce, daemon=True).start()
+    q, sentinel = _start_decode_producer(images, cfg.detect.prefetch)
 
     write_pool = ThreadPoolExecutor(max_workers=max(1, cfg.detect.write_workers))
     futs: list = []
     detect_seconds: dict[str, float] = {}
     clear_warmup = _warmup_task(progress, "sam3 warmup")
+    phase_failed = 0
 
     # Append-only journal: one flushed line per image, annotations.json is
     # rebuilt once at the end (full rewrites here were O(N^2) on big datasets).
@@ -908,14 +926,15 @@ def _run_detect_phase(
 
     def ingest(done: list) -> None:
         """Persist each fragment, then publish ``done``; advance progress."""
+        nonlocal phase_failed
         n = 0
         for f in done:
             path, ok, err, fragment = f.result()
             sec = detect_seconds.pop(path, None)
             n += 1
             if not ok:
-                report.failed += 1
-                report.failures.append({"image": path, "task": "detect", "error": err})
+                phase_failed += 1
+                _add_failure(report, "detect", path, err)
                 continue
             report.processed += 1
             n_objects = 0
@@ -931,12 +950,11 @@ def _run_detect_phase(
                 except Exception as exc:  # noqa: BLE001 - disk full, etc.
                     if _is_disk_full_error(exc):
                         raise
-                    manifest.mark(path, "detect", STATUS_FAILED,
-                                  error=f"journal write failed: {exc}")
+                    error = f"journal write failed: {exc}"
+                    manifest.mark(path, "detect", STATUS_FAILED, error=error)
                     report.processed -= 1
-                    report.failed += 1
-                    report.failures.append({"image": path, "task": "detect",
-                                            "error": f"journal write failed: {exc}"})
+                    phase_failed += 1
+                    _add_failure(report, "detect", path, error)
                     continue
                 fragments[name] = stored
                 n_objects = len(fragment["annotations"])
@@ -1090,15 +1108,14 @@ def _run_detect_phase(
             return [infer_image(rgb) for rgb in rgbs]
 
     def process_batch(items: list[tuple[Path, np.ndarray]]) -> None:
+        nonlocal phase_failed
         t0 = time.perf_counter()
         results = infer_batch_images([rgb for _p, rgb in items])
         per = round((time.perf_counter() - t0) / max(len(items), 1), 4)
         for (path, rgb), (dets, err) in zip(items, results):
             if err is not None:
-                manifest.mark(str(path), "detect", STATUS_FAILED, error=err)
-                report.failed += 1
-                report.failures.append({"image": str(path), "task": "detect", "error": err})
-                progress.advance(pid, 1)
+                phase_failed += 1
+                _fail_image(manifest, report, progress, pid, "detect", path, err)
                 continue
             clear_warmup()
             detect_seconds[str(path)] = per
@@ -1117,10 +1134,8 @@ def _run_detect_phase(
                 break
             path, rgb, err = item
             if err is not None:
-                manifest.mark(str(path), "detect", STATUS_FAILED, error=str(err))
-                report.failed += 1
-                report.failures.append({"image": str(path), "task": "detect", "error": str(err)})
-                progress.advance(pid, 1)
+                phase_failed += 1
+                _fail_image(manifest, report, progress, pid, "detect", path, str(err))
                 drain_finished()
                 continue
             pending_batch.append((path, rgb))
@@ -1139,6 +1154,7 @@ def _run_detect_phase(
             ingest(futs)
             futs.clear()
         persist_coco()
+    return phase_failed
 
 
 # ---------------------------------------------------------------------------
@@ -1404,14 +1420,18 @@ def run_pipeline(
             with Progress(*columns, console=console) as progress:
                 pid = progress.add_task(task, total=len(pending))
                 if task == "depth":
-                    _run_depth_phase(cfg, engine, pending, manifest, report, progress, pid)
+                    phase_failed = _run_depth_phase(
+                        cfg, engine, pending, manifest, report, progress, pid
+                    )
                 else:
-                    _run_detect_phase(cfg, engine, pending, manifest, report, progress, pid,
-                                      ontology_hash=_ontology_hash(cfg),
-                                      coco_path=Path(cfg.dataset.out_dir) / "annotations.json",
-                                      drop_stale_ontology=("detect" in redo))
-                if report.failed:
-                    progress.update(pid, description=f"{task} · {report.failed} failed")
+                    phase_failed = _run_detect_phase(
+                        cfg, engine, pending, manifest, report, progress, pid,
+                        ontology_hash=_ontology_hash(cfg),
+                        coco_path=Path(cfg.dataset.out_dir) / "annotations.json",
+                        drop_stale_ontology=("detect" in redo),
+                    )
+                if phase_failed:
+                    progress.update(pid, description=f"{task} · {phase_failed} failed")
             # unload phase engines so the next phase can take the GPU (unless
             # the caller is a multi-config batch reusing loaded weights)
             if unload_engines:
