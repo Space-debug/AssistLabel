@@ -314,6 +314,50 @@ def test_shard_limit_is_global(tmp_path):
     assert len(coco["images"]) == 3
 
 
+def test_export_labelme_and_qa_json_commands(tmp_path):
+    from assistlabel.io.annotations import export_labelme, load_labelme
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    cv2.imwrite(str(raw / "a.jpg"), np.zeros((100, 100, 3), np.uint8))
+    coco = coco_empty_store(["car"])
+    iid = coco_upsert_image(coco, "a.jpg", 100, 100)
+    mask = np.zeros((100, 100), bool)
+    mask[20:50, 30:70] = True
+    coco["annotations"].append({
+        "id": 1, "image_id": iid, "category_id": 1,
+        "segmentation": rle_encode(mask),
+        "bbox": [30.0, 20.0, 40.0, 30.0], "area": 1200,
+        "iscrowd": 0, "score": 0.9,
+    })
+    coco["annotations"].append({
+        "id": 2, "image_id": iid, "category_id": 1,
+        "segmentation": [], "bbox": [5.0, 5.0, 10.0, 10.0],
+        "area": 100, "iscrowd": 0, "score": 0.8,
+    })
+    coco_path = tmp_path / "annotations.json"
+    coco_path.write_text(json.dumps(coco), encoding="utf-8")
+    out = tmp_path / "labelme"
+    stats = export_labelme(coco_path, out, image_dir=raw)
+    assert stats == {"images": 1, "shapes": 2}
+    data = load_labelme(out / "a.json")
+    types = {s["shape_type"] for s in data["shapes"]}
+    assert types == {"polygon", "rectangle"}
+    assert all(s["label"] == "car" for s in data["shapes"])
+
+    cfg, cfg_path = _viz_project(tmp_path / "proj")
+    runner_mod.run_pipeline(cfg, ["depth", "detect"], resume=False)
+    res = CliRunner().invoke(app, ["status", "-c", str(cfg_path), "--json"])
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert {row["task"]: row["done"] for row in payload["tasks"]} == {
+        "depth": 2, "detect": 2,
+    }
+    res2 = CliRunner().invoke(app, ["verify", "-c", str(cfg_path), "--json"])
+    assert res2.exit_code == 0, res2.output
+    assert json.loads(res2.output)["issues"] == []
+
+
 def test_export_yolo_seg_supports_polygon_and_rle(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()

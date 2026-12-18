@@ -104,7 +104,13 @@ def _sample_depth_valid_ratios(out_dir: Path, limit: int = 200) -> list[float]:
     depth_dir = out_dir / "depth"
     if not depth_dir.is_dir():
         return ratios
-    for p in sorted(depth_dir.glob("*.png"))[:limit]:
+    files = sorted(depth_dir.glob("*.png"))
+    if limit <= 0:
+        return ratios
+    if len(files) > limit:
+        step = len(files) / float(limit)
+        files = [files[min(len(files) - 1, int(i * step))] for i in range(limit)]
+    for p in files:
         raw = imread_unchanged(p)
         if raw is None or raw.dtype != np.uint16:
             continue

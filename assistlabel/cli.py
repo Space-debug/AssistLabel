@@ -270,6 +270,10 @@ def run_batch(
         0.0, "--wait-lock",
         help="Seconds to wait for another process to release a manifest lock (0 = fail fast).",
     ),
+    unload_between: bool = typer.Option(
+        False, "--unload-between",
+        help="Unload models after each config (lower VRAM, disables reuse).",
+    ),
 ):
     """Run several configs sequentially while keeping shared models loaded."""
     from .runner import run_pipeline, unload_all_engines
@@ -290,7 +294,7 @@ def run_batch(
                 report = run_pipeline(
                     cfg, task_list, resume=resume, limit=limit,
                     redo_tasks=redo, force=force, lock_timeout=wait_lock,
-                    unload_engines=False,
+                    unload_engines=unload_between,
                 )
                 _report(report)
                 if report.failed:
@@ -349,9 +353,9 @@ def merge_shards_cmd(
 def status(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     tasks: str = typer.Option(None, "--tasks", help="Comma list of tasks to report (default: config tasks)."),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
 ):
     """Show per-task progress (done / failed / pending / ETA) without running anything."""
-    from .core.ontology import load_ontology
     from .core.pipeline import Manifest
     from .io.dataset import out_paths, scan_images
 
@@ -363,26 +367,26 @@ def status(
     manifest = Manifest(out_paths(cfg.dataset.out_dir, "x")["manifest"])
     task_list = _parse_task_list(tasks, cfg.tasks)
     current = {str(im) for im in images}
+    warnings: list[str] = []
 
     shard_dirs = _unmerged_shard_dirs(cfg)
     if shard_dirs:
-        console.print(
-            f"[yellow]{len(shard_dirs)} unmerged shard(s) found under "
+        warnings.append(
+            f"{len(shard_dirs)} unmerged shard(s) found under "
             f"{Path(cfg.dataset.out_dir) / 'shards'}; run "
-            f"'assistlabel merge-shards -c {config}' to combine them.[/]"
+            f"'assistlabel merge-shards -c {config}' to combine them."
         )
-
     if detect_config_changed(cfg, manifest):
-        console.print(
-            "[yellow]detect.classes or detect parameters changed since these labels "
-            "were produced.\n  Re-run with --redo-detect to refresh all detect labels.[/]"
+        warnings.append(
+            "detect.classes or detect parameters changed since these labels were "
+            "produced. Re-run with --redo-detect to refresh all detect labels."
         )
+    if not as_json:
+        for w in warnings:
+            console.print(f"[yellow]{w}[/]")
 
-    table = Table(title=f"Progress ({len(images)} images discovered)")
-    for col in ("task", "done", "failed", "pending", "avg s/img", "eta"):
-        table.add_column(col)
-    import time as _time
-
+    rows = []
+    failures: list[dict] = []
     for task in task_list:
         done = failed = 0
         seconds = []
@@ -396,11 +400,45 @@ def status(
                     seconds.append(float(entry["seconds"]))
             elif entry.get("status") == "failed":
                 failed += 1
+                if len(failures) < 50:
+                    failures.append({
+                        "image": rec.get("image"),
+                        "task": task,
+                        "error": entry.get("error"),
+                    })
         pending = max(len(images) - done - failed, 0)
         avg = sum(seconds) / len(seconds) if seconds else None
         eta = _fmt_eta(avg * pending) if (avg is not None and pending) else "-"
-        table.add_row(task, str(done), str(failed) if failed else "0", str(pending),
-                      f"{avg:.2f}" if avg is not None else "-", eta)
+        rows.append({
+            "task": task,
+            "done": done,
+            "failed": failed,
+            "pending": pending,
+            "avg_seconds": round(avg, 3) if avg is not None else None,
+            "eta": eta,
+        })
+
+    if as_json:
+        typer.echo(json.dumps({
+            "images": len(images),
+            "tasks": rows,
+            "warnings": warnings,
+            "failures": failures,
+        }, ensure_ascii=False))
+        return
+
+    table = Table(title=f"Progress ({len(images)} images discovered)")
+    for col in ("task", "done", "failed", "pending", "avg s/img", "eta"):
+        table.add_column(col)
+    for row in rows:
+        avg = row["avg_seconds"]
+        table.add_row(
+            row["task"], str(row["done"]),
+            str(row["failed"]) if row["failed"] else "0",
+            str(row["pending"]),
+            f"{avg:.2f}" if avg is not None else "-",
+            row["eta"],
+        )
     console.print(table)
 
 
@@ -439,7 +477,7 @@ def detect_config_changed(cfg, manifest) -> bool:
 
 
 
-@app.command(help="Export labels: yolo=detection boxes, yolo-seg=instance segmentation polygons")
+@app.command(help="Export labels: yolo=boxes, yolo-seg=segmentation polygons, labelme=X-AnyLabeling interop")
 def export(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     fmt: str = typer.Option("yolo", "--format", help="yolo (boxes) | yolo-seg (polygons)"),
@@ -458,10 +496,10 @@ def export(
     from .io.annotations import export_ultralytics
 
     cfg = _load_cfg(config)
-    if fmt not in ("yolo", "yolo-seg"):
+    if fmt not in ("yolo", "yolo-seg", "labelme"):
         err_console.print(
-            f"Unknown format: {fmt} (valid: yolo, yolo-seg; COCO annotations "
-            "and depth are produced natively by run)"
+            f"Unknown format: {fmt} (valid: yolo, yolo-seg, labelme; COCO "
+            "annotations and depth are produced natively by run)"
         )
         raise typer.Exit(code=2)
     if simplify < 0 or simplify > 0.5:
@@ -480,7 +518,20 @@ def export(
             err_console.print(f"{coco_json} not found - run the detect task first")
         raise typer.Exit(code=1)
 
-    out_dir = Path(cfg.dataset.out_dir) / "ultralytics"
+    root_out = Path(cfg.dataset.out_dir)
+    if fmt == "labelme":
+        from .io.annotations import export_labelme
+
+        out_dir = root_out / "labelme"
+        stats = export_labelme(
+            coco_json, out_dir, image_dir=cfg.dataset.image_dir
+        )
+        console.print(
+            f"LabelMe -> [cyan]{out_dir}[/]: images={stats['images']} "
+            f"shapes={stats['shapes']}"
+        )
+        return
+    out_dir = root_out / "ultralytics"
     stats = export_ultralytics(
         coco_json, out_dir, image_dir=cfg.dataset.image_dir, split=split,
         seed=seed, segmentation=(fmt == "yolo-seg"), simplify=simplify,
@@ -570,6 +621,7 @@ def validate(
 def verify(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     repair: bool = typer.Option(False, "--repair", help="Reset broken manifest entries for reprocessing."),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
 ):
     """Check every 'done' record's files are intact (crash / torn-write detection)."""
     from .verify import Issue, repair as do_repair, verify_outputs
@@ -577,13 +629,29 @@ def verify(
 
     cfg = _load_cfg(config)
     shard_dirs = _unmerged_shard_dirs(cfg)
+    warning = None
     if shard_dirs:
-        console.print(
-            f"[yellow]Note: {len(shard_dirs)} unmerged shard(s) under "
+        warning = (
+            f"{len(shard_dirs)} unmerged shard(s) under "
             f"{Path(cfg.dataset.out_dir) / 'shards'} are not checked; run "
-            f"'assistlabel merge-shards -c {config}' first.[/]"
+            f"'assistlabel merge-shards -c {config}' first."
         )
+        if not as_json:
+            console.print(f"[yellow]Note: {warning}[/]")
     issues = verify_outputs(cfg)
+    if as_json:
+        payload = {
+            "issues": [
+                {"image": i.image, "task": i.task, "kind": i.kind, "detail": i.detail}
+                for i in issues
+            ],
+        }
+        if warning:
+            payload["warnings"] = [warning]
+        if repair and issues:
+            payload["repaired"] = do_repair(cfg, issues)
+        typer.echo(json.dumps(payload, ensure_ascii=False))
+        return
     if not issues:
         console.print("[green]All outputs intact.[/]")
         return

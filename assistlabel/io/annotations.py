@@ -442,6 +442,82 @@ def _segmentation_polygons(ann: dict, w: float, h: float) -> list[np.ndarray]:
     return polys
 
 
+def export_labelme(
+    coco_json: str | Path, out_dir: str | Path, image_dir: str | Path
+) -> dict:
+    """Export a labelme-compatible JSON per image (X-AnyLabeling interop).
+
+    Masks/polygons become labelme ``polygon`` shapes with ``score`` attached;
+    annotations without usable segmentation fall back to rectangle shapes.
+    Output files live in ``out_dir/<flattened_stem>.json``.
+    """
+    coco = coco_load(coco_json)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    image_dir = Path(image_dir)
+    cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
+    anns_by_img: dict[int, list[dict]] = {}
+    for ann in coco.get("annotations", []):
+        anns_by_img.setdefault(ann["image_id"], []).append(ann)
+
+    n_images = 0
+    n_shapes = 0
+    for im in coco.get("images", []):
+        name = im.get("file_name")
+        if not name:
+            continue
+        h, w = int(im.get("height", 0)), int(im.get("width", 0))
+        src = image_dir / name
+        shapes: list[dict] = []
+        for ann in anns_by_img.get(im["id"], []):
+            label = cats.get(ann.get("category_id"), "?")
+            score = float(ann.get("score", 1.0))
+            seg = ann.get("segmentation")
+            polys: list[np.ndarray] = []
+            if isinstance(seg, dict):
+                try:
+                    polys = [p.astype(np.float64) for p in mask_to_polygons(rle_decode(seg))]
+                except Exception:  # noqa: BLE001
+                    polys = []
+            elif isinstance(seg, list) and seg:
+                for poly in seg:
+                    try:
+                        pts = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
+                    except (TypeError, ValueError):
+                        continue
+                    if len(pts) >= 3 and np.isfinite(pts).all():
+                        polys.append(pts)
+            if polys:
+                for poly in polys:
+                    shapes.append({
+                        "label": label,
+                        "points": [[float(x), float(y)] for x, y in poly],
+                        "group_id": None,
+                        "shape_type": "polygon",
+                        "flags": {},
+                        "score": score,
+                    })
+            else:
+                x, y, bw, bh = [float(v) for v in ann.get("bbox", [0, 0, 0, 0])]
+                shapes.append({
+                    "label": label,
+                    "points": [[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]],
+                    "group_id": None,
+                    "shape_type": "rectangle",
+                    "flags": {},
+                    "score": score,
+                })
+        stem = output_stem(src, image_dir)
+        data = build_labelme(
+            name, (w, h), shapes,
+            image_path=str(src) if src.exists() else name,
+        )
+        save_labelme(data, out_dir / f"{stem}.json")
+        n_images += 1
+        n_shapes += len(shapes)
+    return {"images": n_images, "shapes": n_shapes}
+
+
 def _simplify_polygon(poly: np.ndarray, ratio: float) -> np.ndarray:
     """Douglas-Peucker simplify an (N,2) polygon; ratio is fraction of perimeter."""
     if ratio <= 0 or len(poly) < 4:
