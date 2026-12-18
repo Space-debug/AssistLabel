@@ -53,9 +53,9 @@ def atomic_write(
         raise
 
 
-def _is_under(path: Path, root: Path) -> bool:
+def _is_under_resolved(path: Path, root_resolved: Path) -> bool:
     try:
-        path.resolve().relative_to(root.resolve())
+        path.resolve().relative_to(root_resolved)
         return True
     except (ValueError, OSError):
         return False
@@ -79,19 +79,19 @@ def scan_images(
     if not root.is_dir():
         raise NotADirectoryError(f"image_dir does not exist: {root}")
 
-    excl = Path(exclude_dir) if exclude_dir is not None else None
+    excl_resolved = Path(exclude_dir).resolve() if exclude_dir is not None else None
     pats = [p.lower() for p in patterns] if patterns else None
     found: list[Path] = []
     for p in root.rglob("*"):
-        if not p.is_file() or p.suffix.lower() not in IMAGE_SUFFIXES:
-            continue
-        if excl is not None and _is_under(p, excl):
+        if p.suffix.lower() not in IMAGE_SUFFIXES or not p.is_file():
             continue
         if pats is not None:
             name = p.name.lower()
             rel = p.relative_to(root).as_posix().lower()
             if not any(fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel, pat) for pat in pats):
                 continue
+        if excl_resolved is not None and _is_under_resolved(p, excl_resolved):
+            continue
         found.append(p)
     return sorted(found, key=lambda p: str(p).lower())
 
@@ -106,12 +106,18 @@ def output_stem(image_path: str | Path, image_dir: str | Path | None = None) -> 
     image_path = Path(image_path)
     stem = image_path.stem
     if image_dir is not None:
+        image_dir = Path(image_dir)
         try:
-            rel = image_path.resolve().relative_to(Path(image_dir).resolve())
-            if len(rel.parts) > 1:
-                stem = "__".join(rel.with_suffix("").parts)
-        except (ValueError, OSError):
-            pass
+            # lexical relative_to avoids two realpath syscalls per call; both
+            # paths are normally already absolute/consistent (config resolution)
+            rel = image_path.relative_to(image_dir)
+        except ValueError:
+            try:
+                rel = image_path.resolve().relative_to(image_dir.resolve())
+            except (ValueError, OSError):
+                rel = None
+        if rel is not None and len(rel.parts) > 1:
+            stem = "__".join(rel.with_suffix("").parts)
     return stem
 
 
