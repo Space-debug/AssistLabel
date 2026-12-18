@@ -339,11 +339,21 @@ def validate(
     sample: int = typer.Option(50, "--sample", help="Size of the stratified review list (0 disables)."),
 ):
     """QA statistics, HTML report, and a lowest-confidence review list."""
+    from .io.annotations import coco_load
     from .qa import collect_stats, sample_review_list, write_report
 
     cfg = _load_cfg(config)
-    stats = collect_stats(cfg.dataset.out_dir)
-    report_path = report_path or (Path(cfg.dataset.out_dir) / "report.html")
+    out_dir = Path(cfg.dataset.out_dir)
+    coco_path = out_dir / "annotations.json"
+    coco = None
+    if coco_path.exists():
+        try:
+            coco = coco_load(coco_path)
+        except Exception as exc:  # noqa: BLE001
+            err_console.print(f"{coco_path} unreadable: {exc}")
+            raise typer.Exit(code=1) from exc
+    stats = collect_stats(out_dir, coco=coco)
+    report_path = report_path or (out_dir / "report.html")
     write_report(stats, report_path)
     console.print(f"Report -> [cyan]{report_path}[/]")
 
@@ -354,9 +364,14 @@ def validate(
     console.print(table)
     if stats["depth_valid_ratio_mean"] is not None:
         console.print(f"Depth valid-pixel ratio (mean): {stats['depth_valid_ratio_mean']}")
+    if stats["errors"]:
+        console.print(
+            f"[yellow]{len(stats['errors'])} failed record(s) in manifest "
+            f"(see report.html)[/]"
+        )
 
     if sample > 0:
-        review = sample_review_list(cfg.dataset.out_dir, n=sample)
+        review = sample_review_list(out_dir, n=sample, coco=coco)
         list_path = Path(cfg.dataset.out_dir) / "review_list.txt"
         list_path.write_text("\n".join(review), encoding="utf-8")
         console.print(f"Review list ({len(review)} images, lowest-confidence first) -> [cyan]{list_path}[/]")
@@ -515,6 +530,8 @@ def models_check():
     else:
         rows.append(("torch", "fail", "missing  pip install torch --index-url https://download.pytorch.org/whl/cu128"))
     check("transformers", "transformers", "pip install 'transformers>=5'  # SAM3 support")
+    check("depth_anything_3 (DA3)", "depth_anything_3",
+          'pip install --no-deps "depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3"')
     check("modelscope (download source)", "modelscope",
           "pip install modelscope  # ModelScope 优先下载源, 国内直连")
     check("pycocotools (RLE)", "pycocotools", "pip install pycocotools  # COCO RLE export")

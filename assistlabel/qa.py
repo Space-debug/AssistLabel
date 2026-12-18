@@ -22,16 +22,46 @@ def _coco_path(out_dir: Path) -> Path:
     return Path(out_dir) / "annotations.json"
 
 
-def collect_stats(out_dir: str | Path) -> dict:
+def _manifest_errors(out_dir: Path) -> list[str]:
+    """Collect failed task records from manifest.jsonl for the QA report."""
+    manifest_path = out_dir / "manifest.jsonl"
+    if not manifest_path.exists():
+        return []
+    errors: list[str] = []
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                image = Path(str(rec.get("image", "?"))).name
+                for task, entry in rec.get("tasks", {}).items():
+                    if isinstance(entry, dict) and entry.get("status") == "failed":
+                        errors.append(f"{image} [{task}]: {entry.get('error') or 'failed'}")
+    except OSError:
+        return errors
+    if len(errors) > 200:
+        extra = len(errors) - 200
+        errors = errors[:200] + [f"... and {extra} more failures (see manifest.jsonl)"]
+    return errors
+
+
+def collect_stats(out_dir: str | Path, coco: dict | None = None) -> dict:
     out_dir = Path(out_dir)
     coco_path = _coco_path(out_dir)
-    if not coco_path.exists():
+    if coco is None and not coco_path.exists():
         return {
             "images": 0, "class_counts": {}, "score_hist": {},
             "objects_per_image": {"mean": 0, "max": 0, "min": 0},
-            "depth_valid_ratio_mean": None, "errors": [],
+            "depth_valid_ratio_mean": None, "errors": _manifest_errors(out_dir),
         }
-    coco = json.loads(coco_path.read_text(encoding="utf-8"))
+    if coco is None:
+        with open(coco_path, "r", encoding="utf-8") as f:
+            coco = json.load(f)
     cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
 
     class_counts: Counter = Counter()
@@ -65,7 +95,7 @@ def collect_stats(out_dir: str | Path) -> dict:
         "depth_valid_ratio_mean": (
             round(sum(ratios) / len(ratios), 4) if ratios else None
         ),
-        "errors": [],
+        "errors": _manifest_errors(out_dir),
     }
 
 
@@ -117,14 +147,17 @@ td,th{{border:1px solid #ccc;padding:4px 12px}} th{{background:#f5f5f5}}
     path.write_text(doc, encoding="utf-8")
 
 
-def sample_review_list(out_dir: str | Path, n: int = 50, seed: int = 0) -> list[str]:
-    """Stratified-by-confidence review list: images ranked by their lowest
-    annotation score; the weakest n are returned."""
+def sample_review_list(
+    out_dir: str | Path, n: int = 50, seed: int = 0, coco: dict | None = None
+) -> list[str]:
+    """Lowest-confidence-first review list; zero-detection images come first."""
     out_dir = Path(out_dir)
     coco_path = _coco_path(out_dir)
-    if not coco_path.exists():
-        return []
-    coco = json.loads(coco_path.read_text(encoding="utf-8"))
+    if coco is None:
+        if not coco_path.exists():
+            return []
+        with open(coco_path, "r", encoding="utf-8") as f:
+            coco = json.load(f)
     files = {im["id"]: im["file_name"] for im in coco.get("images", [])}
     min_score: dict[int, float] = {}
     for ann in coco.get("annotations", []):

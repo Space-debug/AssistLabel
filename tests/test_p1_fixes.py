@@ -197,6 +197,20 @@ def test_qa_counts_zero_detection_images_and_reviews_them_first(tmp_path):
     assert sample_review_list(out, n=2)[0] == "empty.png"
 
 
+def test_qa_reports_manifest_failures(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    coco = coco_empty_store(["car"])
+    (out / "annotations.json").write_text(json.dumps(coco), encoding="utf-8")
+    (out / "manifest.jsonl").write_text(json.dumps({
+        "image": "/data/x/broken.png",
+        "tasks": {"depth": {"status": "failed", "error": "Cannot decode image"}},
+        "total_objects": 0,
+    }) + "\n", encoding="utf-8")
+    stats = collect_stats(out)
+    assert stats["errors"] == ["broken.png [depth]: Cannot decode image"]
+
+
 # -- ultralytics export -----------------------------------------------------
 def test_export_ultralytics_nested_no_collision_and_missing_source_skipped(tmp_path):
     raw = tmp_path / "raw"
@@ -252,6 +266,58 @@ def test_engine_cache_keyed_by_provider_and_hf_id(tmp_path, monkeypatch):
 
 
 # -- robustness -------------------------------------------------------------
+def test_fatal_cuda_error_aborts_depth_phase(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    cfg.tasks = ["depth"]
+
+    class _FatalEngine(MockDepthEngine):
+        def infer_batch(self, images, **params):
+            raise RuntimeError("CUDA error: an illegal memory access was encountered")
+
+    images = scan_images(cfg.dataset.image_dir)
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=len(images))
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("depth", total=len(images))
+        with pytest.raises(RuntimeError, match="illegal memory access"):
+            _run_depth_phase(cfg, _FatalEngine(), images, manifest, report, progress, pid)
+    assert report.failed == 0  # aborted instead of marking every image failed
+
+
+def test_fatal_cuda_error_aborts_detect_phase(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    cv2.imwrite(str(raw / "img.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["detect"],
+        "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+
+    class _FatalDetect:
+        params = {}
+
+        def validate_prompts(self, prompts):
+            pass
+
+        def infer(self, image_rgb, prompts=None, **kwargs):
+            raise RuntimeError("CUDA error: device-side assert triggered")
+
+    images = scan_images(raw)
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=1)
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("detect", total=1)
+        with pytest.raises(RuntimeError, match="device-side assert"):
+            _run_detect_phase(
+                cfg, _FatalDetect(), images, manifest, report, progress, pid,
+                ontology_hash="h", coco_path=cfg.dataset.out_dir / "annotations.json",
+            )
+    assert report.failed == 0
 def test_corrupt_annotations_json_recovered_from_journal(tmp_path):
     cfg, _ = _viz_project(tmp_path)
     runner_mod.run_pipeline(cfg, ["detect"], resume=False)

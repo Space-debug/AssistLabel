@@ -76,6 +76,27 @@ console = Console()
 # weights from a different checkpoint
 _ENGINE_CACHE: dict[tuple[str, str], BaseEngine] = {}
 
+_FATAL_CUDA_MARKERS = (
+    "device-side assert",
+    "illegal memory access",
+    "cuda error",
+    "cuda failure",
+    "uncorrectable ecc",
+    "misaligned address",
+)
+
+
+def _is_fatal_cuda_error(exc: BaseException) -> bool:
+    """True for unrecoverable CUDA failures (as opposed to recoverable OOM).
+
+    Continuing to iterate thousands of images after a device-side assert only
+    marks every image failed; aborting lets the caller restart cleanly.
+    """
+    msg = str(exc).lower()
+    if "out of memory" in msg:
+        return False
+    return any(marker in msg for marker in _FATAL_CUDA_MARKERS)
+
 
 def quiet_progress() -> None:
     """Silence third-party noise (tqdm/hub bars, info-level chatter) so the
@@ -284,7 +305,9 @@ def _run_depth_phase(
         imgs = [im for _p, im in items]
         try:
             out = engine.infer_batch(imgs)
-        except Exception:  # batch-level failure (OOM, size quirks): degrade
+        except Exception as exc:  # batch-level failure (OOM, size quirks): degrade
+            if _is_fatal_cuda_error(exc):
+                raise
             runtime_batch[0] = max(1, runtime_batch[0] // 2)  # P2-1: remember the smaller batch
             console.print(
                 f"[yellow]depth: batch inference failed, halving runtime batch to "
@@ -294,8 +317,10 @@ def _run_depth_phase(
             for _p, im in items:
                 try:
                     out.append(engine.infer(im))
-                except Exception as exc:  # noqa: BLE001
-                    out.append({"__error__": str(exc)})
+                except Exception as exc2:  # noqa: BLE001
+                    if _is_fatal_cuda_error(exc2):
+                        raise
+                    out.append({"__error__": str(exc2)})
         clear_warmup()
         return out
 
@@ -843,6 +868,8 @@ def _run_detect_phase(
             )
             return dets, None
         except Exception as exc:  # batch-level failure (OOM): degrade
+            if _is_fatal_cuda_error(exc):
+                raise
             # Remember a smaller prompt_batch for the rest of the run; otherwise
             # every subsequent image pays the same failing batched decode first.
             params = getattr(engine, "params", None)
@@ -879,6 +906,8 @@ def _run_detect_phase(
                         nms_iou=cfg.detect.nms_iou,
                     ))
                 except Exception as exc2:  # noqa: BLE001
+                    if _is_fatal_cuda_error(exc2):
+                        raise
                     errors.append(str(exc2))
             if errors:
                 return None, "; ".join(errors)
@@ -914,6 +943,8 @@ def _run_detect_phase(
             )
             return [(dets, None) for dets in dets_list]
         except Exception as exc:  # noqa: BLE001 - e.g. vision batch OOM
+            if _is_fatal_cuda_error(exc):
+                raise
             runtime_image_batch[0] = max(1, runtime_image_batch[0] // 2)
             if not batch_warned:
                 batch_warned = True

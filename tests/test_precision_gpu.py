@@ -140,6 +140,36 @@ def test_sam3_prompt_batching_matches_sequential():
             assert min(masks) >= 0.98
 
 
+def test_sam3_image_batch_matches_sequential():
+    _require_cuda()
+    from assistlabel.engines.sam3 import Sam3Engine
+
+    images = _images(n=2)
+    if len(images) < 2:
+        pytest.skip("need at least two images")
+    pair = images[:2]
+    prompts = [p.strip() for p in PROMPTS.split(",") if p.strip()]
+    engine = Sam3Engine(params={"prompt_batch": 4})
+    engine.load(device="cuda", half=True)
+    try:
+        seq = [engine.infer(im, prompts=prompts, conf_thres=0.4) for im in pair]
+        bat = engine.infer_many(pair, prompts=prompts, conf_thres=0.4)
+    finally:
+        engine.unload()
+
+    total = sum(len(r) for r in seq)
+    assert sum(len(b) for b in bat) == total
+    boxes, masks, score_diff, matched = _match(
+        [d for r in seq for d in r], [d for b in bat for d in b]
+    )
+    if total:
+        assert matched >= 0.95 * total
+        assert min(boxes) >= 0.98
+        if masks:
+            assert min(masks) >= 0.98
+        assert score_diff <= 0.02
+
+
 def test_da3_batch_matches_single_image():
     torch = _require_cuda()
     from assistlabel.engines.depth_anything3 import DepthAnything3Engine
