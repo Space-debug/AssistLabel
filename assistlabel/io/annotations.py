@@ -454,6 +454,12 @@ def export_ultralytics(
 
     coco = coco_load(coco_json)
     out_dir = Path(out_dir)
+    # clear previous layout so a changed split/seed/class set cannot leave
+    # stale images or labels behind in the train/val buckets
+    for stale in ("images", "labels"):
+        target = out_dir / stale
+        if target.exists():
+            shutil.rmtree(target)
     for sub in ("images/train", "images/val", "labels/train", "labels/val"):
         (out_dir / sub).mkdir(parents=True, exist_ok=True)
 
@@ -523,6 +529,8 @@ def export_ultralytics(
         try:
             os.link(src_img, dst_img)  # same volume: zero-copy
         except OSError:  # cross-volume or locked -> copy
+            if not copy_fallback:
+                raise
             shutil.copy2(src_img, dst_img)
         stats[bucket] += 1
     return stats

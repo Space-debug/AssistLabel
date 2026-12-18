@@ -249,6 +249,68 @@ def test_export_ultralytics_nested_no_collision_and_missing_source_skipped(tmp_p
     assert labels == ["a__img.txt", "b__img.txt"]
 
 
+def test_export_clears_stale_bucket_files(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for name in ("a.jpg", "b.jpg"):
+        cv2.imwrite(str(raw / name), np.zeros((20, 20, 3), np.uint8))
+    coco = coco_empty_store(["car"])
+    for name in ("a.jpg", "b.jpg"):
+        iid = coco_upsert_image(coco, name, 20, 20)
+        coco["annotations"].append({
+            "id": iid, "image_id": iid, "category_id": 1,
+            "segmentation": [], "bbox": [1, 1, 5, 5], "area": 25,
+            "iscrowd": 0, "score": 0.9,
+        })
+    coco_path = tmp_path / "annotations.json"
+    coco_path.write_text(json.dumps(coco), encoding="utf-8")
+    out = tmp_path / "ultra"
+    export_ultralytics(coco_path, out, image_dir=raw, split=0.5, seed=0)
+    stale_img = out / "images" / "train" / "stale.jpg"
+    stale_lbl = out / "labels" / "train" / "stale.txt"
+    stale_img.write_bytes(b"old")
+    stale_lbl.write_text("old", encoding="utf-8")
+    export_ultralytics(coco_path, out, image_dir=raw, split=0.5, seed=1)
+    assert not stale_img.exists() and not stale_lbl.exists()
+    files = [p.name for p in (out / "images").rglob("*.jpg")]
+    assert sorted(files) == ["a.jpg", "b.jpg"]
+
+
+def test_global_detect_params_change_requires_redo(tmp_path):
+    cfg, cfg_path = _viz_project(tmp_path)
+    assert runner_mod.run_pipeline(cfg, ["detect"], resume=False).failed == 0
+    cfg2 = load_run_config(cfg_path)
+    cfg2.detect.max_objects_per_prompt = 25
+    with pytest.raises(RuntimeError, match="redo-detect"):
+        runner_mod.run_pipeline(cfg2, ["detect"], resume=True)
+    report = runner_mod.run_pipeline(cfg2, ["detect"], resume=True, redo_tasks=["detect"])
+    assert report.failed == 0 and report.processed == 2
+
+
+def test_shard_limit_is_global(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(4):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["detect"],
+        "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
+    }, sort_keys=False), encoding="utf-8")
+    runner = CliRunner()
+    for i in range(2):
+        res = runner.invoke(app, [
+            "run", "-c", str(cfg_path), "--limit", "3",
+            "--shard-index", str(i), "--shard-count", "2",
+        ])
+        assert res.exit_code == 0, res.output
+    res = runner.invoke(app, ["merge-shards", "-c", str(cfg_path)])
+    assert res.exit_code == 0, res.output
+    coco = json.loads((tmp_path / "out" / "annotations.json").read_text(encoding="utf-8"))
+    assert len(coco["images"]) == 3
+
+
 def test_export_yolo_seg_supports_polygon_and_rle(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()

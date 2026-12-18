@@ -824,6 +824,7 @@ def _run_detect_phase(
     import queue
 
     coco = _load_coco_or_recover(coco_path)
+    params_hash = _detect_params_hash(cfg)
 
     prompts_by_class = [
         (name, prompt) for name, prompt in cfg.detect.class_prompts.items()
@@ -906,7 +907,11 @@ def _run_detect_phase(
                 fragments[name] = stored
                 n_objects = len(fragment["annotations"])
             # done only after the fragment is on disk
-            extra = {"n_objects": n_objects, "ontology_hash": ontology_hash}
+            extra = {
+                "n_objects": n_objects,
+                "ontology_hash": ontology_hash,
+                "detect_params_hash": params_hash,
+            }
             if sec is not None:
                 extra["seconds"] = sec
             try:
@@ -1139,6 +1144,31 @@ def _ontology_hash(cfg: RunConfig) -> str:
     return hashlib.sha1(repr(sorted(cfg.detect.classes.items())).encode()).hexdigest()[:12]
 
 
+def _detect_params_hash(cfg: RunConfig) -> str:
+    """Hash detect parameters that affect label content (not perf knobs)."""
+    import hashlib
+
+    data = {
+        "model": cfg.detect.model,
+        "conf_thres": cfg.detect.conf_thres,
+        "max_objects_per_prompt": cfg.detect.max_objects_per_prompt,
+        "nms_iou": cfg.detect.nms_iou,
+        "seg_format": cfg.detect.seg_format,
+        "fuse_depth": cfg.detect.fuse_depth,
+    }
+    return hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def detect_params_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
+    """Done detect records whose label-affecting params differ from current."""
+    current = _detect_params_hash(cfg)
+    return sum(
+        1 for rec in manifest.records.values()
+        if rec.get("tasks", {}).get("detect", {}).get("status") == STATUS_DONE
+        and rec["tasks"]["detect"].get("detect_params_hash") not in (None, current)
+    )
+
+
 def run_pipeline(
     cfg: RunConfig,
     tasks: list[str] | None = None,
@@ -1167,12 +1197,12 @@ def run_pipeline(
         cfg.dataset.image_dir, cfg.dataset.patterns,
         exclude_dir=exclude_dir if exclude_dir is not None else cfg.dataset.out_dir,
     )
-    if shard_count > 1:
-        images = images[shard_index::shard_count]
     if limit is not None:
         if limit < 1:
             raise ValueError(f"--limit must be >= 1, got {limit}")
         images = images[:limit]
+    if shard_count > 1:
+        images = images[shard_index::shard_count]
     if not images:
         raise RuntimeError(f"No images found under {cfg.dataset.image_dir}")
 
@@ -1226,14 +1256,25 @@ def run_pipeline(
                     f"Estimated output ~{est / 1e9:.1f} GB exceeds {free / 1e9:.1f} GB free "
                     f"at {cfg.dataset.out_dir}. Free space or rerun with --force."
                 )
-        # Refuse to mix labels from a different ontology; --redo-detect clears
-        # stale statuses and reprocesses them cleanly.
+        # Refuse to mix labels from a different ontology/params; --redo-detect
+        # clears stale statuses and reprocesses them cleanly.
         if resume and "detect" in tasks:
-            stale = ontology_mismatch_count(cfg, manifest)
-            if stale:
+            stale_ont = ontology_mismatch_count(cfg, manifest)
+            stale_params = detect_params_mismatch_count(cfg, manifest)
+            if stale_ont or stale_params:
+                reasons = []
+                if stale_ont:
+                    reasons.append(
+                        f"{stale_ont} detect labels use a different "
+                        "detect.classes definition"
+                    )
+                if stale_params:
+                    reasons.append(
+                        f"{stale_params} detect labels use different detect "
+                        "parameters (conf_thres/nms/seg_format/fuse_depth/model)"
+                    )
                 raise RuntimeError(
-                    f"{stale} detect labels were produced with a different "
-                    "detect.classes definition in run.yaml. "
+                    "; ".join(reasons) + " in run.yaml. "
                     "Rerun with --redo-detect to refresh them consistently."
                 )
         for task in tasks:

@@ -185,7 +185,7 @@ def run(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     tasks: str = typer.Option(None, "--tasks", help="Comma list overriding config tasks, e.g. depth,detect."),
     resume: bool = typer.Option(True, "--resume/--no-resume", help="Skip images already done in manifest."),
-    limit: int = typer.Option(None, "--limit", help="Only process the first N images (pilot runs)."),
+    limit: int = typer.Option(None, "--limit", help="Only process the first N images overall (applied before sharding)."),
     redo_detect: bool = typer.Option(False, "--redo-detect", help="Clear all detect statuses first (e.g. after ontology changes)."),
     redo_depth: bool = typer.Option(False, "--redo-depth", help="Clear all depth statuses first (e.g. after a batching/precision fix)."),
     force: bool = typer.Option(False, "--force", help="Skip the free-disk-space precheck."),
@@ -368,8 +368,8 @@ def status(
 
     if detect_config_changed(cfg, manifest):
         console.print(
-            "[yellow]detect.classes changed since these labels were produced.\n"
-            "  Re-run with --redo-detect to refresh all detect labels.[/]"
+            "[yellow]detect.classes or detect parameters changed since these labels "
+            "were produced.\n  Re-run with --redo-detect to refresh all detect labels.[/]"
         )
 
     table = Table(title=f"Progress ({len(images)} images discovered)")
@@ -415,16 +415,20 @@ def _unmerged_shard_dirs(cfg) -> list[Path]:
 
 
 def detect_config_changed(cfg, manifest) -> bool:
-    """True when the ontology hash on disk differs from stored detect labels."""
-    import hashlib
+    """True when classes or label-affecting detect params differ from labels."""
+    from .runner import _detect_params_hash, _ontology_hash
 
-    current = hashlib.sha1(repr(sorted(cfg.detect.classes.items())).encode()).hexdigest()[:12]
-    mismatched = sum(
-        1 for rec in manifest.records.values()
-        if rec.get("tasks", {}).get("detect", {}).get("status") == "done"
-        and rec["tasks"]["detect"].get("ontology_hash") not in (None, current)
-    )
-    return mismatched > 0
+    current_ont = _ontology_hash(cfg)
+    current_params = _detect_params_hash(cfg)
+    for rec in manifest.records.values():
+        entry = rec.get("tasks", {}).get("detect", {})
+        if entry.get("status") != "done":
+            continue
+        if entry.get("ontology_hash") not in (None, current_ont):
+            return True
+        if entry.get("detect_params_hash") not in (None, current_params):
+            return True
+    return False
 
 
 
@@ -434,6 +438,7 @@ def export(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     fmt: str = typer.Option("yolo", "--format", help="yolo (boxes) | yolo-seg (polygons)"),
     split: float = typer.Option(0.75, "--split", help="Train fraction (<1.0 writes a val split too)."),
+    seed: int = typer.Option(0, "--seed", help="Random seed for train/val split."),
 ):
     """从 detect 的 COCO 标注导出 ultralytics 训练布局。
 
@@ -465,7 +470,7 @@ def export(
     out_dir = Path(cfg.dataset.out_dir) / "ultralytics"
     stats = export_ultralytics(
         coco_json, out_dir, image_dir=cfg.dataset.image_dir, split=split,
-        segmentation=(fmt == "yolo-seg"),
+        seed=seed, segmentation=(fmt == "yolo-seg"),
     )
     console.print(
         f"{fmt.upper()} -> [cyan]{out_dir}[/]: train={stats['train']} val={stats['val']} "
