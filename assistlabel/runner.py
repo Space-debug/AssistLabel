@@ -27,8 +27,10 @@ import queue
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -153,7 +155,7 @@ def unload_all_engines() -> None:
         _unload_engine(cached)
 
 
-def _load_engine(cfg, registry: ModelRegistry, model_key: str, device: str,
+def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device: str,
                  half: bool, source: str, extra_params: dict | None = None) -> BaseEngine:
     """engine.load with a one-line status; reuses an already-loaded identical
     checkpoint (e.g. consecutive configs in ``run-batch``)."""
@@ -177,7 +179,7 @@ def _load_engine(cfg, registry: ModelRegistry, model_key: str, device: str,
     return engine
 
 
-def _warmup_task(progress: Progress, label: str):
+def _warmup_task(progress: Progress, label: str) -> Callable[[], None]:
     """Indeterminate spinner task shown until the first inference batch lands
     (CUDA warm-up can sit at 0/N for seconds — show it's alive). Returns a
     clear() that removes the task exactly once."""
@@ -257,7 +259,7 @@ def build_engine(provider: str, hf_id: str, params: dict) -> BaseEngine:
     return engine
 
 
-def _import(symbol: str, module: str):
+def _import(symbol: str, module: str) -> Any:
     import importlib
 
     return getattr(importlib.import_module(module), symbol)
@@ -275,7 +277,7 @@ def _write_image_jpg(path: Path, img_bgr: np.ndarray) -> None:
     imwrite_safe(path, img_bgr)
 
 
-def _engine_params(spec) -> dict:
+def _engine_params(spec) -> dict[str, Any]:
     """Propagate the registry ms_id; engines read params["ms_id"]."""
     return {**spec.params, "ms_id": spec.ms_id} if spec.ms_id else dict(spec.params)
 
@@ -283,10 +285,12 @@ def _engine_params(spec) -> dict:
 # ---------------------------------------------------------------------------
 # depth phase: pipelined (prefetch decode | batched GPU | async writes)
 # ---------------------------------------------------------------------------
-def make_depth_writer(cfg: RunConfig):
+def make_depth_writer(
+    cfg: RunConfig,
+) -> Callable[[Path, dict[str, Any]], dict[str, Any]]:
     """fn(image_path, result) -> manifest extras; writes all depth outputs."""
 
-    def write(image_path: Path, result: dict) -> dict:
+    def write(image_path: Path, result: dict[str, Any]) -> dict[str, Any]:
         paths = out_paths(cfg.dataset.out_dir, image_path, cfg.dataset.image_dir)
         depth: np.ndarray = result["depth_m"]
 
@@ -328,7 +332,10 @@ def make_depth_writer(cfg: RunConfig):
     return write
 
 
-def _depth_write_worker(write, manifest: Manifest, image_path: Path, result: dict):
+def _depth_write_worker(
+    write: Callable[..., dict[str, Any]], manifest: Manifest,
+    image_path: Path, result: dict[str, Any],
+) -> tuple[str, bool, str | None]:
     """Runs inside the write pool: write outputs, then mark the manifest."""
     try:
         extra = write(image_path, result)
@@ -383,11 +390,11 @@ def _run_depth_phase(
         # O(N^2) on large datasets. Crash-safe final save happens in run_pipeline.
         manifest.maybe_save(5.0)
 
-    def infer_results(items: list[tuple[Path, np.ndarray]]) -> list[dict]:
+    def infer_results(items: list[tuple[Path, np.ndarray]]) -> list[dict[str, Any]]:
         imgs = [im for _p, im in items]
         try:
             t0 = time.perf_counter()
-            out = engine.infer_batch(imgs)
+            out: list[Any] = engine.infer_batch(imgs)
             per = round((time.perf_counter() - t0) / max(len(out), 1), 4)
             for res in out:
                 if isinstance(res, dict):
@@ -415,7 +422,9 @@ def _run_depth_phase(
         clear_warmup()
         return out
 
-    def submit_writes(items, results) -> list[Future]:
+    def submit_writes(
+        items: list[tuple[Path, np.ndarray]], results: list[dict[str, Any]]
+    ) -> list[Future]:
         nonlocal phase_failed
         futs: list[Future] = []
         for (path, _img), res in zip(items, results):
@@ -534,19 +543,19 @@ def build_viz(
     counts = {"depth": 0, "detect": 0, "semantic": 0}
     workers = max(1, int(workers))
 
-    def capped(seq):
+    def capped(seq: list[Any]) -> list[Any]:
         seq = list(seq)
         if limit is None:
             return seq
         return seq[:max(0, int(limit))]
 
-    def run_map(fn, items):
+    def run_map(fn: Callable[[Any], Any], items: list[Any]) -> list[Any]:
         if workers <= 1 or len(items) <= 1:
             return [fn(x) for x in items]
         with ThreadPoolExecutor(max_workers=workers) as ex:
             return list(ex.map(fn, items))
 
-    def summarize(results) -> int:
+    def summarize(results: list[tuple[bool, str | None]]) -> int:
         ok_count = 0
         for ok, msg in results:
             if ok:
@@ -562,7 +571,7 @@ def build_viz(
         depth_viz.mkdir(parents=True, exist_ok=True)
         files = sorted(depth_dir.glob("*.png")) if depth_dir.is_dir() else []
 
-        def one_depth(p: Path):
+        def one_depth(p: Path) -> tuple[bool, str | None]:
             try:
                 d = read_depth_png(p)
                 _write_image_jpg(depth_viz / (p.stem + ".jpg"), pseudocolor(d))
@@ -598,7 +607,7 @@ def build_viz(
         for ann in coco.get("annotations", []):
             anns_by_img.setdefault(ann["image_id"], []).append(ann)
 
-        def one_semantic(im: dict):
+        def one_semantic(im: dict[str, Any]) -> tuple[bool, str | None]:
             try:
                 h, w = im.get("height", 0), im.get("width", 0)
                 if h <= 0 or w <= 0:
@@ -633,7 +642,7 @@ def build_viz(
         detect_viz_dir = out_dir / "detect_viz"
         detect_viz_dir.mkdir(parents=True, exist_ok=True)
 
-        def one_detect(im: dict):
+        def one_detect(im: dict[str, Any]) -> tuple[bool, str | None]:
             src = image_dir / im["file_name"]
             if not src.exists():
                 return False, f"detect: source image missing {im['file_name']}, skipped"
@@ -674,9 +683,11 @@ def build_viz(
 # ---------------------------------------------------------------------------
 
 
-def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
-                       class_ids: dict[str, int],
-                       conf_by_class: dict[str, float] | None = None):
+def make_detect_writer(
+    cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
+    class_ids: dict[str, int],
+    conf_by_class: dict[str, float] | None = None,
+) -> Callable[[Path, np.ndarray, list[Detection]], dict[str, Any]]:
     """fn(image_path, rgb, dets) -> fragment for the COCO store.
 
     Returns a COCO fragment (image entry + polygon/RLE annotations, standard
@@ -691,7 +702,9 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
     prompt_to_class = {p: c for c, p in prompts_by_class}
     conf_by_class = conf_by_class or {}
 
-    def write(image_path: Path, rgb: np.ndarray, dets: list[Detection]) -> dict:
+    def write(
+        image_path: Path, rgb: np.ndarray, dets: list[Detection]
+    ) -> dict[str, Any]:
         paths = out_paths(cfg.dataset.out_dir, image_path, cfg.dataset.image_dir)
         h, w = rgb.shape[:2]
 
@@ -822,8 +835,10 @@ def _load_ontology_fragments(
     return kept, dropped
 
 
-def _detect_write_worker(write, manifest: Manifest, ontology_hash: str,
-                         image_path: Path, rgb: np.ndarray, dets: list[Detection]):
+def _detect_write_worker(
+    write: Callable[..., dict[str, Any]], manifest: Manifest, ontology_hash: str,
+    image_path: Path, rgb: np.ndarray, dets: list[Detection],
+) -> tuple[str, bool, str | None, dict[str, Any] | None]:
     """Runs inside the write pool: semantic + viz, returns the COCO fragment.
 
     Success is *not* marked here: the caller marks ``done`` only after the
@@ -838,7 +853,7 @@ def _detect_write_worker(write, manifest: Manifest, ontology_hash: str,
         return str(image_path), False, str(exc), None
 
 
-def _load_coco_or_recover(coco_path: Path) -> dict:
+def _load_coco_or_recover(coco_path: Path) -> dict[str, Any]:
     """Load annotations.json; back up an unreadable file and start empty.
 
     The append-only journal can rebuild everything that was persisted, so a
@@ -1081,7 +1096,9 @@ def _run_detect_phase(
     batch_warned = False
     runtime_image_batch = [max(1, int(cfg.detect.image_batch))]
 
-    def infer_batch_images(rgbs: list[np.ndarray]):
+    def infer_batch_images(
+        rgbs: list[np.ndarray],
+    ) -> list[tuple[list[Detection] | None, str | None]]:
         """Infer up to image_batch images together; fall back per image."""
         nonlocal batch_warned
         if len(rgbs) <= 1 or not hasattr(engine, "infer_many"):
@@ -1484,7 +1501,7 @@ def _fragments_from_coco(coco: dict) -> dict[str, dict]:
     return frags
 
 
-def _shard_fragments(shard_dir: Path) -> dict[str, dict]:
+def _shard_fragments(shard_dir: Path) -> dict[str, dict[str, Any]]:
     frags = fragment_store_load(shard_dir / "annotations.jsonl")
     if frags:
         return frags

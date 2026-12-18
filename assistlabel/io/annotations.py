@@ -16,7 +16,9 @@ import os
 import random
 import shutil
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -100,7 +102,7 @@ def fragment_store_path(coco_path: str | Path) -> Path:
     return Path(coco_path).with_suffix(".jsonl")
 
 
-def fragment_store_iter(path: str | Path):
+def fragment_store_iter(path: str | Path) -> Iterator[dict[str, Any]]:
     """Yield journal fragments line by line (streaming, O(1) memory).
 
     A torn final line (crash mid-write) is ignored silently; corrupted lines

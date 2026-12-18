@@ -13,6 +13,7 @@ if the file is present (full HF cache) ``from_pretrained`` is preferred.
 from __future__ import annotations
 
 import types
+from typing import Any
 
 import numpy as np
 
@@ -294,7 +295,7 @@ class Sam3Engine(BaseEngine):
                 det.label = prompt
             dst.extend(prompt_dets)
 
-    def _concat_vision(self, parts):
+    def _concat_vision(self, parts: list[Any]) -> Any:
         """Concatenate per-image vision embeddings along the batch dim."""
         return types.SimpleNamespace(
             fpn_hidden_states=[
@@ -359,7 +360,10 @@ class Sam3Engine(BaseEngine):
                 i = j
         return out
 
-    def _decode_chunk(self, vision, chunk, target, conf_thres, max_objects, nms_iou):
+    def _decode_chunk(
+        self, vision: Any, chunk: list[str], target: tuple[int, int],
+        conf_thres: float, max_objects: int, nms_iou: float,
+    ) -> list[list[Detection]]:
         """Decode one prompt chunk against one image's vision embedding."""
         text_embeds, text_mask = self._text_batch(chunk)
         if text_mask is None:  # no padding mask -> per-prompt fallback
@@ -377,7 +381,7 @@ class Sam3Engine(BaseEngine):
             outputs, [target] * len(chunk), conf_thres, max_objects, nms_iou,
         )
 
-    def _slice_vision(self, vision, idx: int):
+    def _slice_vision(self, vision: Any, idx: int) -> Any:
         """Pick image ``idx`` out of a batched vision-encoder output."""
         return types.SimpleNamespace(
             fpn_hidden_states=[
@@ -390,7 +394,7 @@ class Sam3Engine(BaseEngine):
             attentions=None,
         )
 
-    def _vision_embedding(self, image_rgb: np.ndarray):
+    def _vision_embedding(self, image_rgb: np.ndarray) -> Any:
         """Run the vision encoder once for one image (the expensive part)."""
         inputs = self._processor(images=[image_rgb], return_tensors="pt").to(self.device)
         with self._torch.no_grad():
@@ -418,7 +422,7 @@ class Sam3Engine(BaseEngine):
         """Prompts decoded together; bounds the decoder's batch memory."""
         return max(1, int(self.params.get("prompt_batch", 4)))
 
-    def _text_batch(self, prompts: list[str]):
+    def _text_batch(self, prompts: list[str]) -> tuple[Any, Any]:
         """Stack cached per-prompt text embeddings into one batch.
 
         Returns ``(text_embeds, attention_mask)`` or ``(None, None)`` when any
@@ -440,7 +444,7 @@ class Sam3Engine(BaseEngine):
         self._text_batch_cache[key] = result
         return result
 
-    def _repeat_vision(self, vision, count: int):
+    def _repeat_vision(self, vision: Any, count: int) -> Any:
         """Repeat one image's vision embeds across ``count`` prompts.
 
         ``Sam3Model.forward`` only reads ``fpn_hidden_states`` and
@@ -462,7 +466,10 @@ class Sam3Engine(BaseEngine):
             attentions=None,
         )
 
-    def _decode_one(self, vision, prompt, target, conf_thres, max_objects, nms_iou):
+    def _decode_one(
+        self, vision: Any, prompt: str, target: tuple[int, int],
+        conf_thres: float, max_objects: int, nms_iou: float,
+    ) -> list[Detection]:
         text_embeds, text_mask = self._text_embedding(prompt)
         with self._torch.no_grad():
             outputs = self._model(
@@ -474,7 +481,7 @@ class Sam3Engine(BaseEngine):
 
     def _postprocess(
         self,
-        outputs,
+        outputs: Any,
         target_sizes: list[tuple[int, int]],
         conf_thres: float,
         max_objects: int,
@@ -523,7 +530,7 @@ class Sam3Engine(BaseEngine):
                 zip(sel_queries, boxes[order_arr], kept_scores[order_arr])
             ):
                 dets.append(Detection(
-                    label=None,  # filled by the caller
+                    label="",  # filled by the caller
                     score=float(score),
                     box=tuple(float(v) for v in box),
                     mask=None,

@@ -64,7 +64,7 @@ def has_huggingface_hub() -> bool:
         return False
 
 
-def _latest_cached_snapshot(repo_dir, required: list[str]):
+def _latest_cached_snapshot(repo_dir, required: list[str]) -> str | None:
     """Return the newest snapshot directory containing all ``required`` files."""
     from pathlib import Path
 
@@ -84,7 +84,7 @@ def _latest_cached_snapshot(repo_dir, required: list[str]):
     return None
 
 
-def _find_cached_files(kind: str, repo_id: str, filenames: list[str]):
+def _find_cached_files(kind: str, repo_id: str, filenames: list[str]) -> str | None:
     """Offline lookup in the ModelScope / HuggingFace local caches."""
     from pathlib import Path
 

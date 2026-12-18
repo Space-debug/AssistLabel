@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..core.engine import BaseEngine, EngineError, weight_dtype
+from ..core.engine import BaseEngine, DepthResult, EngineError, weight_dtype
 from ..io.depth_io import dequantize_uint16_to_m, quantize_m_to_uint16  # noqa: F401 (re-export convenience)
 
 RELATIVE_NOTE = (
@@ -66,7 +66,9 @@ class DepthAnythingEngine(BaseEngine):
         ).to(self.device)
         self._model.eval()
 
-    def _forward(self, images_rgb: list[np.ndarray], sizes: list[tuple[int, int]]) -> list:
+    def _forward(
+        self, images_rgb: list[np.ndarray], sizes: list[tuple[int, int]]
+    ) -> list[DepthResult]:
         """Shared processor->model->resize-to-original path."""
         torch = self._torch
         inputs = self._processor(images=images_rgb, return_tensors="pt")
@@ -93,13 +95,13 @@ class DepthAnythingEngine(BaseEngine):
         }
         return [{"depth_m": d.astype(np.float32), "meta": depth_meta} for d in out]
 
-    def infer(self, image_rgb: np.ndarray, **params) -> dict:
+    def infer(self, image_rgb: np.ndarray, **params) -> DepthResult:
         if self._model is None:
             raise EngineError(f"{self.name}: call load() before infer()")
         h, w = image_rgb.shape[:2]
         return self._forward([image_rgb], [(h, w)])[0]
 
-    def infer_batch(self, images_rgb: list[np.ndarray], **params) -> list:
+    def infer_batch(self, images_rgb: list[np.ndarray], **params) -> list[DepthResult]:
         """True batched GPU inference. Falls back to per-image on any error
         (e.g. CUDA OOM, mixed-size processor quirks) so one bad image never
         poisons the batch."""

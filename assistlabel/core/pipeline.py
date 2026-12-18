@@ -13,14 +13,43 @@ import os
 import threading
 import time
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, TypedDict
 
 from ..io.dataset import atomic_write
 
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
 STATUS_PENDING = "pending"
+
+
+class TaskEntry(TypedDict, total=False):
+    """One task entry inside a manifest record."""
+
+    status: str
+    seconds: float
+    error: str
+    n_objects: int
+    source_image_hash: str
+    model: str
+    depth_saturated_ratio: float
+    depth_width: int
+    depth_height: int
+    ontology_hash: str
+    ontology_order_hash: str
+    detect_params_hash: str
+    detect_geometry_hash: str
+
+
+class ManifestRecord(TypedDict, total=False):
+    image: str
+    tasks: dict[str, TaskEntry]
+    total_objects: int
+
+
+Runner = Callable[[Path], dict[str, Any] | None]
 
 
 class ManifestLockedError(RuntimeError):
@@ -30,7 +59,7 @@ class ManifestLockedError(RuntimeError):
 class Manifest:
     def __init__(self, path: str | Path, lock: bool = False, lock_timeout: float = 0.0):
         self.path = Path(path)
-        self.records: dict[str, dict] = {}  # keyed by image path string
+        self.records: dict[str, ManifestRecord] = {}  # keyed by image path string
         self._last_save = 0.0
         self._lock_fh = None
         # write-pool threads mark() while the main thread save()s
@@ -149,16 +178,16 @@ class Manifest:
             self.save()
 
     # -- record access -----------------------------------------------------
-    def get(self, image_path: str) -> dict:
+    def get(self, image_path: str) -> ManifestRecord:
         with self._mu:
             return self.records.setdefault(
                 image_path, {"image": image_path, "tasks": {}, "total_objects": 0}
             )
 
-    def mark(self, image_path: str, task: str, status: str, **extra) -> dict:
+    def mark(self, image_path: str, task: str, status: str, **extra: Any) -> TaskEntry:
         with self._mu:
             rec = self.get(image_path)
-            entry = {"status": status, **extra}
+            entry: TaskEntry = {"status": status, **extra}
             rec["tasks"][task] = entry
             return entry
 
@@ -170,7 +199,7 @@ class Manifest:
     def is_done(self, image_path: str, task: str) -> bool:
         return self.task_status(image_path, task) == STATUS_DONE
 
-    def summary(self) -> dict:
+    def summary(self) -> dict[str, Any]:
         with self._mu:
             per_task: dict[str, dict[str, int]] = {}
             for rec in self.records.values():
@@ -203,9 +232,9 @@ def run_image_tasks(
     image_path: Path,
     tasks: list[str],
     *,
-    depth_runner=None,
-    detect_runner=None,
-    fuse_runner=None,
+    depth_runner: Runner | None = None,
+    detect_runner: Runner | None = None,
+    fuse_runner: Runner | None = None,
     manifest: Manifest | None = None,
     resume: bool = True,
 ) -> RunReport:

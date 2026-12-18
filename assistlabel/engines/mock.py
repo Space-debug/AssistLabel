@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..core.engine import BaseEngine, Detection
+from ..core.engine import BaseEngine, DepthResult, Detection
 
 
 class MockDepthEngine(BaseEngine):
@@ -22,7 +22,7 @@ class MockDepthEngine(BaseEngine):
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         pass
 
-    def infer(self, image_rgb: np.ndarray, **params) -> dict:
+    def infer(self, image_rgb: np.ndarray, **params) -> DepthResult:
         h, w = image_rgb.shape[:2]
         yy, xx = np.mgrid[0:h, 0:w]
         depth = 0.5 + 19.5 * ((xx / max(w - 1, 1)) * 0.6 + (yy / max(h - 1, 1)) * 0.4)
@@ -38,7 +38,9 @@ class MockDetectEngine(BaseEngine):
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         pass
 
-    def infer(self, image_rgb: np.ndarray, prompts: list[str] | None = None, **params):
+    def infer(
+        self, image_rgb: np.ndarray, prompts: list[str] | None = None, **params
+    ) -> list[Detection]:
         h, w = image_rgb.shape[:2]
         labels = prompts or ["mock_object"]
         dets: list[Detection] = []

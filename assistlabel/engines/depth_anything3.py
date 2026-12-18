@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..core.engine import BaseEngine, EngineError
+from ..core.engine import BaseEngine, DepthResult, EngineError
 
 INSTALL_HINT = (
     "DA3 engine needs the official package:\n"
@@ -189,10 +189,10 @@ class DepthAnything3Engine(BaseEngine):
 
         return nearest_multiple(nh), nearest_multiple(nw)
 
-    def infer(self, image_rgb: np.ndarray, **params) -> dict:
+    def infer(self, image_rgb: np.ndarray, **params) -> DepthResult:
         return self.infer_batch([image_rgb], **params)[0]
 
-    def infer_batch(self, images_rgb: list[np.ndarray], **params) -> list[dict]:
+    def infer_batch(self, images_rgb: list[np.ndarray], **params) -> list[DepthResult]:
         """True batched inference: DA3's native API accepts an image list."""
         if self._model is None:
             raise EngineError(f"{self.name}: call load() before infer()")
@@ -227,7 +227,7 @@ class DepthAnything3Engine(BaseEngine):
             prediction = model.inference(
                 list(images_rgb), process_res=self.process_res
             )
-        outs: list[dict] = []
+        outs: list[DepthResult] = []
         for im, depth in zip(images_rgb, prediction.depth):
             d = np.asarray(depth, dtype=np.float32)
             # DA3 returns depth at the processing resolution (process_res, default

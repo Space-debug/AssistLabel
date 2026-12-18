@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
 from rich.console import Console
@@ -17,6 +18,10 @@ from . import __version__
 from .core.pipeline import ManifestLockedError
 from .core.registry import ModelRegistry
 from .io.dataset import out_paths, scan_images
+
+if TYPE_CHECKING:
+    from .core.config import RunConfig
+    from .core.pipeline import Manifest, RunReport
 
 app = typer.Typer(
     name="assistlabel",
@@ -98,7 +103,7 @@ def _parse_task_list(tasks: str | None, default: list[str]) -> list[str]:
     return out
 
 
-def _load_cfg(config: Path):
+def _load_cfg(config: Path) -> "RunConfig":
     from .core.config import load_run_config
 
     try:
@@ -111,8 +116,7 @@ def _load_cfg(config: Path):
         raise typer.Exit(code=2) from e
 
 
-def _report(report):
-    from .core.pipeline import RunReport  # noqa: F401 (typing only)
+def _report(report: "RunReport") -> None:
 
     color = "green" if report.failed == 0 else "yellow"
     throughput = f" ({report.processed / report.seconds:.1f} img/s)" if report.seconds > 0 and report.processed else ""
@@ -482,14 +486,14 @@ def _fmt_eta(seconds: float) -> str:
     return f"{seconds / 3600:.1f}h"
 
 
-def _unmerged_shard_dirs(cfg) -> list[Path]:
+def _unmerged_shard_dirs(cfg: "RunConfig") -> list[Path]:
     shards = Path(cfg.dataset.out_dir) / "shards"
     if not shards.is_dir():
         return []
     return [p for p in shards.iterdir() if p.is_dir() and p.name.startswith("shard_")]
 
 
-def detect_config_changed(cfg, manifest) -> bool:
+def detect_config_changed(cfg: "RunConfig", manifest: "Manifest") -> bool:
     """True when classes or label-affecting detect params differ from labels."""
     from .runner import (
         _detect_geometry_hash,

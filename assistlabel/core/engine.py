@@ -9,8 +9,16 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from typing import Any, TypedDict
 
 import numpy as np
+
+
+class DepthResult(TypedDict):
+    """Depth engine output contract (full-resolution meters + metadata)."""
+
+    depth_m: np.ndarray
+    meta: dict[str, Any]
 
 
 @dataclass
@@ -38,9 +46,9 @@ class BaseEngine(ABC):
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None: ...
 
     @abstractmethod
-    def infer(self, image_rgb: np.ndarray, **params): ...
+    def infer(self, image_rgb: np.ndarray, **params) -> Any: ...
 
-    def infer_batch(self, images_rgb: list[np.ndarray], **params) -> list:
+    def infer_batch(self, images_rgb: list[np.ndarray], **params) -> list[Any]:
         """Batch inference. Default: sequential loop; engines with true batch
         support (GPU) override this."""
         return [self.infer(img, **params) for img in images_rgb]

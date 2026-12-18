@@ -142,7 +142,11 @@ def file_hash(path: str | Path, head_bytes: int = 64 * 1024) -> str:
     return h.hexdigest()[:16]
 
 
-def out_paths(out_dir: str | Path, image_path: str | Path, image_dir: str | Path | None = None):
+def out_paths(
+    out_dir: str | Path,
+    image_path: str | Path,
+    image_dir: str | Path | None = None,
+) -> dict[str, Path]:
     """Canonical output paths for one source image.
 
     Returns a dict of Paths keyed by role. When ``image_dir`` is given and the image lives
