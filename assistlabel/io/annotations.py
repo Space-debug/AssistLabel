@@ -110,24 +110,42 @@ def fragment_store_path(coco_path: str | Path) -> Path:
 def fragment_store_load(path: str | Path) -> dict[str, dict]:
     """Load fragments keyed by COCO ``file_name``; later lines win.
 
-    A torn final line (crash mid-write) is ignored.
+    A torn final line (crash mid-write) is ignored silently; corrupted lines
+    in the middle are skipped with a warning so they do not hide data loss.
     """
+    import warnings
+
     out: dict[str, dict] = {}
     p = Path(path)
     if not p.exists():
         return out
+    corrupt_middle = 0
+    pending_bad = False
     with open(p, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
+        for raw in f:
+            line = raw.strip()
             if not line:
                 continue
+            if pending_bad:
+                corrupt_middle += 1
+                pending_bad = False
             try:
                 frag = json.loads(line)
             except json.JSONDecodeError:
+                pending_bad = True
+                continue
+            if not isinstance(frag, dict):
+                pending_bad = True
                 continue
             name = (frag.get("image") or {}).get("file_name")
             if name:
                 out[name] = frag
+    if corrupt_middle:
+        warnings.warn(
+            f"{p}: ignored {corrupt_middle} corrupted journal line(s) in the middle",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return out
 
 

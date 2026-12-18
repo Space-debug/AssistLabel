@@ -317,13 +317,17 @@ def merge_shards_cmd(
         0.0, "--wait-lock",
         help="Seconds to wait for another process to release the root manifest lock.",
     ),
+    cleanup: bool = typer.Option(
+        False, "--cleanup",
+        help="Remove shard directories after a successful merge.",
+    ),
 ):
     """Merge <out_dir>/shards/shard_* into the root manifest/annotations/depth."""
     from .runner import merge_shards
 
     cfg = _load_cfg(config)
     try:
-        stats = merge_shards(cfg, lock_timeout=wait_lock)
+        stats = merge_shards(cfg, lock_timeout=wait_lock, cleanup=cleanup)
     except Exception as e:
         err_console.print(f"Merge failed: {e}")
         raise typer.Exit(code=1) from e

@@ -19,6 +19,7 @@ bad image never poisons its batch.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -85,6 +86,13 @@ _FATAL_CUDA_MARKERS = (
     "uncorrectable ecc",
     "misaligned address",
 )
+
+
+def _is_disk_full_error(exc: BaseException) -> bool:
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENOSPC:
+        return True
+    msg = str(exc).lower()
+    return "no space left on device" in msg or "errno 28" in msg
 
 
 def _is_fatal_cuda_error(exc: BaseException) -> bool:
@@ -282,6 +290,8 @@ def _depth_write_worker(write, manifest: Manifest, image_path: Path, result: dic
         manifest.mark(str(image_path), "depth", STATUS_DONE, **extra)
         return str(image_path), True, None
     except Exception as exc:  # noqa: BLE001
+        if _is_disk_full_error(exc):
+            raise
         manifest.mark(str(image_path), "depth", STATUS_FAILED, error=str(exc))
         return str(image_path), False, str(exc)
 
@@ -823,7 +833,9 @@ def _run_detect_phase(
     journal append; COCO fragments merge once at the end into annotations.json."""
     import queue
 
-    coco = _load_coco_or_recover(coco_path)
+    # Old annotations.json is loaded lazily in persist_coco only when it
+    # actually needs merging (fresh runs/redo stream straight from journal).
+    coco = {"images": [], "annotations": [], "categories": []}
     params_hash = _detect_params_hash(cfg)
 
     prompts_by_class = [
@@ -897,6 +909,8 @@ def _run_detect_phase(
                 try:
                     fragment_store_append(journal_path, stored)
                 except Exception as exc:  # noqa: BLE001 - disk full, etc.
+                    if _is_disk_full_error(exc):
+                        raise
                     manifest.mark(path, "detect", STATUS_FAILED,
                                   error=f"journal write failed: {exc}")
                     report.processed -= 1
@@ -995,15 +1009,19 @@ def _run_detect_phase(
 
     def persist_coco() -> None:
         """Merge the journal once and write annotations.json atomically."""
-        if not coco.get("images") and not coco.get("annotations"):
-            # fresh run / recovered from corrupt file: stream the aggregate
-            # straight from journal fragments without building a second copy
-            coco_write_from_fragments(coco_path, fragments, coco["categories"])
-        else:
-            apply_fragments_to_coco(
-                coco, fragments, drop_names=stale_fragment_names
-            )
-            coco_save(coco, coco_path)
+        if not drop_stale_ontology and coco_path.exists():
+            old = _load_coco_or_recover(coco_path)
+            if old.get("images") or old.get("annotations"):
+                old["categories"] = coco["categories"]
+                apply_fragments_to_coco(
+                    old, fragments, drop_names=stale_fragment_names
+                )
+                coco_save(old, coco_path)
+                fragment_store_rewrite(journal_path, fragments)
+                return
+        # fresh run / redo / recovered from corrupt file: stream straight from
+        # journal fragments without building a second in-memory annotation list
+        coco_write_from_fragments(coco_path, fragments, coco["categories"])
         fragment_store_rewrite(journal_path, fragments)
 
     batch_warned = False
@@ -1295,9 +1313,14 @@ def run_pipeline(
             elif task == "detect":
                 if cfg.detect.seg_format == "rle":
                     _check_rle_dependency()  # fail before loading the model
-                engine = _load_engine(cfg, registry, cfg.detect.model, cfg.detect.device,
-                                      cfg.detect.half, cfg.download.source,
-                                      extra_params={"prompt_batch": cfg.detect.prompt_batch})
+                engine = _load_engine(
+                    cfg, registry, cfg.detect.model, cfg.detect.device,
+                    cfg.detect.half, cfg.download.source,
+                    extra_params={
+                        "prompt_batch": cfg.detect.prompt_batch,
+                        "validate_prompts": list(cfg.detect.class_prompts.values()),
+                    },
+                )
             else:
                 raise EngineError(f"Unknown task: {task}")
 
@@ -1362,13 +1385,40 @@ def _shard_fragments(shard_dir: Path) -> dict[str, dict]:
     return {}
 
 
-def merge_shards(cfg: RunConfig, lock_timeout: float = 0.0) -> dict:
+def _shard_active(shard_dir: Path) -> bool:
+    """True if a shard process currently holds its manifest lock."""
+    lock_path = shard_dir / "manifest.jsonl.lock"
+    if not lock_path.exists():
+        return False
+    fh = open(lock_path, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        fh.close()
+
+
+def merge_shards(
+    cfg: RunConfig, lock_timeout: float = 0.0, cleanup: bool = False
+) -> dict:
     """Merge ``<out_dir>/shards/shard_*`` outputs into the root out_dir.
 
     Shards write complete per-shard layouts (manifest, journal/COCO, depth
     PNGs) so parallel GPU processes never contend on the root manifest lock.
     This merges them idempotently: manifest records, detect annotations, and
-    depth PNGs (hard-linked where possible).
+    depth PNGs (hard-linked where possible). Refuses to merge shards whose
+    manifest lock is still held by an active process.
     """
     root = Path(cfg.dataset.out_dir)
     shards_root = root / "shards"
@@ -1385,6 +1435,12 @@ def merge_shards(cfg: RunConfig, lock_timeout: float = 0.0) -> dict:
             return 10**9
 
     dirs.sort(key=_shard_num)
+    active = [p.name for p in dirs if _shard_active(p)]
+    if active:
+        raise RuntimeError(
+            f"Shard(s) still running/locked: {', '.join(active)}. "
+            "Wait for them to finish before merging."
+        )
     manifest_path = out_paths(root, "x")["manifest"]
     manifest = Manifest(manifest_path, lock=True, lock_timeout=lock_timeout)
     merged_manifest = 0
@@ -1407,9 +1463,8 @@ def merge_shards(cfg: RunConfig, lock_timeout: float = 0.0) -> dict:
                         if isinstance(rec, dict) and "image" in rec:
                             manifest.records[rec["image"]] = rec
                             merged_manifest += 1
-        manifest.save()
 
-        # detect journal / COCO fragments
+        # detect journal / COCO fragments (root + shards filtered by ontology)
         root_coco_path = root / "annotations.json"
         root_journal = fragment_store_path(root_coco_path)
         root_frags = fragment_store_load(root_journal)
@@ -1418,8 +1473,13 @@ def merge_shards(cfg: RunConfig, lock_timeout: float = 0.0) -> dict:
                 root_frags = _fragments_from_coco(coco_load(root_coco_path))
             except (json.JSONDecodeError, OSError):
                 root_frags = {}
-        fragments.update(root_frags)
         current_hash = _ontology_hash(cfg)
+        for name, frag in root_frags.items():
+            h = frag.get("ontology_hash")
+            if h not in (None, current_hash):
+                skipped_stale += 1
+                continue
+            fragments[name] = frag
         for shard in dirs:
             for name, frag in _shard_fragments(shard).items():
                 h = frag.get("ontology_hash")
@@ -1450,8 +1510,18 @@ def merge_shards(cfg: RunConfig, lock_timeout: float = 0.0) -> dict:
                 except OSError:
                     shutil.copy2(png, dst)
                 depth_merged += 1
+        # publish merged manifest only after annotations/depth succeeded
+        manifest.save()
     finally:
         manifest.release()
+
+    if cleanup:
+        for shard in dirs:
+            shutil.rmtree(shard, ignore_errors=True)
+        try:
+            shards_root.rmdir()
+        except OSError:
+            pass
 
     return {
         "shards": len(dirs),
@@ -1459,4 +1529,5 @@ def merge_shards(cfg: RunConfig, lock_timeout: float = 0.0) -> dict:
         "detect_images": len(fragments),
         "depth_pngs": depth_merged,
         "skipped_stale_fragments": skipped_stale,
+        "cleaned": len(dirs) if cleanup else 0,
     }

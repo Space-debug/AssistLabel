@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
+import types
 from pathlib import Path
 
 import cv2
@@ -29,9 +31,10 @@ from typer.testing import CliRunner
 from assistlabel import runner as runner_mod
 from assistlabel.cli import app
 from assistlabel.core.config import load_run_config
-from assistlabel.core.engine import Detection
+from assistlabel.core.engine import Detection, EngineError
 from assistlabel.core.pipeline import Manifest, ManifestLockedError, RunReport
 from assistlabel.engines.mock import MockDepthEngine
+from assistlabel.engines.sam3 import Sam3Engine
 from assistlabel.io.annotations import (
     apply_fragments_to_coco,
     coco_empty_store,
@@ -351,6 +354,61 @@ def test_export_yolo_seg_supports_polygon_and_rle(tmp_path):
         assert max(xs) > min(xs) and max(ys) > min(ys)
 
 
+def test_merge_shards_refuses_active_shard(tmp_path):
+    from assistlabel.runner import merge_shards
+
+    cfg, _ = _viz_project(tmp_path)
+    shard = cfg.dataset.out_dir / "shards" / "shard_0"
+    shard.mkdir(parents=True)
+    lock = Manifest(shard / "manifest.jsonl", lock=True)
+    try:
+        with pytest.raises(RuntimeError, match="still running"):
+            merge_shards(cfg)
+    finally:
+        lock.release()
+
+
+def test_fragment_load_warns_on_corrupt_middle_line(tmp_path):
+    from assistlabel.io.annotations import fragment_store_load
+
+    p = tmp_path / "annotations.jsonl"
+    good1 = json.dumps({"image": {"file_name": "a.png"}, "annotations": []})
+    bad = '{"image": {"file_name": "broken'  # corrupt middle line
+    good2 = json.dumps({"image": {"file_name": "b.png"}, "annotations": []})
+    p.write_text("\n".join([good1, bad, good2]) + "\n", encoding="utf-8")
+    with pytest.warns(RuntimeWarning, match="corrupted journal line"):
+        loaded = fragment_store_load(p)
+    assert set(loaded) == {"a.png", "b.png"}
+
+
+def test_sam3_validate_prompts_before_model_loaded():
+    class _Tok:
+        def encode(self, text, add_special_tokens=True):
+            return list(range(len(text.split())))
+
+    engine = Sam3Engine()
+    engine._processor = types.SimpleNamespace(tokenizer=_Tok())
+    engine._model = None
+    engine.validate_prompts(["car"])
+    with pytest.raises(EngineError, match="32-token"):
+        engine.validate_prompts([" ".join(["word"] * 40)])
+
+
+def test_disk_full_error_fast_fail(tmp_path):
+    from assistlabel.runner import _depth_write_worker, _is_disk_full_error
+
+    assert _is_disk_full_error(OSError(errno.ENOSPC, "No space left on device"))
+    assert not _is_disk_full_error(RuntimeError("CUDA out of memory"))
+
+    manifest = Manifest(tmp_path / "manifest.jsonl")
+
+    def write(_path, _result):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with pytest.raises(OSError):
+        _depth_write_worker(write, manifest, Path("x.png"), {})
+
+
 # -- CLI init ---------------------------------------------------------------
 def test_init_refuses_overwrite_without_force(tmp_path):
     r = CliRunner()
@@ -505,8 +563,9 @@ def test_cli_shards_and_merge(tmp_path):
     status_res = runner.invoke(app, ["status", "-c", str(cfg_path)])
     assert status_res.exit_code == 0 and "merge-shards" in status_res.output
 
-    res = runner.invoke(app, ["merge-shards", "-c", str(cfg_path)])
+    res = runner.invoke(app, ["merge-shards", "-c", str(cfg_path), "--cleanup"])
     assert res.exit_code == 0, res.output
+    assert not (out / "shards").exists()
     cfg = load_run_config(cfg_path)
     assert verify_outputs(cfg) == []
     coco = json.loads((out / "annotations.json").read_text(encoding="utf-8"))

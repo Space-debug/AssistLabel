@@ -75,14 +75,10 @@ class Sam3Engine(BaseEngine):
         )
         load_from = self.resolved_dir or self.hf_id  # None -> let transformers try HF hub
 
-        dtype = weight_dtype(torch, self.device, half)
-        self._model = Sam3Model.from_pretrained(
-            load_from,
-            dtype=dtype,
-            local_files_only=self.resolved_dir is not None,
-        ).to(self.device).eval()
+        # Build the (lightweight) processor/tokenizer first so invalid prompts
+        # fail in <1s instead of after loading ~3.4GB of weights.
         try:
-            self._processor = Sam3Processor.from_pretrained(
+            processor = Sam3Processor.from_pretrained(
                 load_from, local_files_only=self.resolved_dir is not None
             )
         except OSError:
@@ -90,8 +86,19 @@ class Sam3Engine(BaseEngine):
             tokenizer = AutoTokenizer.from_pretrained(
                 load_from, local_files_only=self.resolved_dir is not None
             )
-            self._processor = Sam3Processor(Sam3ImageProcessor(), tokenizer)
+            processor = Sam3Processor(Sam3ImageProcessor(), tokenizer)
+        self._processor = processor
         self._text_cache.clear()
+        validate = self.params.get("validate_prompts")
+        if validate:
+            self.validate_prompts(list(validate))
+
+        dtype = weight_dtype(torch, self.device, half)
+        self._model = Sam3Model.from_pretrained(
+            load_from,
+            dtype=dtype,
+            local_files_only=self.resolved_dir is not None,
+        ).to(self.device).eval()
 
     def unload(self) -> None:
         self._model = None
