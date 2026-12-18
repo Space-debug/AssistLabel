@@ -19,6 +19,7 @@ import numpy as np
 
 from .core.config import RunConfig
 from .core.pipeline import STATUS_DONE, Manifest
+from .io.annotations import fragment_store_load, fragment_store_path
 from .io.dataset import file_hash, out_paths
 from .io.depth_io import imread_unchanged
 
@@ -35,7 +36,7 @@ def _manifest(cfg: RunConfig) -> Manifest:
     return Manifest(out_paths(cfg.dataset.out_dir, "x")["manifest"])
 
 
-def verify_outputs(cfg: RunConfig) -> list[Issue]:
+def verify_outputs(cfg: RunConfig, deep: bool = False) -> list[Issue]:
     manifest = _manifest(cfg)
     issues: list[Issue] = []
     detect_done: list[tuple[str, dict]] = []
@@ -47,6 +48,38 @@ def verify_outputs(cfg: RunConfig) -> list[Issue]:
             detect_done.append((key, rec))
     if detect_done:
         issues.extend(_verify_detect_all(cfg, detect_done))
+        if deep:
+            issues.extend(_verify_journal(cfg, detect_done))
+    return issues
+
+
+def _verify_journal(cfg: RunConfig, records: list[tuple[str, dict]]) -> list[Issue]:
+    """Cross-check done detect records against the append-only journal."""
+    out_dir = Path(cfg.dataset.out_dir)
+    journal = fragment_store_path(out_dir / "annotations.json")
+    if not journal.exists():
+        return [Issue(
+            records[0][0], "detect", "journal",
+            f"{journal.name} not found (cannot verify fragments)",
+        )]
+    fragments = fragment_store_load(journal)
+    issues: list[Issue] = []
+    for key, rec in records:
+        rel = _relative_name(Path(key), cfg.dataset.image_dir)
+        frag = fragments.get(rel)
+        if frag is None:
+            issues.append(Issue(
+                key, "detect", "journal", f"journal missing fragment for {rel}",
+            ))
+            continue
+        expected = rec.get("tasks", {}).get("detect", {}).get("n_objects")
+        if isinstance(expected, int):
+            actual = len(frag.get("annotations", []))
+            if actual != expected:
+                issues.append(Issue(
+                    key, "detect", "journal",
+                    f"journal has {actual} annotations, manifest expects {expected}",
+                ))
     return issues
 
 

@@ -269,12 +269,13 @@ assistlabel validate -c run.yaml [--sample 50] [--report PATH]
 ### 3.7 verify — 产物完整性校验
 
 ```
-assistlabel verify -c run.yaml [--repair]
+assistlabel verify -c run.yaml [--repair] [--json] [--deep]
 ```
 
-逐项检查 "done" 产物的完整性：深度 PNG 可读/uint16/有效率、
-COCO 可解析、源图内容是否变更（stale）。`--repair` 把损坏条目
-重置为待处理，随后 `run --resume` 只重做坏图。
+逐项检查 "done" 产物的完整性：深度 PNG 可读/uint16/有效率/尺寸一致、
+COCO 可解析与逐图标注数量、源图内容是否变更（stale）。`--deep` 额外交叉
+校验 `annotations.jsonl` 与 manifest 的 fragment 一致性；`--json` 输出
+机器可读结果。`--repair` 把损坏条目重置为待处理，随后 `run --resume` 只重做坏图。
 
 ### 3.8 models — 模型注册表
 
@@ -359,7 +360,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 152 passed, 4 skipped (GPU tests optional)
+pytest tests/ -q   # 153 passed, 4 skipped (GPU tests optional)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

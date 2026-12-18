@@ -76,7 +76,7 @@ console = Console()
 
 # keyed by (provider, hf_id): changing model key in one process must not reuse
 # weights from a different checkpoint
-_ENGINE_CACHE: dict[tuple[str, str], BaseEngine] = {}
+_ENGINE_CACHE: dict[tuple[str, str, str], BaseEngine] = {}
 
 _FATAL_CUDA_MARKERS = (
     "device-side assert",
@@ -192,7 +192,8 @@ def _warmup_task(progress: Progress, label: str):
 
 
 def build_engine(provider: str, hf_id: str, params: dict) -> BaseEngine:
-    key = (provider, hf_id)
+    ms_id = str((params or {}).get("ms_id", "") or "")
+    key = (provider, hf_id, ms_id)
     if key in _ENGINE_CACHE:
         cached = _ENGINE_CACHE[key]
         if params and hasattr(cached, "params"):
@@ -1397,6 +1398,7 @@ def _shard_active(shard_dir: Path) -> bool:
         return False
     fh = open(lock_path, "a+")
     try:
+        fh.seek(0)
         if os.name == "nt":
             import msvcrt
 

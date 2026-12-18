@@ -578,7 +578,7 @@ def test_load_engine_reuses_loaded_model(monkeypatch):
             self._model = None
 
     dummy = _Dummy("", {})
-    monkeypatch.setattr(runner_mod, "_ENGINE_CACHE", {("mock_detect", ""): dummy})
+    monkeypatch.setattr(runner_mod, "_ENGINE_CACHE", {("mock_detect", "", ""): dummy})
     registry = ModelRegistry.load()
     runner_mod._load_engine(None, registry, "mock-detect", "cpu", False, "auto")
     runner_mod._load_engine(None, registry, "mock-detect", "cpu", False, "auto")
@@ -649,6 +649,21 @@ def test_manifest_records_seconds_and_status_shows_avg(tmp_path):
     res = CliRunner().invoke(app, ["status", "-c", str(cfg_path)])
     assert res.exit_code == 0, res.output
     assert "0.00" in res.output  # avg s/img no longer "-"
+
+
+def test_verify_deep_catches_missing_journal_fragment(tmp_path):
+    from assistlabel.verify import verify_outputs
+
+    cfg, _ = _viz_project(tmp_path)
+    runner_mod.run_pipeline(cfg, ["detect"], resume=False)
+    assert verify_outputs(cfg, deep=True) == []
+    journal = cfg.dataset.out_dir / "annotations.jsonl"
+    lines = [ln for ln in journal.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 2
+    journal.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+    assert verify_outputs(cfg) == []  # COCO/manifest still consistent
+    issues = verify_outputs(cfg, deep=True)
+    assert any(i.kind == "journal" for i in issues)
 
 
 def test_cli_shards_and_merge(tmp_path):

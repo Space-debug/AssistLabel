@@ -653,6 +653,7 @@ def verify(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     repair: bool = typer.Option(False, "--repair", help="Reset broken manifest entries for reprocessing."),
     as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
+    deep: bool = typer.Option(False, "--deep", help="Also cross-check annotations.jsonl journal fragments."),
 ):
     """Check every 'done' record's files are intact (crash / torn-write detection)."""
     from .verify import Issue, repair as do_repair, verify_outputs
@@ -669,7 +670,7 @@ def verify(
         )
         if not as_json:
             console.print(f"[yellow]Note: {warning}[/]")
-    issues = verify_outputs(cfg)
+    issues = verify_outputs(cfg, deep=deep)
     if as_json:
         payload = {
             "issues": [
