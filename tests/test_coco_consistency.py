@@ -55,11 +55,12 @@ def _relative_names(cfg, keys):
 def test_done_implies_fragment_persisted(tmp_path, monkeypatch):
     cfg = _project(tmp_path)
 
-    def boom(_coco, _path):
+    def boom(*_args, **_kwargs):
         raise RuntimeError("disk full")
 
     # the aggregate file fails to write; journaled fragments must still exist
     monkeypatch.setattr(runner, "coco_save", boom)
+    monkeypatch.setattr(runner, "coco_write_from_fragments", boom)
     with pytest.raises(RuntimeError, match="disk full"):
         runner.run_pipeline(cfg, ["detect"], resume=False)
 
@@ -75,10 +76,11 @@ def test_done_implies_fragment_persisted(tmp_path, monkeypatch):
 def test_resume_after_crash_has_no_duplicates(tmp_path, monkeypatch):
     cfg = _project(tmp_path)
 
-    def boom(_coco, _path):
+    def boom(*_args, **_kwargs):
         raise RuntimeError("disk full")
 
     monkeypatch.setattr(runner, "coco_save", boom)
+    monkeypatch.setattr(runner, "coco_write_from_fragments", boom)
     with pytest.raises(RuntimeError):
         runner.run_pipeline(cfg, ["detect"], resume=False)
 

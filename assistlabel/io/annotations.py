@@ -169,6 +169,61 @@ def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None
         raise
 
 
+def coco_write_from_fragments(
+    path: str | Path, fragments: dict[str, dict], categories: list[dict]
+) -> None:
+    """Write a fresh COCO aggregate directly from journal fragments.
+
+    Unlike ``apply_fragments_to_coco`` + ``coco_save`` this never materializes
+    the full in-memory annotation list (or loads an old annotations.json), so
+    peak RAM stays roughly ``fragments`` instead of ~2-3x for large datasets.
+    The output is identical to merging the fragments into an empty COCO store.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".coco_", suffix=".json")
+    names = sorted(fragments)
+    image_ids = {name: i + 1 for i, name in enumerate(names)}
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write('{"images": [')
+            for i, name in enumerate(names):
+                image = fragments[name].get("image") or {}
+                entry = {
+                    "id": image_ids[name],
+                    "file_name": name,
+                    "width": int(image.get("width", 0)),
+                    "height": int(image.get("height", 0)),
+                }
+                if i:
+                    f.write(",")
+                json.dump(entry, f, ensure_ascii=False)
+
+            f.write('], "annotations": [')
+            ann_id = 1
+            first = True
+            for name in names:
+                iid = image_ids[name]
+                for ann in fragments[name].get("annotations", []):
+                    item = dict(ann)
+                    item["image_id"] = iid
+                    item["id"] = ann_id
+                    ann_id += 1
+                    if not first:
+                        f.write(",")
+                    first = False
+                    json.dump(item, f, ensure_ascii=False)
+
+            f.write('], "categories": ')
+            json.dump(categories, f, ensure_ascii=False)
+            f.write("}")
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
 def apply_fragments_to_coco(
     coco: dict,
     fragments: dict[str, dict],

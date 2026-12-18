@@ -24,28 +24,29 @@ def mask_depth_stats(
     valid = np.isfinite(depth) & (depth > 0)
 
     if mask is not None:
-        region = (np.asarray(mask) > 0) & valid
+        raw_region = np.asarray(mask) > 0
     elif box is not None:
         x1, y1, x2, y2 = [int(round(v)) for v in box]
         x1, y1 = max(x1, 0), max(y1, 0)
         x2, y2 = min(x2, depth.shape[1]), min(y2, depth.shape[0])
         if x2 <= x1 or y2 <= y1:
             return {}
-        region = np.zeros_like(valid)
-        region[y1:y2, x1:x2] = True
-        region &= valid
+        raw_region = np.zeros_like(valid)
+        raw_region[y1:y2, x1:x2] = True
     else:
         raise ValueError("mask_depth_stats needs a mask or a box")
 
+    region = raw_region & valid
     values = depth[region]
     if values.size == 0:
         return {}
 
+    total = int(raw_region.sum())
     return {
         "depth_median_m": round(float(np.median(values)), 3),
         "depth_min_m": round(float(values.min()), 3),
         "depth_max_m": round(float(values.max()), 3),
-        "valid_ratio": round(float(values.size) / float(max(region.size, 1)), 4),
+        "valid_ratio": round(float(values.size) / float(max(total, 1)), 4),
     }
 
 

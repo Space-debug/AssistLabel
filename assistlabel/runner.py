@@ -49,6 +49,7 @@ from .io.annotations import (
     apply_fragments_to_coco,
     coco_load,
     coco_save,
+    coco_write_from_fragments,
     fragment_store_append,
     fragment_store_load,
     fragment_store_path,
@@ -567,6 +568,18 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
             if d.score >= conf_by_class.get(d.label, cfg.detect.conf_thres)
         ]
 
+        # optional depth-annotation fusion: annotate each surviving instance
+        # with mask depth statistics when the aligned depth PNG exists
+        if cfg.detect.fuse_depth and dets:
+            depth_png = paths["depth_png"]
+            if depth_png.exists():
+                try:
+                    depth_m = read_depth_png(depth_png)
+                    if depth_m.shape == (h, w):
+                        annotate_detections_with_depth(dets, depth_m)
+                except Exception:  # noqa: BLE001 - missing/corrupt depth must not fail detect
+                    pass
+
         canvas = np.zeros((h, w), dtype=np.uint8)
         anns: list[dict] = []
         for det in sorted(dets, key=lambda d: class_ids.get(d.label, 10_000)):
@@ -591,14 +604,21 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
                 segmentation, poly_area = mask_to_coco_segmentation(det.mask)
                 area = round(poly_area, 1)
 
-            anns.append({
+            ann = {
                 "category_id": cid,
                 "segmentation": segmentation,
                 "bbox": bbox,
                 "area": area,
                 "iscrowd": 0,
                 "score": round(float(det.score), 4),
-            })
+            }
+            for key in ("depth_median_m", "depth_min_m", "depth_max_m",
+                        "depth_valid_ratio"):
+                if key in det.extra:
+                    ann[key] = det.extra[key]
+            if "valid_ratio" in det.extra:
+                ann["depth_valid_ratio"] = det.extra["valid_ratio"]
+            anns.append(ann)
 
         from .io.depth_io import imwrite_safe
 
@@ -866,10 +886,15 @@ def _run_detect_phase(
 
     def persist_coco() -> None:
         """Merge the journal once and write annotations.json atomically."""
-        apply_fragments_to_coco(
-            coco, fragments, drop_names=stale_fragment_names
-        )
-        coco_save(coco, coco_path)
+        if not coco.get("images") and not coco.get("annotations"):
+            # fresh run / recovered from corrupt file: stream the aggregate
+            # straight from journal fragments without building a second copy
+            coco_write_from_fragments(coco_path, fragments, coco["categories"])
+        else:
+            apply_fragments_to_coco(
+                coco, fragments, drop_names=stale_fragment_names
+            )
+            coco_save(coco, coco_path)
         fragment_store_rewrite(journal_path, fragments)
 
     batch_warned = False
@@ -981,8 +1006,11 @@ def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> No
         return
     coco = _load_coco_or_recover(coco_path)
     coco["categories"] = _detect_categories(cfg)
-    apply_fragments_to_coco(coco, fragments, drop_names=stale_names)
-    coco_save(coco, coco_path)
+    if not coco.get("images") and not coco.get("annotations"):
+        coco_write_from_fragments(coco_path, fragments, coco["categories"])
+    else:
+        apply_fragments_to_coco(coco, fragments, drop_names=stale_names)
+        coco_save(coco, coco_path)
     fragment_store_rewrite(journal_path, fragments)
 
 
@@ -1009,6 +1037,7 @@ def run_pipeline(
     limit: int | None = None,
     redo_tasks: list[str] | None = None,
     force: bool = False,
+    lock_timeout: float = 0.0,
 ) -> RunReport:
     import time as _time
 
@@ -1028,7 +1057,11 @@ def run_pipeline(
     if not images:
         raise RuntimeError(f"No images found under {cfg.dataset.image_dir}")
 
-    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"], lock=True)
+    manifest = Manifest(
+        out_paths(cfg.dataset.out_dir, images[0])["manifest"],
+        lock=True,
+        lock_timeout=lock_timeout,
+    )
     report = RunReport(total=len(images))
 
     # P1-7: --redo-detect clears detect statuses so resume re-runs them

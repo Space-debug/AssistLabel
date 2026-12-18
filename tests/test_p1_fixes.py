@@ -30,9 +30,15 @@ from assistlabel import runner as runner_mod
 from assistlabel.cli import app
 from assistlabel.core.config import load_run_config
 from assistlabel.core.engine import Detection
-from assistlabel.core.pipeline import Manifest, RunReport
+from assistlabel.core.pipeline import Manifest, ManifestLockedError, RunReport
 from assistlabel.engines.mock import MockDepthEngine
-from assistlabel.io.annotations import coco_empty_store, coco_upsert_image, export_ultralytics
+from assistlabel.io.annotations import (
+    apply_fragments_to_coco,
+    coco_empty_store,
+    coco_upsert_image,
+    coco_write_from_fragments,
+    export_ultralytics,
+)
 from assistlabel.io.dataset import out_paths, output_stem, scan_images
 from assistlabel.io.depth_io import imwrite_safe, save_depth_png
 from assistlabel.qa import collect_stats, sample_review_list
@@ -329,6 +335,68 @@ def test_detect_image_batch_groups_requests(tmp_path):
     assert report.processed == 3 and report.failed == 0
     coco = json.loads((cfg.dataset.out_dir / "annotations.json").read_text(encoding="utf-8"))
     assert len(coco["images"]) == 3 and len(coco["annotations"]) == 3
+
+
+def test_streaming_coco_writer_matches_in_memory_merge(tmp_path):
+    cats = [{"id": 1, "name": "car", "supercategory": ""}]
+    frags = {
+        f"b/img{i}.png": {
+            "image": {"file_name": f"b/img{i}.png", "width": 10, "height": 12},
+            "annotations": [{
+                "category_id": 1, "segmentation": [], "bbox": [0, 0, 1, 1],
+                "area": 1, "iscrowd": 0, "score": 0.9,
+            }],
+            "ontology_hash": "h",
+        }
+        for i in range(3)
+    }
+    coco = coco_empty_store(["car"])
+    apply_fragments_to_coco(coco, frags)
+    path = tmp_path / "stream.json"
+    coco_write_from_fragments(path, frags, cats)
+    assert json.loads(path.read_text(encoding="utf-8")) == coco
+
+
+def test_fuse_depth_attaches_mask_stats(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    cfg.detect.fuse_depth = True
+    report = runner_mod.run_pipeline(cfg, ["depth", "detect"], resume=False)
+    assert report.failed == 0
+    coco = json.loads((cfg.dataset.out_dir / "annotations.json").read_text(encoding="utf-8"))
+    anns = coco["annotations"]
+    assert anns
+    for ann in anns:
+        assert "depth_median_m" in ann
+        assert ann["depth_min_m"] <= ann["depth_median_m"] <= ann["depth_max_m"]
+        assert 0 < ann["depth_valid_ratio"] <= 1
+
+    # without depth PNGs the same config must still succeed without stats
+    cfg2 = cfg.model_copy(deep=True)
+    cfg2.dataset.out_dir = tmp_path / "out_no_depth"
+    cfg2.tasks = ["detect"]
+    report2 = runner_mod.run_pipeline(cfg2, ["detect"], resume=False)
+    assert report2.failed == 0
+    coco2 = json.loads((cfg2.dataset.out_dir / "annotations.json").read_text(encoding="utf-8"))
+    assert all("depth_median_m" not in a for a in coco2["annotations"])
+
+
+def test_manifest_lock_wait_retries_until_released(tmp_path):
+    import threading
+    import time
+
+    p = tmp_path / "manifest.jsonl"
+    m1 = Manifest(p, lock=True)
+    t = threading.Thread(target=lambda: (time.sleep(0.2), m1.release()))
+    t.start()
+    m2 = Manifest(p, lock=True, lock_timeout=3.0)
+    assert m2._lock_fh is not None
+    m2.release()
+    t.join()
+
+    m3 = Manifest(p, lock=True)
+    with pytest.raises(ManifestLockedError):
+        Manifest(p, lock=True, lock_timeout=0.1)
+    m3.release()
 
 
 def test_detect_image_batch_failure_falls_back_per_image(tmp_path):

@@ -92,6 +92,11 @@ class DetectCfg(BaseModel):
     seg_format: str = Field(
         default="polygon", description="COCO segmentation format: polygon | rle"
     )
+    fuse_depth: bool = Field(
+        default=False,
+        description="When depth/<stem>.png exists, attach mask depth statistics "
+        "(depth_median_m/min/max/valid_ratio) to each COCO annotation",
+    )
     prefetch: int = Field(default=2, ge=1, description="Decoded images kept ahead of the GPU")
     write_workers: int = Field(default=2, ge=1, description="Threads encoding COCO fragments while GPU infers")
     classes: dict[str, str | DetectClassSpec] = Field(

@@ -23,6 +23,14 @@ def test_mask_stats_ignores_invalid():
     assert 0 < stats2["valid_ratio"] <= 1.0
 
 
+def test_mask_stats_valid_ratio_is_fraction_of_mask():
+    depth = np.full((10, 10), 5.0, dtype=np.float32)
+    depth[0:5, :] = 0.0  # half the mask invalid
+    mask = np.ones((10, 10), dtype=bool)
+    stats = mask_depth_stats(depth, mask=mask)
+    assert stats["valid_ratio"] == pytest.approx(0.5)
+
+
 def test_mask_stats_all_invalid_returns_empty():
     depth = np.zeros((10, 10), dtype=np.float32)
     mask = np.ones((10, 10), dtype=bool)

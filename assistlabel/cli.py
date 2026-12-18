@@ -69,6 +69,7 @@ detect:
   # prompt_batch: 8             # prompts decoded per forward (default 4; 8 is faster on >=16GB)
   # image_batch: 2              # images sharing one vision forward (default 1; 2-4 on >=24GB)
   seg_format: polygon           # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
+  # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   prefetch: 2                  # decoded images kept ready ahead of the GPU
   write_workers: 2             # COCO fragment/RLE write threads overlapping inference
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
@@ -171,6 +172,10 @@ def run(
     redo_detect: bool = typer.Option(False, "--redo-detect", help="Clear all detect statuses first (e.g. after ontology changes)."),
     redo_depth: bool = typer.Option(False, "--redo-depth", help="Clear all depth statuses first (e.g. after a batching/precision fix)."),
     force: bool = typer.Option(False, "--force", help="Skip the free-disk-space precheck."),
+    wait_lock: float = typer.Option(
+        0.0, "--wait-lock",
+        help="Seconds to wait for another process to release the manifest lock (0 = fail fast).",
+    ),
 ):
     """Run the batch labeling pipeline (resumable, crash-safe)."""
     from .runner import run_pipeline
@@ -185,7 +190,7 @@ def run(
         redo.append("depth")
     try:
         report = run_pipeline(cfg, task_list, resume=resume, limit=limit,
-                              redo_tasks=redo, force=force)
+                              redo_tasks=redo, force=force, lock_timeout=wait_lock)
     except KeyboardInterrupt:
         console.print("[yellow]Interrupted - manifest saved, rerun with --resume to continue.[/]")
         raise typer.Exit(code=130) from None

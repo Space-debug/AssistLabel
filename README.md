@@ -119,8 +119,9 @@ detect:
   # prompt_batch: 8              # 每次 forward 解码的提示词数（默认 4；≥16GB 卡可设 8）
   # image_batch: 2               # 每批视觉编码的图像数（默认 1；≥24GB 卡可设 2-4）
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
+  # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   prefetch: 2                    # 解码预取队列深度
-  write_workers: 2               # COCO/semantic 写盘线程（与推理重叠）
+  write_workers: 2               # COCO 片段编码/RLE 线程（与推理重叠）
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
     car: "car"                   # 字符串写法：用全局 conf_thres
     pedestrian:                  # 对象写法：可对该类单独设 conf_thres
@@ -185,6 +186,7 @@ assistlabel run -c run.yaml [选项]
 | `--redo-detect` | 清除全部 detect 状态后重跑（类别定义变更后使用） |
 | `--redo-depth` | 清除全部 depth 状态后重跑（分桶/精度策略修复后使用） |
 | `--force` | 跳过磁盘剩余空间预检 |
+| `--wait-lock SEC` | 等待其他进程释放 manifest 锁的最长秒数（默认 0 立即失败） |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
 
@@ -209,7 +211,7 @@ assistlabel export -c run.yaml --format yolo [--split 0.75]
 ### 3.5 viz — 生成可视化
 
 ```
-assistlabel viz -c run.yaml [--kind depth,detect,semantic]
+assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N]
 ```
 
 从已有标注产物生成/刷新三个可视化目录（不重新推理，可重复执行）：
@@ -318,7 +320,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 110 passed, 3 skipped (GPU tests optional)
+pytest tests/ -q   # 129 passed, 3 skipped (GPU tests optional)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

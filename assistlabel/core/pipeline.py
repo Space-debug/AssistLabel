@@ -26,7 +26,7 @@ class ManifestLockedError(RuntimeError):
 
 
 class Manifest:
-    def __init__(self, path: str | Path, lock: bool = False):
+    def __init__(self, path: str | Path, lock: bool = False, lock_timeout: float = 0.0):
         self.path = Path(path)
         self.records: dict[str, dict] = {}  # keyed by image path string
         self._last_save = 0.0
@@ -34,38 +34,50 @@ class Manifest:
         # write-pool threads mark() while the main thread save()s
         self._mu = threading.RLock()
         if lock:
-            self._acquire()
+            self._acquire(timeout=lock_timeout)
         self.load()
 
-    def _acquire(self) -> None:
-        """Exclusive non-blocking lock on ``<manifest>.lock``.
+    def _acquire(self, timeout: float = 0.0) -> None:
+        """Exclusive lock on ``<manifest>.lock`` (optionally waiting up to
+        ``timeout`` seconds).
 
         Prevents two concurrent ``run`` processes from silently overwriting
         each other's progress. The lock file is created next to the manifest
         and is harmless to delete once no instance is running.
         """
+        import time as _time
+
         lock_path = self.path.with_name(self.path.name + ".lock")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(lock_path, "a+")
-        try:
-            fh.write("0")
-            fh.flush()
-            fh.seek(0)
-            if os.name == "nt":
-                import msvcrt
+        deadline = _time.monotonic() + max(0.0, float(timeout))
+        while True:
+            fh = open(lock_path, "a+")
+            try:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write("0")
+                    fh.flush()
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
 
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
 
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._lock_fh = fh
-        except OSError as exc:
-            fh.close()
-            raise ManifestLockedError(
-                f"Manifest is locked by another AssistLabel process ({lock_path}). "
-                "Stop it or delete the .lock file if it was left behind by a crash."
-            ) from exc
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock_fh = fh
+                return
+            except OSError as exc:
+                fh.close()
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    raise ManifestLockedError(
+                        f"Manifest is locked by another AssistLabel process ({lock_path}). "
+                        "Stop it, pass --wait-lock <seconds>, or delete the .lock file "
+                        "if it was left behind by a crash."
+                    ) from exc
+                _time.sleep(min(0.5, remaining))
 
     def release(self) -> None:
         if self._lock_fh is None:
