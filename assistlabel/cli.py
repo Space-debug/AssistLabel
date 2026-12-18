@@ -58,7 +58,7 @@ depth:
   # process_res: 504           # DA3 processing resolution (longest edge)
   prefetch: 4                  # decoded images kept ready ahead of the GPU
   write_workers: 2             # PNG/meta write threads overlapping inference
-  png_compression: 3           # 0 fastest / 9 smallest
+  png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
 
 detect:
   model: "{detect_model}"

@@ -108,7 +108,7 @@ depth:
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
   prefetch: 4                    # 解码预取队列深度（GPU 前保持的就绪图像数）
   write_workers: 2               # PNG/元数据写盘线程（与推理重叠）
-  png_compression: 3             # PNG 压缩级别：0 最快 / 9 最小
+  png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
 
 detect:
   model: "sam3"                  # 检测引擎
@@ -306,18 +306,21 @@ assistlabel help models download  # 多级子命令
 | `batch_size` | 4 | 显存允尽量调大（8~16）；OOM 则减半。对吞吐影响最大 |
 | `half` | true | bf16 权重（SAM3 生效；DA3 权重固定 fp32、计算走 bf16 autocast） |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
-| `write_workers` | 2 | NVMe 可 2-4；写入大 16-bit PNG 的收益明显 |
+| `write_workers` | 2 | NVMe/多核可调到 4（PNG 压缩/写盘是 CPU 侧主要开销） |
+| `png_compression` | 1 | 0 最快但文件大 6-7 倍；1 平衡（推荐）；9 很慢 |
 
-其他已在引擎内启用的优化：cuDNN benchmark（固定输入尺寸自动选最快卷积核）、
-TF32（Ampere+ 显卡免费加速）、按处理分辨率精确分桶批处理（避免 DA3 批内中心裁剪
-导致的深度错位）、
-批量推理失败自动降级为逐图（防 OOM 连坐）。
+其他已在引擎内启用的优化：DA3 预处理改用 cv2/torch 直接实现（跳过 PIL/ToTensor
+往返，实测快约 3-5 倍）、绕过 `_add_processed_images` 无用反归一化拷贝、
+深度哨兵中位数改用均匀子采样、`quantize_m_to_uint16` 原地运算；
+cuDNN benchmark、TF32、按处理分辨率精确分桶批处理、批量推理 OOM 自动降级。
+权重已缓存时直接从本地 ModelScope/HF 缓存目录解析，跳过每次 ~10s 的网络校验。
 
 SAM3 检测阶段：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用；
 多个提示词在 decoder 侧合批（`detect.prompt_batch`，默认 4，≥16GB 卡可设 8）；
-可用 `detect.image_batch`（默认 1，≥24GB 卡可试 2-4）把多张图的视觉编码合批，
-失败会自动减半降级。每张图之后只对保留的实例分块做原分辨率插值（不再为全部候选
-生成 int64 全尺寸掩码）。
+可用 `detect.image_batch`（默认 1，≥24GB 卡可试 2-4）把多张图的视觉+解码合批，
+失败会自动减半降级。后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例
+上采样掩码；写盘阶段 bbox 用行列投影（替代 `np.nonzero`）、RLE 直接编码
+bool Fortran 数组、面积从 RLE 计算，单图写盘 CPU 开销约降 8 倍。
 `detect.conf_thres` 调高可进一步减少候选与写盘量。
 
 ---
@@ -360,7 +363,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 153 passed, 4 skipped (GPU tests optional)
+pytest tests/ -q   # 155 passed, 4 skipped (GPU tests optional)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

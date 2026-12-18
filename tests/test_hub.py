@@ -3,6 +3,20 @@ import pytest
 from assistlabel import hub
 
 
+@pytest.fixture(autouse=True)
+def _isolate_hub_cache(tmp_path, monkeypatch):
+    """Keep tests independent from the real ~/.cache model directories."""
+    ms = tmp_path / "ms_cache"
+    hf = tmp_path / "hf_cache"
+    ms.mkdir()
+    hf.mkdir()
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(ms))
+    monkeypatch.setenv("HF_HUB_CACHE", str(hf))
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(hf))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
 def _raise(*a, **k):
     raise RuntimeError("should not be called")
 

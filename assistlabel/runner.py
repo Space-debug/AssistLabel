@@ -259,15 +259,24 @@ def make_depth_writer(cfg: RunConfig):
         # scenes and used to reject the whole image. Judge the typical value
         # (median) instead, and let quantization clip saturated far pixels.
         valid = np.isfinite(depth) & (depth > 0)
-        invalid_ratio = float((~valid).mean())
+        invalid_ratio = 1.0 - float(np.count_nonzero(valid)) / float(max(depth.size, 1))
         if invalid_ratio > 0.95:
             raise ValueError(
                 f"depth map has {invalid_ratio:.0%} invalid pixels (engine/preprocessing misaligned?)"
             )
-        median_m = float(np.median(depth[valid])) if valid.any() else 0.0
+        # Sanity/saturation stats tolerate a uniform subsample (~262k px): a
+        # full np.median on 1080p float32 costs ~17ms per image, subsampling
+        # ~1ms, and the sentinel only needs the typical depth scale.
+        flat = depth.ravel()
+        step = max(1, flat.size // 262144)
+        sample = flat[::step]
+        sv = sample[np.isfinite(sample) & (sample > 0)]
+        median_m = float(np.median(sv)) if sv.size else 0.0
         if median_m > 200.0:
             raise ValueError(f"depth median {median_m:.1f}m exceeds 200m sanity bound")
-        saturated_ratio = float((valid & (depth > 65.5)).sum() / max(int(valid.sum()), 1))
+        saturated_ratio = (
+            float(np.count_nonzero(sv > 65.5) / sv.size) if sv.size else 0.0
+        )
 
         save_depth_png(depth, paths["depth_png"], compression=cfg.depth.png_compression)
         dh, dw = depth.shape[:2]
@@ -687,29 +696,35 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
                 except Exception:  # noqa: BLE001 - missing/corrupt depth must not fail detect
                     pass
 
-        canvas = np.zeros((h, w), dtype=np.uint8)
+        from .io.annotations import rle_area, rle_encode
+
         anns: list[dict] = []
         for det in sorted(dets, key=lambda d: class_ids.get(d.label, 10_000)):
-            if det.mask is None or not det.mask.any():
+            if det.mask is None:
+                continue
+            mask = np.asarray(det.mask)
+            if mask.dtype != np.bool_:
+                mask = mask > 0
+            # bbox from row/col projections is ~10x faster than np.nonzero on
+            # full-resolution masks (which materializes huge int64 arrays)
+            rows = np.flatnonzero(mask.any(axis=1))
+            if rows.size == 0:
                 continue
             cid = class_ids.get(det.label)
             if cid is None:
                 continue
-            canvas[det.mask] = cid
-            ys, xs = np.nonzero(det.mask)
-            bbox = [float(xs.min()), float(ys.min()),
-                    float(xs.max() - xs.min() + 1), float(ys.max() - ys.min() + 1)]
+            cols = np.flatnonzero(mask.any(axis=0))
+            bbox = [float(cols[0]), float(rows[0]),
+                    float(cols[-1] - cols[0] + 1), float(rows[-1] - rows[0] + 1)]
 
             if cfg.detect.seg_format == "rle":
-                from .io.annotations import rle_encode
-
-                segmentation = rle_encode(det.mask)
-                area: float = int(det.mask.sum())
+                segmentation = rle_encode(mask)
+                area: float = rle_area(segmentation)
             else:
                 from .core.geometry import mask_to_coco_segmentation
 
                 segmentation, poly_area = mask_to_coco_segmentation(
-                    det.mask, epsilon_ratio=cfg.detect.polygon_simplify
+                    mask, epsilon_ratio=cfg.detect.polygon_simplify
                 )
                 area = round(poly_area, 1)
 
@@ -728,8 +743,6 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
             if "valid_ratio" in det.extra:
                 ann["depth_valid_ratio"] = det.extra["valid_ratio"]
             anns.append(ann)
-
-        from .io.depth_io import imwrite_safe
 
         return {
             "image": {"file_name": _relative_name(image_path, cfg.dataset.image_dir),

@@ -64,6 +64,67 @@ def has_huggingface_hub() -> bool:
         return False
 
 
+def _latest_cached_snapshot(repo_dir, required: list[str]):
+    """Return the newest snapshot directory containing all ``required`` files."""
+    from pathlib import Path
+
+    repo_dir = Path(repo_dir)
+    snaps_root = repo_dir / "snapshots"
+    candidates = []
+    if snaps_root.is_dir():
+        candidates = [p for p in snaps_root.iterdir() if p.is_dir()]
+    elif repo_dir.is_dir():
+        candidates = [repo_dir]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for snap in candidates:
+        if all((snap / name).is_file() for name in required):
+            return str(snap)
+    return None
+
+
+def _find_cached_files(kind: str, repo_id: str, filenames: list[str]):
+    """Offline lookup in the ModelScope / HuggingFace local caches."""
+    from pathlib import Path
+
+    if not repo_id or not filenames:
+        return None
+    if kind == SOURCE_MODELSCOPE:
+        folder = repo_id.replace("/", "--")
+        bases = []
+        env = os.environ.get("MODELSCOPE_CACHE")
+        if env:
+            base = Path(env)
+            bases.extend([base, base / "models"])
+        home = Path.home() / ".cache" / "modelscope"
+        bases.extend([home, home / "models"])
+        seen = set()
+        for base in bases:
+            if base in seen:
+                continue
+            seen.add(base)
+            hit = _latest_cached_snapshot(base / folder, filenames)
+            if hit:
+                return hit
+        return None
+    # HuggingFace hub cache layout
+    folder = "models--" + repo_id.replace("/", "--")
+    bases = []
+    env_cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+    if env_cache:
+        bases.append(Path(env_cache))
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        bases.append(Path(hf_home) / "hub")
+    bases.append(Path.home() / ".cache" / "huggingface" / "hub")
+    for base in bases:
+        hit = _latest_cached_snapshot(base / folder, filenames)
+        if hit:
+            return hit
+    return None
+
+
 # -- thin download wrappers (isolated for monkeypatching) --------------------
 def _ms_snapshot(repo_id: str) -> str:
     from modelscope import snapshot_download
@@ -120,10 +181,16 @@ def resolve_model_dir(hf_id: str, ms_id: str = "", source: str = SOURCE_AUTO) ->
     for src in _order(source):
         try:
             if src == SOURCE_MODELSCOPE:
+                cached = _find_cached_files(src, ms_id, ["config.json"])
+                if cached:
+                    return cached
                 if not has_modelscope():
                     raise HubError("package 'modelscope' not installed (pip install modelscope)")
                 return _ms_snapshot(ms_id)
             # HuggingFace
+            cached = _find_cached_files(src, hf_id, ["config.json"])
+            if cached:
+                return cached
             if has_huggingface_hub():
                 return _hf_snapshot(hf_id)
             return hf_id  # no huggingface_hub: transformers will try itself
@@ -156,6 +223,11 @@ def resolve_model_dir_files(
     errors: list[str] = []
     for src in _order(source):
         try:
+            # Fast path: all required files already in the local cache (avoids
+            # per-file ModelScope API/SSL checks that cost ~10s per load).
+            cached = _find_cached_files(src, ms_id if src == SOURCE_MODELSCOPE else hf_id, filenames)
+            if cached:
+                return cached
             if src == SOURCE_MODELSCOPE:
                 if not has_modelscope():
                     raise HubError("package 'modelscope' not installed (pip install modelscope)")

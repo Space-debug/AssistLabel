@@ -426,6 +426,42 @@ def test_merge_shards_refuses_active_shard(tmp_path):
         lock.release()
 
 
+def test_rle_area_and_noncontiguous_mask_encode():
+    from assistlabel.io.annotations import rle_area, rle_decode, rle_encode
+
+    mask = np.zeros((40, 60), dtype=bool)
+    mask[5:25, 10:40] = True
+    rle = rle_encode(mask)
+    assert rle_area(rle) == int(mask.sum())
+    assert np.array_equal(rle_decode(rle), mask)
+    # non-contiguous view (sliced) must still encode correctly
+    big = np.zeros((80, 120), dtype=bool)
+    big[10:50, 20:80] = mask
+    view = big[10:50, 20:80]
+    assert not view.flags["C_CONTIGUOUS"]
+    view_rle = rle_encode(view)
+    assert rle_area(view_rle) == int(mask.sum())
+    assert np.array_equal(rle_decode(view_rle), mask)
+
+
+def test_hub_uses_local_modelscope_cache_without_network(tmp_path, monkeypatch):
+    import assistlabel.hub as hub_mod
+
+    cache = tmp_path / "mscache"
+    snap = cache / "models" / "org--model" / "snapshots" / "master"
+    snap.mkdir(parents=True)
+    for name in ("config.json", "model.safetensors"):
+        (snap / name).write_bytes(b"x")
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(cache))
+    monkeypatch.setattr(hub_mod, "_ms_file", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("network call should not happen")
+    ))
+    got = hub_mod.resolve_model_dir_files(
+        "org/model", "", ["config.json", "model.safetensors"], source="modelscope"
+    )
+    assert Path(got) == snap
+
+
 def test_da3_process_res_affects_batch_key():
     from assistlabel.engines.depth_anything3 import DepthAnything3Engine
 

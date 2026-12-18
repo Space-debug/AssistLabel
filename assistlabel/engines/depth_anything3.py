@@ -77,24 +77,93 @@ class DepthAnything3Engine(BaseEngine):
         self._use_inline_preprocess()
 
     def _use_inline_preprocess(self) -> None:
-        """Preprocess batches inline instead of DA3's per-batch 8-thread pool.
+        """Preprocess batches inline instead of DA3's per-batch thread pool,
+        using cv2/torch directly instead of PIL round-trips + ToTensor.
 
-        The pipeline already decodes images on a producer thread; letting DA3
-        spawn a fresh ThreadPool for every batch adds overhead and competes for
-        the GIL. Falls back silently if the upstream API changes.
+        This reproduces DA3's InputProcessor resize/divisibility/normalization
+        math exactly for RGB uint8 numpy images (the pipeline's only input
+        type) and falls back to the upstream processor for anything else.
         """
         try:
             from depth_anything_3.utils.io.input_processor import InputProcessor
         except Exception:  # noqa: BLE001 - optional/private upstream API
             return
 
-        class _InlineInputProcessor(InputProcessor):
-            def __call__(self, *args, **kwargs):
-                kwargs["num_workers"] = 1
-                kwargs["sequential"] = True
-                return super().__call__(*args, **kwargs)
+        class _FastInputProcessor(InputProcessor):
+            def __call__(
+                self, image, extrinsics=None, intrinsics=None,
+                process_res: int = 504,
+                process_res_method: str = "upper_bound_resize",
+                *, num_workers: int = 8, print_progress: bool = False,
+                sequential=None, desc: str | None = "Preprocess",
+            ):
+                supported = (
+                    extrinsics is None
+                    and intrinsics is None
+                    and process_res_method in ("upper_bound_resize", "lower_bound_resize")
+                )
+                is_rgb_u8 = all(
+                    isinstance(im, np.ndarray) and im.ndim == 3 and im.shape[2] == 3
+                    and im.dtype == np.uint8
+                    for im in image
+                )
+                if not (supported and is_rgb_u8 and len(image) > 0):
+                    return super().__call__(
+                        image, extrinsics, intrinsics, process_res,
+                        process_res_method, num_workers=1,
+                        print_progress=False, sequential=True, desc=desc,
+                    )
+                import cv2
+                import torch
 
-        self._model.input_processor = _InlineInputProcessor()
+                def nearest_multiple(x: int, p: int = PATCH_SIZE) -> int:
+                    down = (x // p) * p
+                    up = down + p
+                    return up if abs(up - x) <= abs(x - down) else down
+
+                tensors = []
+                for im in image:
+                    h, w = im.shape[:2]
+                    ref = max(w, h) if process_res_method == "upper_bound_resize" else min(w, h)
+                    arr = im
+                    if ref != process_res:
+                        scale = process_res / float(ref)
+                        nw = max(1, int(round(w * scale)))
+                        nh = max(1, int(round(h * scale)))
+                        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+                        arr = cv2.resize(arr, (nw, nh), interpolation=interp)
+                        h, w = arr.shape[:2]
+                    nw = max(1, nearest_multiple(w))
+                    nh = max(1, nearest_multiple(h))
+                    if nw != w or nh != h:
+                        upscale = (nw > w) or (nh > h)
+                        arr = cv2.resize(
+                            arr, (nw, nh),
+                            interpolation=cv2.INTER_CUBIC if upscale else cv2.INTER_AREA,
+                        )
+                    t = torch.from_numpy(np.ascontiguousarray(arr))
+                    tensors.append(t.permute(2, 0, 1).float().div_(255.0))
+
+                sizes = {tuple(t.shape[1:]) for t in tensors}
+                if len(sizes) > 1:
+                    # mirror InputProcessor._unify_batch_shapes center crop
+                    min_h = min(t.shape[1] for t in tensors)
+                    min_w = min(t.shape[2] for t in tensors)
+                    cropped = []
+                    for t in tensors:
+                        H, W = t.shape[1:]
+                        top = max(0, (H - min_h) // 2)
+                        left = max(0, (W - min_w) // 2)
+                        cropped.append(t[:, top:top + min_h, left:left + min_w])
+                    tensors = cropped
+
+                batch = torch.stack(tensors)
+                mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
+                std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
+                batch = (batch - mean) / std
+                return batch, None, None
+
+        self._model.input_processor = _FastInputProcessor()
 
     @property
     def process_res(self) -> int:
@@ -127,9 +196,37 @@ class DepthAnything3Engine(BaseEngine):
         """True batched inference: DA3's native API accepts an image list."""
         if self._model is None:
             raise EngineError(f"{self.name}: call load() before infer()")
-        prediction = self._model.inference(
-            list(images_rgb), process_res=self.process_res
+        if not images_rgb:
+            return []
+        model = self._model
+        # Call the inference steps directly to skip DA3's export/colmap checks
+        # and the unused _add_processed_images denormalization copy (~25-75ms/img).
+        needed = (
+            "input_processor", "_prepare_model_inputs", "_normalize_extrinsics",
+            "_convert_to_prediction", "_align_to_input_extrinsics_intrinsics",
+            "forward",
         )
+        if all(hasattr(model, name) for name in needed):
+            imgs_cpu, extrinsics, intrinsics = model.input_processor(
+                list(images_rgb), None, None, self.process_res, "upper_bound_resize"
+            )
+            imgs, ex_t, in_t = model._prepare_model_inputs(
+                imgs_cpu, extrinsics, intrinsics
+            )
+            ex_t_norm = model._normalize_extrinsics(
+                ex_t.clone() if ex_t is not None else None
+            )
+            raw = model.forward(
+                imgs, ex_t_norm, in_t, [], False, False, "saddle_balanced"
+            )
+            prediction = model._convert_to_prediction(raw)
+            prediction = model._align_to_input_extrinsics_intrinsics(
+                extrinsics, intrinsics, prediction, True
+            )
+        else:
+            prediction = model.inference(
+                list(images_rgb), process_res=self.process_res
+            )
         outs: list[dict] = []
         for im, depth in zip(images_rgb, prediction.depth):
             d = np.asarray(depth, dtype=np.float32)

@@ -54,7 +54,10 @@ class DepthCfg(BaseModel):
     )
     prefetch: int = Field(default=4, ge=1, description="Decoded images kept ahead of the GPU")
     write_workers: int = Field(default=2, ge=1, description="Threads writing PNGs while GPU infers")
-    png_compression: int = Field(default=3, ge=0, le=9, description="PNG compression (0 fastest, 9 smallest)")
+    png_compression: int = Field(
+        default=1, ge=0, le=9,
+        description="PNG compression (0 fastest/largest, 1 balanced default, 9 smallest/slowest)",
+    )
 
 
 class DetectClassSpec(BaseModel):

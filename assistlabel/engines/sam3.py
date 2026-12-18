@@ -465,15 +465,13 @@ class Sam3Engine(BaseEngine):
         max_objects: int,
         nms_iou: float,
     ) -> list[list[Detection]]:
-        """Raw SAM3 outputs -> detections, without materializing full-resolution
-        masks for every candidate.
+        """Raw SAM3 outputs -> detections with minimal CPU/GPU synchronization.
 
-        ``processor.post_process_instance_segmentation`` upsamples *all*
-        above-threshold queries to the original image and casts them to int64
-        (16.6 MB per 1080p mask). We instead threshold + NMS in normalized box
-        space, keep at most ``max_objects``, and upsample only those survivors
-        one at a time as bool. Peak memory drops by an order of magnitude while
-        boxes/scores/masks stay numerically equivalent.
+        Unlike ``processor.post_process_instance_segmentation`` this never
+        materializes full-resolution masks for every candidate: scores/boxes
+        are copied to host once per decoder batch, threshold + NMS run in
+        numpy, and only surviving query masks are gathered/upscaled on GPU in
+        small chunks (grouped by target size).
         """
         torch = self._torch
         scores_all = outputs.pred_logits.sigmoid()
@@ -482,44 +480,63 @@ class Sam3Engine(BaseEngine):
         boxes_all = outputs.pred_boxes
         masks_all = outputs.pred_masks
 
-        results: list[list[Detection]] = []
+        # One batch-wide sync for scores/boxes instead of several per prompt.
+        scores_cpu = scores_all.detach().float().cpu().numpy()
+        boxes_cpu = boxes_all.detach().float().cpu().numpy()
+
+        results: list[list[Detection]] = [[] for _ in target_sizes]
+        # (target_h, target_w) -> [(batch_idx, pos_in_prompt, query_idx)]
+        groups: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
+
         for idx, (h, w) in enumerate(target_sizes):
-            scores = scores_all[idx]
-            keep = scores > conf_thres
-            if not bool(keep.any()):
-                results.append([])
+            scores_np = scores_cpu[idx]
+            kept_idx = np.flatnonzero(scores_np > conf_thres)
+            if kept_idx.size == 0:
                 continue
+            scale = np.array([float(w), float(h), float(w), float(h)], dtype=np.float32)
+            boxes = boxes_cpu[idx][kept_idx] * scale
+            kept_scores = scores_np[kept_idx]
+            order = nms_boxes(
+                boxes.astype(np.float64), kept_scores, iou_thres=nms_iou
+            )[:max_objects]
+            if not order:
+                continue
+            order_arr = np.asarray(order, dtype=np.int64)
+            sel_queries = kept_idx[order_arr]
+            dets: list[Detection] = []
+            for pos, (query, box, score) in enumerate(
+                zip(sel_queries, boxes[order_arr], kept_scores[order_arr])
+            ):
+                dets.append(Detection(
+                    label=None,  # filled by the caller
+                    score=float(score),
+                    box=tuple(float(v) for v in box),
+                    mask=None,
+                ))
+                if masks_all is not None:
+                    groups.setdefault((h, w), []).append((idx, pos, int(query)))
+            results[idx] = dets
 
-            kept = torch.nonzero(keep, as_tuple=False).flatten()
-            scale = torch.tensor([w, h, w, h], device=boxes_all.device, dtype=boxes_all.dtype)
-            boxes = (boxes_all[idx][kept] * scale).detach().float().cpu().numpy()
-            scores_np = scores[kept].detach().float().cpu().numpy()
-            order = nms_boxes(boxes.astype(np.float64), scores_np, iou_thres=nms_iou)[:max_objects]
-
-            # Materialize survivors in small chunks: one device->host sync per
-            # chunk instead of one per mask (each .cpu() drains the stream).
-            masks_np: dict[int, np.ndarray] = {}
-            if masks_all is not None:
-                for start in range(0, len(order), MASK_CHUNK):
-                    chunk = order[start:start + MASK_CHUNK]
-                    logits = torch.stack([masks_all[idx][kept[p]] for p in chunk]).float()
+        if masks_all is not None and groups:
+            for (h, w), entries in groups.items():
+                for start in range(0, len(entries), MASK_CHUNK):
+                    chunk = entries[start:start + MASK_CHUNK]
+                    b_idx = torch.tensor(
+                        [e[0] for e in chunk], dtype=torch.long,
+                        device=masks_all.device,
+                    )
+                    q_idx = torch.tensor(
+                        [e[2] for e in chunk], dtype=torch.long,
+                        device=masks_all.device,
+                    )
+                    logits = masks_all[b_idx, q_idx].float()
                     # sigmoid *before* upsampling: interpolating logits and
                     # thresholding at 0 would shrink every mask at the boundary
                     probs = torch.sigmoid(logits)[:, None]
                     ups = torch.nn.functional.interpolate(
                         probs, size=(h, w), mode="bilinear", align_corners=False,
                     )[:, 0]
-                    for pos, mask in zip(chunk, (ups > 0.5).cpu().numpy()):
-                        masks_np[pos] = mask
-
-            detections: list[Detection] = [
-                Detection(
-                    label=None,  # filled by the caller
-                    score=float(scores_np[pos]),
-                    box=tuple(float(v) for v in boxes[pos]),
-                    mask=masks_np.get(pos),
-                )
-                for pos in order
-            ]
-            results.append(detections)
+                    masks_np = (ups > 0.5).cpu().numpy()
+                    for (idx, pos, _query), mask in zip(chunk, masks_np):
+                        results[idx][pos].mask = mask
         return results
