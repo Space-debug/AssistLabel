@@ -1178,3 +1178,40 @@ def test_legacy_detect_records_without_new_hashes_stay_compatible(tmp_path):
     m.save()
     report = runner_mod.run_pipeline(cfg, ["detect"], resume=True)
     assert report.failed == 0 and report.skipped == 2 and report.processed == 0
+
+
+def test_coco_unsafe_filenames_rejected(tmp_path):
+    from assistlabel.io.annotations import export_labelme, export_ultralytics
+    from assistlabel.io.dataset import resolve_image_path
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    outside = tmp_path / "outside.png"
+    cv2.imwrite(str(outside), np.zeros((10, 10, 3), np.uint8))
+    cv2.imwrite(str(raw / "ok.png"), np.zeros((10, 10, 3), np.uint8))
+
+    assert resolve_image_path(raw, "ok.png") == raw / "ok.png"
+    assert resolve_image_path(raw, "../outside.png") is None
+    assert resolve_image_path(raw, str(outside)) is None
+    link = raw / "escape.png"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        link = None
+    if link is not None:
+        assert resolve_image_path(raw, "escape.png") is None
+
+    coco = coco_empty_store(["car"])
+    iid = coco_upsert_image(coco, "ok.png", 10, 10)
+    coco_upsert_image(coco, "../outside.png", 10, 10)
+    coco["annotations"].append({
+        "id": 1, "image_id": iid, "category_id": 1, "segmentation": [],
+        "bbox": [1, 1, 2, 2], "area": 4, "iscrowd": 0, "score": 0.9,
+    })
+    coco_path = tmp_path / "annotations.json"
+    coco_path.write_text(json.dumps(coco), encoding="utf-8")
+
+    stats = export_ultralytics(coco_path, tmp_path / "ultra", image_dir=raw, split=1.0)
+    assert stats == {"train": 1, "val": 0}
+    lm = export_labelme(coco_path, tmp_path / "lm", image_dir=raw)
+    assert lm["images"] == 1

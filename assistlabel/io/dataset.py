@@ -121,6 +121,29 @@ def output_stem(image_path: str | Path, image_dir: str | Path | None = None) -> 
     return stem
 
 
+def resolve_image_path(image_dir: str | Path, file_name: str | Path) -> Path | None:
+    """Resolve a COCO ``file_name`` safely inside ``image_dir``.
+
+    Returns ``None`` for absolute paths, broken links, or any path (including
+    symlinks) that resolves outside ``image_dir``. Legitimate relative paths
+    with subdirectories are returned as ``image_dir / file_name`` without
+    changing the original spelling.
+    """
+    name = str(file_name)
+    if not name or "\x00" in name:
+        return None
+    rel = Path(name)
+    if rel.is_absolute():
+        return None
+    root = Path(image_dir)
+    candidate = root / rel
+    try:
+        candidate.resolve().relative_to(root.resolve())
+    except (ValueError, OSError):
+        return None
+    return candidate
+
+
 def relative_image_name(image_path: str | Path, image_dir: str | Path | None = None) -> str:
     """Portable COCO ``file_name``: relative to image_dir, forward slashes."""
     if image_dir is not None:

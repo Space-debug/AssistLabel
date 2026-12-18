@@ -25,7 +25,7 @@ import numpy as np
 
 from ..core.engine import Detection
 from ..core.geometry import mask_to_polygons, mask_to_ultralytics_polygons
-from .dataset import atomic_write, output_stem
+from .dataset import atomic_write, output_stem, resolve_image_path
 
 LABELME_VERSION = "5.4.1"
 
@@ -465,7 +465,9 @@ def export_labelme(
         if not name:
             continue
         h, w = int(im.get("height", 0)), int(im.get("width", 0))
-        src = image_dir / name
+        src = resolve_image_path(image_dir, name)
+        if src is None:
+            continue
         shapes: list[dict] = []
         for ann in anns_by_img.get(im["id"], []):
             label = cats.get(ann.get("category_id"), "?")
@@ -585,8 +587,8 @@ def export_ultralytics(
     image_dir = Path(image_dir)
     yolo_id = {cid: i for i, cid in enumerate(sorted(cats))}  # 0-based
     for im in coco.get("images", []):
-        src_img = image_dir / im["file_name"]
-        if not src_img.exists():
+        src_img = resolve_image_path(image_dir, im.get("file_name", ""))
+        if src_img is None or not src_img.exists():
             continue  # never emit label sidecars for missing source images
         bucket = "train" if rng.random() < split else "val"
         w, h = float(im.get("width", 0)), float(im.get("height", 0))

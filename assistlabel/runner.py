@@ -69,6 +69,7 @@ from .io.dataset import (
     out_paths,
     output_stem,
     relative_image_name,
+    resolve_image_path,
     scan_images,
 )
 from .io.depth_io import (
@@ -621,7 +622,9 @@ def build_viz(
                     if 0 <= cid < len(palette):
                         canvas[mask] = cid
                 color = palette[np.clip(canvas, 0, len(palette) - 1)]
-                src = image_dir / im["file_name"]
+                src = resolve_image_path(image_dir, im.get("file_name", ""))
+                if src is None:
+                    return False, f"semantic viz skipped {im.get('file_name')}: unsafe path"
                 stem = output_stem(src, image_dir)
                 _write_image_jpg(sem_viz_dir / (stem + ".jpg"), color)
                 return True, None
@@ -643,7 +646,9 @@ def build_viz(
         detect_viz_dir.mkdir(parents=True, exist_ok=True)
 
         def one_detect(im: dict[str, Any]) -> tuple[bool, str | None]:
-            src = image_dir / im["file_name"]
+            src = resolve_image_path(image_dir, im.get("file_name", ""))
+            if src is None:
+                return False, f"detect: unsafe source path {im.get('file_name')}, skipped"
             if not src.exists():
                 return False, f"detect: source image missing {im['file_name']}, skipped"
             try:
