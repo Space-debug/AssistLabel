@@ -79,6 +79,23 @@ detect:
 """
 
 
+def _parse_task_list(tasks: str | None, default: list[str]) -> list[str]:
+    """Parse/validate CLI --tasks against the supported task names."""
+    if not tasks:
+        return list(default)
+    out = [t.strip() for t in tasks.split(",") if t.strip()]
+    if not out:
+        err_console.print("--tasks must not be empty (valid: depth, detect)")
+        raise typer.Exit(code=2)
+    bad = [t for t in out if t not in ("depth", "detect")]
+    if bad:
+        err_console.print(
+            f"Unknown task(s): {', '.join(bad)} (valid: depth, detect)"
+        )
+        raise typer.Exit(code=2)
+    return out
+
+
 def _load_cfg(config: Path):
     from .core.config import load_run_config
 
@@ -196,7 +213,7 @@ def run(
         )
         raise typer.Exit(code=2)
     cfg = _load_cfg(config)
-    task_list = [t.strip() for t in tasks.split(",")] if tasks else cfg.tasks
+    task_list = _parse_task_list(tasks, cfg.tasks)
     redo = []
     if redo_detect:
         redo.append("detect")
@@ -266,7 +283,7 @@ def run_batch(
         for cfg_path in configs:
             try:
                 cfg = _load_cfg(cfg_path)
-                task_list = [t.strip() for t in tasks.split(",")] if tasks else cfg.tasks
+                task_list = _parse_task_list(tasks, cfg.tasks)
                 console.print(f"[bold]Config:[/] {cfg_path}")
                 report = run_pipeline(
                     cfg, task_list, resume=resume, limit=limit,
@@ -338,7 +355,7 @@ def status(
         exclude_dir=cfg.dataset.out_dir,
     )
     manifest = Manifest(out_paths(cfg.dataset.out_dir, "x")["manifest"])
-    task_list = [t.strip() for t in tasks.split(",")] if tasks else cfg.tasks
+    task_list = _parse_task_list(tasks, cfg.tasks)
     current = {str(im) for im in images}
 
     shard_dirs = _unmerged_shard_dirs(cfg)
@@ -435,7 +452,14 @@ def export(
 
     coco_json = Path(cfg.dataset.out_dir) / "annotations.json"
     if not coco_json.exists():
-        err_console.print(f"{coco_json} not found - run the detect task first")
+        shard_dirs = _unmerged_shard_dirs(cfg)
+        if shard_dirs:
+            err_console.print(
+                f"{coco_json} not found; {len(shard_dirs)} unmerged shard(s) exist - "
+                f"run 'assistlabel merge-shards -c {config}' first"
+            )
+        else:
+            err_console.print(f"{coco_json} not found - run the detect task first")
         raise typer.Exit(code=1)
 
     out_dir = Path(cfg.dataset.out_dir) / "ultralytics"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "assistlabel"
-version = "1.1.0"
+version = "1.2.0"
 description = "Batch auto-labeling pipeline: Depth Anything depth ground truth + SAM3 detection/segmentation"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -22,7 +22,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-depth = ["torch>=2.3", "transformers>=4.45"]
+depth = ["torch>=2.7", "transformers>=5"]
+detect = ["torch>=2.7", "transformers>=5"]
 ms = ["modelscope>=1.18"]
 dev = ["pytest>=8.0"]
 

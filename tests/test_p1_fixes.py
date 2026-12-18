@@ -379,6 +379,27 @@ def test_cli_run_batch_multiple_configs(tmp_path):
         assert len(coco["images"]) == 1
 
 
+def test_cli_tasks_validation(tmp_path):
+    cfg, cfg_path = _viz_project(tmp_path)
+    res = CliRunner().invoke(app, ["run", "-c", str(cfg_path), "--tasks", "depth,bogus"])
+    assert res.exit_code == 2
+    assert "Unknown task" in res.output
+
+
+def test_verify_catches_depth_dimension_mismatch(tmp_path):
+    from assistlabel.verify import verify_outputs
+
+    cfg, _ = _viz_project(tmp_path)
+    runner_mod.run_pipeline(cfg, ["depth"], resume=False)
+    images = scan_images(cfg.dataset.image_dir)
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    rec = manifest.get(str(images[0]))
+    rec["tasks"]["depth"]["depth_width"] = 999
+    manifest.save()
+    issues = verify_outputs(cfg)
+    assert any(i.kind == "mismatch" and i.task == "depth" for i in issues)
+
+
 def test_manifest_records_seconds_and_status_shows_avg(tmp_path):
     cfg, cfg_path = _viz_project(tmp_path)
     runner_mod.run_pipeline(cfg, ["depth", "detect"], resume=False)

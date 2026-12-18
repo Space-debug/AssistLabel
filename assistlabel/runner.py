@@ -261,10 +261,13 @@ def make_depth_writer(cfg: RunConfig):
         saturated_ratio = float((valid & (depth > 65.5)).sum() / max(int(valid.sum()), 1))
 
         save_depth_png(depth, paths["depth_png"], compression=cfg.depth.png_compression)
+        dh, dw = depth.shape[:2]
         return {
             "source_image_hash": file_hash(image_path),
             "model": cfg.depth.model,
             "depth_saturated_ratio": round(saturated_ratio, 6),
+            "depth_width": int(dw),
+            "depth_height": int(dh),
         }
 
     return write

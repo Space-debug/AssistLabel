@@ -61,8 +61,19 @@ def _verify_depth(cfg: RunConfig, key: str, rec: dict) -> list[Issue]:
         issues.append(Issue(key, "depth", "corrupt", f"{png.name} is not readable"))
     elif raw.dtype != np.uint16:
         issues.append(Issue(key, "depth", "corrupt", f"expected uint16, got {raw.dtype}"))
-    elif not (raw > 0).any():
-        issues.append(Issue(key, "depth", "empty", "all pixels invalid (0)"))
+    else:
+        if not (raw > 0).any():
+            issues.append(Issue(key, "depth", "empty", "all pixels invalid (0)"))
+        depth_entry = rec.get("tasks", {}).get("depth", {})
+        stored_h = depth_entry.get("depth_height")
+        stored_w = depth_entry.get("depth_width")
+        if isinstance(stored_h, int) and isinstance(stored_w, int):
+            h, w = raw.shape[:2]
+            if (w, h) != (stored_w, stored_h):
+                issues.append(Issue(
+                    key, "depth", "mismatch",
+                    f"depth PNG is {w}x{h}, expected {stored_w}x{stored_h}",
+                ))
     # P2-3: source image content changed after labeling -> annotations stale
     stored_hash = rec.get("tasks", {}).get("depth", {}).get("source_image_hash")
     source = Path(key)
