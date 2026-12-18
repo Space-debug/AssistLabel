@@ -942,6 +942,54 @@ def test_manifest_lock_wait_retries_until_released(tmp_path):
     m3.release()
 
 
+def test_detect_oom_retries_with_halved_prompt_batch(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    cv2.imwrite(str(raw / "img.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["detect"],
+        "detect": {
+            "model": "mock-detect", "device": "cpu",
+            "classes": {"car": "car"},
+        },
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+
+    class _RetryEngine:
+        def __init__(self):
+            self.params = {"prompt_batch": 8}
+            self.calls = []
+
+        def validate_prompts(self, prompts):
+            pass
+
+        def infer(self, image_rgb, prompts=None, **kwargs):
+            self.calls.append(self.params["prompt_batch"])
+            if len(self.calls) == 1:
+                raise RuntimeError("CUDA out of memory")
+            h, w = image_rgb.shape[:2]
+            mask = np.zeros((h, w), bool)
+            mask[2:6, 2:6] = True
+            return [Detection(label=prompts[0], score=0.9, box=(2, 2, 6, 6), mask=mask)]
+
+    images = scan_images(raw)
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=1)
+    engine = _RetryEngine()
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("detect", total=1)
+        _run_detect_phase(
+            cfg, engine, images, manifest, report, progress, pid,
+            ontology_hash="h", coco_path=cfg.dataset.out_dir / "annotations.json",
+        )
+    assert engine.calls == [8, 4]
+    assert engine.params["prompt_batch"] == 4
+    assert report.processed == 1 and report.failed == 0
+
+
 def test_detect_image_batch_failure_falls_back_per_image(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()

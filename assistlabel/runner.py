@@ -984,8 +984,10 @@ def _run_detect_phase(
             # every subsequent image pays the same failing batched decode first.
             params = getattr(engine, "params", None)
             cur_batch = params.get("prompt_batch") if isinstance(params, dict) else None
+            retried_batch = None
             if isinstance(cur_batch, int) and cur_batch > 1:
-                params["prompt_batch"] = max(1, cur_batch // 2)
+                retried_batch = max(1, cur_batch // 2)
+                params["prompt_batch"] = retried_batch
             if not fallback_warned:
                 fallback_warned = True
                 shown_batch = (
@@ -993,9 +995,21 @@ def _run_detect_phase(
                 )
                 console.print(
                     f"[yellow]detect: batched decode failed ({exc}); "
-                    f"retrying with prompt_batch={shown_batch} "
-                    f"/ per-prompt fallback[/]"
+                    f"halving prompt_batch to {shown_batch} and retrying "
+                    f"(per-prompt fallback if needed)[/]"
                 )
+            if retried_batch is not None:
+                try:
+                    dets = engine.infer(
+                        rgb, prompts=prompt_texts,
+                        conf_thres=conf_floor,
+                        max_objects_per_prompt=cfg.detect.max_objects_per_prompt,
+                        nms_iou=cfg.detect.nms_iou,
+                    )
+                    return dets, None
+                except Exception as exc_retry:  # noqa: BLE001
+                    if _is_fatal_cuda_error(exc_retry):
+                        raise
             if hasattr(engine, "infer_fallback"):
                 # shares one vision encoding across all per-prompt retries
                 dets, errors = engine.infer_fallback(

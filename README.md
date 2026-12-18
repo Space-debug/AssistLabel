@@ -318,10 +318,15 @@ cuDNN benchmark、TF32、按处理分辨率精确分桶批处理、批量推理 
 SAM3 检测阶段：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用；
 多个提示词在 decoder 侧合批（`detect.prompt_batch`，默认 4，≥16GB 卡可设 8）；
 可用 `detect.image_batch`（默认 1，≥24GB 卡可试 2-4）把多张图的视觉+解码合批，
-失败会自动减半降级。后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例
-上采样掩码；写盘阶段 bbox 用行列投影（替代 `np.nonzero`）、RLE 直接编码
-bool Fortran 数组、面积从 RLE 计算，单图写盘 CPU 开销约降 8 倍。
-`detect.conf_thres` 调高可进一步减少候选与写盘量。
+内部按 decoder batch ≤16 自动分组（跨图合批显存增长快，4 图×8 提示约 22GB，
+分组后峰值约 14GB）；解码失败会先减半 `prompt_batch` 重试，再降级逐提示词。
+后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例上采样掩码；写盘阶段
+bbox 用行列投影（替代 `np.nonzero`）、RLE 直接编码 bool Fortran 数组、面积从
+RLE 计算，单图写盘 CPU 开销约降 8 倍。`detect.conf_thres` 调高可进一步减少
+候选与写盘量。
+
+> 注：`detect.half: true`（bf16 权重）可省约 1.7GB 显存，速度与 fp32 权重接近，
+> 但会带来轻微分数差异（约 0.01~0.03），需要严格复现时保持 `false`。
 
 ---
 
@@ -363,7 +368,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 155 passed, 4 skipped (GPU tests optional)
+pytest tests/ -q   # 156 passed, 4 skipped (GPU tests optional)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

@@ -20,6 +20,10 @@ from ..core.engine import BaseEngine, Detection, EngineError, weight_dtype
 from ..core.geometry import nms_boxes
 
 MASK_CHUNK = 8  # survivors upsampled/transferred per batch (bounds GPU peak)
+# Upper bound for combined decoder batch (images * prompts). Cross-image
+# prompt batching memory grows quickly (4 images x 8 prompts ~22GB peak);
+# groups larger than this are split into multiple decoder forwards.
+MAX_DECODE_BATCH = 16
 
 INSTALL_HINT = (
     "sam3 engine needs transformers>=5 with SAM3 support"
@@ -243,32 +247,43 @@ class Sam3Engine(BaseEngine):
                         )
                         self._extend_labeled(out[idx], chunk, dets_per_prompt)
                     continue
-                # Batch this prompt chunk across all images in one decoder
-                # forward (image-major batch layout: each image repeated for
+                # Batch this prompt chunk across images in groups bounded by
+                # MAX_DECODE_BATCH (image-major layout: each image repeated for
                 # every prompt in the chunk).
-                n_img = len(images_rgb)
                 m_prompt = len(chunk)
-                combined_vision = self._concat_vision(
-                    [self._repeat_vision(v, m_prompt) for v in slices]
+                decode_batch = max(
+                    1, int(self.params.get("decode_batch", MAX_DECODE_BATCH) or MAX_DECODE_BATCH)
                 )
-                pooled = text_embeds.pooler_output.repeat(
-                    (n_img,) + (1,) * (text_embeds.pooler_output.dim() - 1)
-                )
-                mask_rep = text_mask.repeat((n_img,) + (1,) * (text_mask.dim() - 1))
-                with torch.no_grad():
-                    outputs = self._model(
-                        vision_embeds=combined_vision,
-                        text_embeds=types.SimpleNamespace(pooler_output=pooled),
-                        attention_mask=mask_rep,
+                max_images = max(1, decode_batch // m_prompt)
+                n_img = len(images_rgb)
+                for g_start in range(0, n_img, max_images):
+                    group = list(range(g_start, min(g_start + max_images, n_img)))
+                    n_group = len(group)
+                    combined_vision = self._concat_vision(
+                        [self._repeat_vision(slices[idx], m_prompt) for idx in group]
                     )
-                target_sizes = [t for t in targets for _ in range(m_prompt)]
-                dets_flat = self._postprocess(
-                    outputs, target_sizes, conf_thres,
-                    max_objects_per_prompt, nms_iou,
-                )
-                for idx in range(n_img):
-                    sl = dets_flat[idx * m_prompt:(idx + 1) * m_prompt]
-                    self._extend_labeled(out[idx], chunk, sl)
+                    pooled = text_embeds.pooler_output.repeat(
+                        (n_group,) + (1,) * (text_embeds.pooler_output.dim() - 1)
+                    )
+                    mask_rep = text_mask.repeat(
+                        (n_group,) + (1,) * (text_mask.dim() - 1)
+                    )
+                    with torch.no_grad():
+                        outputs = self._model(
+                            vision_embeds=combined_vision,
+                            text_embeds=types.SimpleNamespace(pooler_output=pooled),
+                            attention_mask=mask_rep,
+                        )
+                    target_sizes = [
+                        targets[idx] for idx in group for _ in range(m_prompt)
+                    ]
+                    dets_flat = self._postprocess(
+                        outputs, target_sizes, conf_thres,
+                        max_objects_per_prompt, nms_iou,
+                    )
+                    for pos, idx in enumerate(group):
+                        sl = dets_flat[pos * m_prompt:(pos + 1) * m_prompt]
+                        self._extend_labeled(out[idx], chunk, sl)
         return out
 
     @staticmethod
