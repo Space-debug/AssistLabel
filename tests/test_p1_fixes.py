@@ -1060,3 +1060,121 @@ def test_detect_image_batch_failure_falls_back_per_image(tmp_path):
         )
     assert engine.single_calls == 2
     assert report.processed == 2 and report.failed == 0
+
+
+# -- regression tests for robustness/performance refactors -----------------
+def test_manifest_load_warns_on_corrupt_middle_line(tmp_path):
+    p = tmp_path / "manifest.jsonl"
+    p.write_text(
+        '{"image": "a.png", "tasks": {}}\n'
+        "{not json\n"
+        '{"image": "b.png", "tasks": {}}\n',
+        encoding="utf-8",
+    )
+    with pytest.warns(RuntimeWarning, match="corrupted manifest line"):
+        m = Manifest(p)
+    assert set(m.records) == {"a.png", "b.png"}
+
+
+def test_manifest_load_tolerates_torn_tail_silently(tmp_path, recwarn):
+    p = tmp_path / "manifest.jsonl"
+    p.write_text(
+        '{"image": "a.png", "tasks": {}}\n'
+        '{"image": "b.png", "tasks": {',
+        encoding="utf-8",
+    )
+    m = Manifest(p)
+    assert set(m.records) == {"a.png"}
+    assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
+
+
+def test_run_pipeline_releases_lock_when_final_save_fails(tmp_path, monkeypatch):
+    cfg, _ = _viz_project(tmp_path)
+    cfg.tasks = ["depth"]
+
+    def _boom(self):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runner_mod.Manifest, "save", _boom)
+    with pytest.raises(OSError, match="disk full"):
+        runner_mod.run_pipeline(cfg, ["depth"], resume=False)
+
+    manifest_path = out_paths(cfg.dataset.out_dir, "x")["manifest"]
+    m = Manifest(manifest_path, lock=True)  # must not raise ManifestLockedError
+    m.release()
+
+
+def test_detect_cleanup_failure_does_not_mask_fatal_error(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    cv2.imwrite(str(raw / "img.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["detect"],
+        "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+
+    class _FatalDetect:
+        params = {}
+
+        def validate_prompts(self, prompts):
+            pass
+
+        def infer(self, image_rgb, prompts=None, **kwargs):
+            raise RuntimeError("CUDA error: device-side assert triggered")
+
+    def _persist_boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runner_mod, "coco_write_from_fragments", _persist_boom)
+    images = scan_images(raw)
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=1)
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("detect", total=1)
+        with pytest.raises(RuntimeError, match="device-side assert"):
+            _run_detect_phase(
+                cfg, _FatalDetect(), images, manifest, report, progress, pid,
+                ontology_hash="h", coco_path=cfg.dataset.out_dir / "annotations.json",
+            )
+
+
+def test_phase_failure_count_is_local_to_phase(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    cfg.tasks = ["depth"]
+    images = scan_images(cfg.dataset.image_dir)
+
+    class _OneBadDepth(MockDepthEngine):
+        def infer_batch(self, images, **params):
+            outs = super().infer_batch(images)
+            outs[0] = {"depth_m": np.zeros_like(outs[0]["depth_m"])}
+            return outs
+
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=len(images), failed=7)  # failures from an earlier task
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("depth", total=len(images))
+        phase_failed = _run_depth_phase(
+            cfg, _OneBadDepth(), images, manifest, report, progress, pid
+        )
+    assert phase_failed == 1
+    assert report.failed == 8
+    assert report.processed == 1
+
+
+def test_legacy_detect_records_without_new_hashes_stay_compatible(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    assert runner_mod.run_pipeline(cfg, ["detect"], resume=False).failed == 0
+    manifest_path = out_paths(cfg.dataset.out_dir, "x")["manifest"]
+    m = Manifest(manifest_path)
+    for rec in m.records.values():
+        entry = rec.get("tasks", {}).get("detect", {})
+        entry.pop("ontology_order_hash", None)
+        entry.pop("detect_geometry_hash", None)
+    m.save()
+    report = runner_mod.run_pipeline(cfg, ["detect"], resume=True)
+    assert report.failed == 0 and report.skipped == 2 and report.processed == 0
