@@ -1,4 +1,4 @@
-# AssistLabel 依赖清单（Python 3.12，GPU 推理环境）
+# AssistLabel 依赖清单（推荐 Python 3.12，GPU 推理环境；包本身支持 >=3.10）
 #
 # 推荐安装顺序（RTX 5090 等 Blackwell 显卡必须用 cu128 的 torch）：
 #   1) pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
@@ -7,6 +7,7 @@
 #   4) pip install --no-deps "depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3"
 #      （DA3 深度引擎，官方包未上 PyPI；--no-deps 避免拉入全量重依赖，运行依赖见下方 DA3 段）
 #
+# 与 pyproject.toml 的分组对应：核心依赖 + [depth/detect] + [ms] + [da3] + [dev]。
 # 本文件刻意不含 torch：必须用第 1 步的 cu128 专用源安装，
 # 直接从 PyPI 装到的是 CPU 版，GPU 不可用。
 

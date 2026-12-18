@@ -30,6 +30,10 @@ assistlabel models download sam3           # SAM3 ~3.4GB（默认检测引擎）
 assistlabel models download da3-metric-L   # DA3 米制深度 ~1.3GB（默认深度引擎）
 ```
 
+> 依赖约束以 `pyproject.toml` 为单一事实源：`depth` / `detect` / `da3` / `ms` / `dev`
+> extras 与 `requirements.txt` 保持同一组分组。也可以按需安装
+> `pip install -e ".[depth,detect,da3]"`（torch 仍需先用上面的 cu128 源安装）。
+
 ### 1.1 权重下载
 
 权重默认从 **ModelScope**（国内直连）自动下载，HuggingFace 兜底，无需手动干预。
