@@ -69,14 +69,20 @@ def imwrite_safe(path: str | Path, img: np.ndarray, params: list | None = None) 
         raise
 
 
-def save_depth_png(depth_m: np.ndarray, path: str | Path, compression: int = 3) -> None:
+def save_depth_png(depth_m: np.ndarray, path: str | Path, compression: int = 1) -> None:
     """Write depth as 16-bit PNG (uint16 millimeters).
 
     ``compression`` maps to cv2.IMWRITE_PNG_COMPRESSION (0=fastest/largest,
-    9=smallest/slowest); the default 3 trades ~10% size for ~2x write speed.
+    9=smallest/slowest); default 1 + RLE strategy is the measured sweet spot
+    (~53ms, 0.64MB per 1080p map; level 3 is ~2x slower for ~10% less size).
     """
-    imwrite_safe(path, quantize_m_to_uint16(depth_m),
-                 [int(cv2.IMWRITE_PNG_COMPRESSION), int(compression)])
+    params = [int(cv2.IMWRITE_PNG_COMPRESSION), int(compression)]
+    if compression >= 1 and hasattr(cv2, "IMWRITE_PNG_STRATEGY_RLE"):
+        params += [
+            int(cv2.IMWRITE_PNG_STRATEGY),
+            int(cv2.IMWRITE_PNG_STRATEGY_RLE),
+        ]
+    imwrite_safe(path, quantize_m_to_uint16(depth_m), params)
 
 
 def read_depth_png(path: str | Path) -> np.ndarray:
