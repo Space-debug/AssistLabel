@@ -618,6 +618,7 @@ def validate(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     report_path: Path = typer.Option(None, "--report", help="HTML report output path."),
     sample: int = typer.Option(50, "--sample", help="Size of the stratified review list (0 disables)."),
+    seed: int = typer.Option(0, "--seed", help="Random seed for within-stratum review sampling."),
 ):
     """QA statistics, HTML report, and a lowest-confidence review list."""
     from .io.annotations import coco_load
@@ -657,7 +658,7 @@ def validate(
         )
 
     if sample > 0:
-        review = sample_review_list(out_dir, n=sample, coco=coco)
+        review = sample_review_list(out_dir, n=sample, seed=seed, coco=coco)
         list_path = Path(cfg.dataset.out_dir) / "review_list.txt"
         list_path.write_text("\n".join(review), encoding="utf-8")
         console.print(f"Review list ({len(review)} images, lowest-confidence first) -> [cyan]{list_path}[/]")

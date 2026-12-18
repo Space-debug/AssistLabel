@@ -1230,3 +1230,33 @@ def test_palette_is_unique_and_consistent_between_viz_overlays():
         assert tuple(int(v) for v in pal[cid]) == palette_color(cid)
         assert _color_for_class("car", {"car": cid}) == palette_color(cid)
     assert np.array_equal(class_palette(32), _semantic_palette(32))
+
+
+def test_review_list_is_stratified_and_seed_reproducible(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    coco = coco_empty_store(["car"])
+    # 10 zero-detection images, 10 low-score images, 10 high-score images
+    for i in range(10):
+        coco_upsert_image(coco, f"empty_{i:02d}.png", 10, 10)
+    ann_id = 1
+    for prefix, score in (("low", 0.55), ("high", 0.95)):
+        for i in range(10):
+            iid = coco_upsert_image(coco, f"{prefix}_{i:02d}.png", 10, 10)
+            coco["annotations"].append({
+                "id": ann_id, "image_id": iid, "category_id": 1,
+                "segmentation": [], "bbox": [1, 1, 2, 2], "area": 4,
+                "iscrowd": 0, "score": score,
+            })
+            ann_id += 1
+    (out / "annotations.json").write_text(json.dumps(coco), encoding="utf-8")
+
+    picked = sample_review_list(out, n=3, seed=7)
+    assert len(picked) == 3
+    assert picked[0].startswith("empty_")  # zero-detection first
+    assert any(p.startswith("low_") for p in picked)
+    assert any(p.startswith("high_") for p in picked)  # stratified coverage
+    assert sample_review_list(out, n=3, seed=7) == picked
+    # all 30 selected when n >= dataset
+    assert len(sample_review_list(out, n=100, seed=7)) == 30
+    assert sample_review_list(out, n=0) == []

@@ -268,7 +268,8 @@ assistlabel validate -c run.yaml [--sample 50] [--report PATH]
 ```
 
 生成 `report.html`（类别分布、置信度直方图、深度有效率）与
-`review_list.txt`（按最低置信度排序的人工复核清单，`--sample` 控制条数）。
+`review_list.txt`（按置信度分层抽样：零检出单列、按各类置信度桶比例分配名额，
+`--sample` 控制条数，`--seed` 控制层内抽样的可复现随机种子）。
 
 ### 3.7 verify — 产物完整性校验
 

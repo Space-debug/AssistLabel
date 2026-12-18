@@ -6,6 +6,7 @@ Stats are derived from the native ``detect/annotations.json`` COCO store.
 from __future__ import annotations
 
 import json
+import random
 from collections import Counter
 from pathlib import Path
 
@@ -153,10 +154,28 @@ td,th{{border:1px solid #ccc;padding:4px 12px}} th{{background:#f5f5f5}}
     path.write_text(doc, encoding="utf-8")
 
 
+def _review_stratum(min_score: float, has_annotations: bool) -> int:
+    """Risk stratum: zero-detection first, then the score histogram buckets."""
+    if not has_annotations:
+        return 0
+    for i, edge in enumerate(SCORE_BUCKETS):
+        if min_score < edge:
+            return i + 1
+    return len(SCORE_BUCKETS) + 1
+
+
 def sample_review_list(
     out_dir: str | Path, n: int = 50, seed: int = 0, coco: dict | None = None
 ) -> list[str]:
-    """Lowest-confidence-first review list; zero-detection images come first."""
+    """Stratified review list (zero-detection + score buckets).
+
+    Strata are the zero-detection images (most likely false negatives) and the
+    confidence buckets used by the QA histogram. When ``n`` is smaller than
+    the dataset, quotas are allocated proportionally across strata and images
+    within each stratum are sampled with ``seed`` for reproducibility. The
+    returned list is ordered by review risk: zero-detection images first, then
+    lowest minimum score, then file name.
+    """
     out_dir = Path(out_dir)
     coco_path = _coco_path(out_dir)
     if coco is None:
@@ -164,17 +183,68 @@ def sample_review_list(
             return []
         with open(coco_path, "r", encoding="utf-8") as f:
             coco = json.load(f)
+    if n <= 0:
+        return []
     files = {im["id"]: im["file_name"] for im in coco.get("images", [])}
     min_score: dict[int, float] = {}
     for ann in coco.get("annotations", []):
         iid = ann.get("image_id")
         s = float(ann.get("score", 1.0))
         min_score[iid] = min(min_score.get(iid, 1.01), s)
-    # zero-detection images are the most likely false negatives, so rank them
-    # first (score 0.0) instead of excluding them from the review list
-    ranked = sorted(
-        ((iid, min_score.get(iid, 0.0)) for iid in files),
-        key=lambda kv: kv[1],
+    strata: dict[int, list[tuple[float, str, int]]] = {}
+    for iid, name in files.items():
+        has_ann = iid in min_score
+        score = min_score[iid] if has_ann else 0.0
+        bucket = _review_stratum(score, has_ann)
+        strata.setdefault(bucket, []).append((score, name, iid))
+    total = len(files)
+    if total == 0:
+        return []
+    if n >= total:
+        selected_ids = list(files)
+    else:
+        rng = random.Random(seed)
+        buckets = sorted(strata)
+        quotas = {b: 0 for b in buckets}
+        allocated = 0
+        remainders: list[tuple[float, int]] = []
+        for b in buckets:
+            exact = n * len(strata[b]) / total
+            quotas[b] = int(exact)
+            allocated += quotas[b]
+            remainders.append((exact - quotas[b], b))
+        remainders.sort(key=lambda item: (-item[0], item[1]))
+        for _frac, b in remainders:
+            if allocated >= n:
+                break
+            if quotas[b] < len(strata[b]):
+                quotas[b] += 1
+                allocated += 1
+        i = 0
+        while allocated < n:
+            b = buckets[i % len(buckets)]
+            if quotas[b] < len(strata[b]):
+                quotas[b] += 1
+                allocated += 1
+            i += 1
+        selected_ids = []
+        for b in buckets:
+            quota = quotas[b]
+            if quota <= 0:
+                continue
+            candidates = sorted(strata[b], key=lambda t: (t[0], t[1]))
+            picked = (
+                candidates if quota >= len(candidates)
+                else rng.sample(candidates, quota)
+            )
+            selected_ids.extend(t[2] for t in picked)
+    selected = set(selected_ids)
+    ordered = sorted(
+        (iid for iid in files if iid in selected),
+        key=lambda iid: (
+            0 if iid not in min_score else 1,
+            min_score.get(iid, 0.0),
+            files[iid],
+        ),
     )
-    picked = [files[iid] for iid, _ in ranked[:n]]
-    return picked
+    return [files[iid] for iid in ordered]
