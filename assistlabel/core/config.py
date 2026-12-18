@@ -13,9 +13,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 VALID_TASKS = ("depth", "detect")
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
+class UniqueKeyLoader(yaml.SafeLoader):
     """SafeLoader that rejects duplicate mapping keys instead of silently
     keeping the last one (a duplicated class name is almost always a typo)."""
+
+    source_desc = "YAML"
 
 
 def _no_duplicate_keys(loader, node, deep=False):
@@ -23,14 +25,24 @@ def _no_duplicate_keys(loader, node, deep=False):
     for key_node, value_node in node.value:
         key = loader.construct_object(key_node, deep=deep)
         if key in mapping:
-            raise ValueError(f"Duplicate key in run config: '{key}'")
+            raise ValueError(f"Duplicate key in {loader.source_desc}: '{key}'")
         mapping[key] = loader.construct_object(value_node, deep=deep)
     return mapping
 
 
-_UniqueKeyLoader.add_constructor(
+UniqueKeyLoader.add_constructor(
     yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicate_keys
 )
+
+
+def load_yaml_unique(stream, source_desc: str):
+    """``yaml.safe_load`` with duplicate-key rejection for ``source_desc``."""
+
+    class _Loader(UniqueKeyLoader):
+        pass
+
+    _Loader.source_desc = source_desc
+    return yaml.load(stream, Loader=_Loader)
 
 
 class DatasetCfg(BaseModel):
@@ -197,7 +209,7 @@ def load_run_config(path: str | Path) -> RunConfig:
     if not path.exists():
         raise FileNotFoundError(f"Run config not found: {path}")
     with open(path, "r", encoding="utf-8") as f:
-        data = yaml.load(f, Loader=_UniqueKeyLoader) or {}
+        data = load_yaml_unique(f, "run config") or {}
     cfg = RunConfig.model_validate(data)
     # resolve relative paths against the config file location
     base = path.resolve().parent

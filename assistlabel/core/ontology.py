@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
+from .config import load_yaml_unique
 
 EXAMPLE = """\
 # AssistLabel ontology: dataset class name -> SAM3 concept prompt.
@@ -26,26 +26,6 @@ classes:
   traffic_cone:   {prompt: "traffic cone"}
   truck:          {prompt: "truck"}
 """
-
-
-class _NoDuplicateKeysLoader(yaml.SafeLoader):
-    """SafeLoader that rejects duplicate mapping keys instead of silently
-    keeping the last one (a duplicated class name is almost always a typo)."""
-
-
-def _no_dup_constructor(loader, node, deep=False):
-    mapping = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
-            raise ValueError(f"Duplicate key in ontology: '{key}'")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
-
-
-_NoDuplicateKeysLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_dup_constructor
-)
 
 
 @dataclass
@@ -59,7 +39,7 @@ def load_ontology(path: str | Path) -> list[ClassDef]:
     if not path.exists():
         raise FileNotFoundError(f"Ontology file not found: {path}")
     with open(path, "r", encoding="utf-8") as f:
-        data = yaml.load(f, Loader=_NoDuplicateKeysLoader) or {}
+        data = load_yaml_unique(f, "ontology") or {}
 
     classes = data.get("classes")
     if not classes or not isinstance(classes, dict):
