@@ -209,7 +209,7 @@ def status(
 
     if detect_config_changed(cfg, manifest):
         console.print(
-            "[yellow]ontology.yaml changed since these labels were produced.\n"
+            "[yellow]detect.classes changed since these labels were produced.\n"
             "  Re-run with --redo-detect to refresh all detect labels.[/]"
         )
 
@@ -497,7 +497,7 @@ def models_check():
     check("transformers", "transformers", "pip install 'transformers>=5'  # SAM3 support")
     check("modelscope (download source)", "modelscope",
           "pip install modelscope  # ModelScope 优先下载源, 国内直连")
-    check("pycocotools (optional)", "pycocotools", "pip install pycocotools  # COCO RLE export")
+    check("pycocotools (RLE)", "pycocotools", "pip install pycocotools  # COCO RLE export")
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     rows.append(("HF_TOKEN", "ok" if token else "warn",
                  "set (HF fallback source)" if token else

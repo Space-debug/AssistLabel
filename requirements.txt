@@ -43,5 +43,5 @@ scipy<1.14                # 兼容 numpy 1.26（新版 scipy 需要 numpy>=2）
 # 开发/测试
 pytest>=8.0
 
-# 可选：COCO RLE 格式导出（polygon 导出不需要它）
-# pycocotools
+# COCO RLE 格式编码所需（seg_format: rle；polygon 模式下也建议安装）
+pycocotools>=2.0

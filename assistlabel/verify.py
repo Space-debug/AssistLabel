@@ -9,8 +9,9 @@ reprocesses exactly those images.
 from __future__ import annotations
 
 import json
+import os
+from collections import Counter
 from dataclasses import dataclass
-
 from pathlib import Path
 
 import cv2
@@ -26,7 +27,7 @@ from .io.depth_io import imread_unchanged
 class Issue:
     image: str
     task: str
-    kind: str  # missing | corrupt | empty
+    kind: str  # missing | corrupt | empty | mismatch | stale
     detail: str
 
 
@@ -37,12 +38,15 @@ def _manifest(cfg: RunConfig) -> Manifest:
 def verify_outputs(cfg: RunConfig) -> list[Issue]:
     manifest = _manifest(cfg)
     issues: list[Issue] = []
+    detect_done: list[tuple[str, dict]] = []
     for key, rec in manifest.records.items():
         tasks = rec.get("tasks", {})
         if tasks.get("depth", {}).get("status") == STATUS_DONE:
             issues.extend(_verify_depth(cfg, key, rec))
         if tasks.get("detect", {}).get("status") == STATUS_DONE:
-            issues.extend(_verify_detect(cfg, key))
+            detect_done.append((key, rec))
+    if detect_done:
+        issues.extend(_verify_detect_all(cfg, detect_done))
     return issues
 
 
@@ -67,18 +71,74 @@ def _verify_depth(cfg: RunConfig, key: str, rec: dict) -> list[Issue]:
     return issues
 
 
-def _verify_detect(cfg: RunConfig, key: str) -> list[Issue]:
-    paths = out_paths(cfg.dataset.out_dir, key, cfg.dataset.image_dir)
-    cj = paths["detect_json"]
+def _relative_name(image_path: Path, image_dir: Path | None) -> str:
+    """Match runner._relative_name: portable COCO file_name from manifest key."""
+    if image_dir is not None:
+        try:
+            return os.path.relpath(str(image_path), str(image_dir)).replace("\\", "/")
+        except ValueError:
+            pass
+    return image_path.name
+
+
+def _verify_detect_all(
+    cfg: RunConfig, records: list[tuple[str, dict]]
+) -> list[Issue]:
+    """Validate every done detect record against one in-memory COCO load.
+
+    Loading annotations.json once (instead of once per image) keeps verify
+    O(N) on large datasets; each record is also checked for presence and
+    annotation count, which the old global-only check missed.
+    """
+    out_dir = Path(cfg.dataset.out_dir)
+    cj = out_dir / "annotations.json"
     if not cj.exists():
-        return [Issue(key, "detect", "missing", f"{cj.name} not found")]
+        return [Issue(key, "detect", "missing", f"{cj.name} not found")
+                for key, _rec in records]
     try:
-        coco = json.loads(cj.read_text(encoding="utf-8"))
+        with open(cj, "r", encoding="utf-8") as f:
+            coco = json.load(f)
     except (json.JSONDecodeError, OSError) as exc:
-        return [Issue(key, "detect", "corrupt", f"COCO unreadable: {exc}")]
-    if not isinstance(coco.get("annotations"), list) or not coco.get("categories"):
-        return [Issue(key, "detect", "corrupt", "COCO missing annotations or categories")]
-    return []
+        return [Issue(key, "detect", "corrupt", f"COCO unreadable: {exc}")
+                for key, _rec in records]
+    if not isinstance(coco, dict) or not isinstance(coco.get("annotations"), list) \
+            or not coco.get("categories"):
+        return [Issue(key, "detect", "corrupt", "COCO missing annotations or categories")
+                for key, _rec in records]
+
+    images_by_name = {
+        im.get("file_name"): im
+        for im in coco.get("images", [])
+        if isinstance(im, dict)
+    }
+    ann_counts = Counter(a.get("image_id") for a in coco.get("annotations", []))
+    issues: list[Issue] = []
+    for key, rec in records:
+        rel = _relative_name(Path(key), cfg.dataset.image_dir)
+        image = images_by_name.get(rel)
+        if image is None:
+            issues.append(Issue(
+                key, "detect", "missing",
+                f"image {rel} not found in {cj.name}",
+            ))
+            continue
+        entry = rec.get("tasks", {}).get("detect", {})
+        expected = entry.get("n_objects")
+        if isinstance(expected, int):
+            actual = ann_counts.get(image.get("id"), 0)
+            if actual != expected:
+                issues.append(Issue(
+                    key, "detect", "mismatch",
+                    f"manifest n_objects={expected} but COCO has {actual}",
+                ))
+        stored_hash = entry.get("source_image_hash")
+        source = Path(key)
+        if stored_hash and source.exists() and file_hash(source) != stored_hash:
+            issues.append(Issue(
+                key, "detect", "stale",
+                "source image changed since labeling",
+            ))
+    return issues
 
 
 def repair(cfg: RunConfig, issues: list[Issue]) -> int:

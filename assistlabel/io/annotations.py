@@ -130,10 +130,23 @@ def fragment_store_load(path: str | Path) -> dict[str, dict]:
 
 
 def fragment_store_append(path: str | Path, fragment: dict) -> None:
-    """Append one fragment and flush it to the OS before returning."""
+    """Append one fragment and flush it to the OS before returning.
+
+    If a previous crash left a torn line without a trailing newline, repair
+    the separator first: otherwise the new JSON would be glued onto the torn
+    bytes and become unparseable too (silently losing a ``done`` image's
+    labels on the next resume).
+    """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
+    needs_newline = False
+    if p.exists() and p.stat().st_size > 0:
+        with open(p, "rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            needs_newline = rf.read(1) != b"\n"
     with open(p, "a", encoding="utf-8") as f:
+        if needs_newline:
+            f.write("\n")
         f.write(json.dumps(fragment, ensure_ascii=False) + "\n")
         f.flush()
 
@@ -154,11 +167,34 @@ def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None
         raise
 
 
-def apply_fragments_to_coco(coco: dict, fragments: dict[str, dict]) -> dict:
+def apply_fragments_to_coco(
+    coco: dict,
+    fragments: dict[str, dict],
+    drop_names: set[str] | None = None,
+) -> dict:
     """Merge the journal into a COCO store, replacing any earlier annotations
-    for the same image (so re-runs / ``--redo-detect`` never duplicate)."""
-    by_name = {im["file_name"]: im for im in coco.get("images", [])}
-    next_image_id = max((im["id"] for im in coco.get("images", [])), default=0) + 1
+    for the same image (so re-runs / ``--redo-detect`` never duplicate).
+
+    ``drop_names`` are image ``file_name``s whose old annotations must be
+    removed even though they are not covered by ``fragments`` (e.g. stale
+    ontology fragments dropped during ``--redo-detect``).
+    """
+    coco.setdefault("images", [])
+    by_name = {im["file_name"]: im for im in coco["images"]}
+    drop_names = set(drop_names or ())
+    stale_ids: set[int] = set()
+    if drop_names:
+        stale_ids = {
+            by_name[name]["id"]
+            for name in drop_names
+            if name in by_name and name not in fragments
+        }
+        if stale_ids:
+            coco["images"] = [
+                im for im in coco["images"] if im.get("id") not in stale_ids
+            ]
+            by_name = {im["file_name"]: im for im in coco["images"]}
+    next_image_id = max((im["id"] for im in coco["images"]), default=0) + 1
 
     for name in sorted(fragments):
         frag = fragments[name]
@@ -173,14 +209,15 @@ def apply_fragments_to_coco(coco: dict, fragments: dict[str, dict]) -> dict:
             }
             next_image_id += 1
             by_name[name] = entry
-            coco.setdefault("images", []).append(entry)
+            coco["images"].append(entry)
         else:
             entry["width"] = int(image.get("width", entry.get("width", 0)))
             entry["height"] = int(image.get("height", entry.get("height", 0)))
 
-    # drop previous annotations for every image the journal covers
-    covered_ids = {by_name[name]["id"] for name in fragments}
-    kept = [a for a in coco.get("annotations", []) if a.get("image_id") not in covered_ids]
+    # drop previous annotations for every image the journal covers (plus
+    # explicitly dropped stale images)
+    remove_ids = {by_name[name]["id"] for name in fragments} | stale_ids
+    kept = [a for a in coco.get("annotations", []) if a.get("image_id") not in remove_ids]
 
     next_ann_id = max((a.get("id", 0) for a in kept), default=0) + 1
     for name in sorted(fragments):
@@ -351,13 +388,15 @@ def export_ultralytics(
     rng = random.Random(seed)
     stats = {"train": 0, "val": 0}
     image_dir = Path(image_dir)
+    yolo_id = {cid: i for i, cid in enumerate(sorted(cats))}  # 0-based
     for im in coco.get("images", []):
         bucket = "train" if rng.random() < split else "val"
         w, h = float(im.get("width", 0)), float(im.get("height", 0))
         lines = []
-        ordered_ids = sorted(cats)
-        yolo_id = {cid: i for i, cid in enumerate(ordered_ids)}  # 0-based
         for ann in anns_by_image.get(im["id"], []):
+            cid = ann.get("category_id")
+            if cid not in yolo_id:  # stale annotation from an older ontology
+                continue
             x, y, bw, bh = [float(v) for v in ann.get("bbox", [0, 0, 0, 0])]
             if w <= 0 or h <= 0 or bw <= 0 or bh <= 0:
                 continue

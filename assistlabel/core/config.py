@@ -8,9 +8,29 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 VALID_TASKS = ("depth", "detect")
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate mapping keys instead of silently
+    keeping the last one (a duplicated class name is almost always a typo)."""
+
+
+def _no_duplicate_keys(loader, node, deep=False):
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"Duplicate key in run config: '{key}'")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicate_keys
+)
 
 
 class DatasetCfg(BaseModel):
@@ -37,6 +57,14 @@ class DetectClassSpec(BaseModel):
 
     prompt: str
     conf_thres: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @field_validator("prompt")
+    @classmethod
+    def _check_prompt(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("detect class prompt must not be empty")
+        return v
 
 
 class DetectCfg(BaseModel):
@@ -75,11 +103,27 @@ class DetectCfg(BaseModel):
             raise ValueError("detect.seg_format must be 'polygon' or 'rle'")
         return v
 
+    @model_validator(mode="after")
+    def _validate_class_prompts(self) -> "DetectCfg":
+        seen: dict[str, str] = {}
+        for name, prompt in self.class_prompts.items():
+            if not str(name).strip():
+                raise ValueError("detect class name must not be empty")
+            if not prompt:
+                raise ValueError(f"detect class '{name}' has an empty prompt")
+            if prompt in seen:
+                raise ValueError(
+                    f"detect classes '{seen[prompt]}' and '{name}' share the same prompt "
+                    f"'{prompt}'; duplicate prompts collapse labels — use distinct prompts"
+                )
+            seen[prompt] = name
+        return self
+
     @property
     def class_prompts(self) -> dict[str, str]:
         """类别名 -> SAM3 提示词（两种写法归一化）。"""
         return {
-            name: (v if isinstance(v, str) else v.prompt)
+            name: (v if isinstance(v, str) else v.prompt).strip()
             for name, v in self.classes.items()
         }
 
@@ -129,7 +173,7 @@ def load_run_config(path: str | Path) -> RunConfig:
     if not path.exists():
         raise FileNotFoundError(f"Run config not found: {path}")
     with open(path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
+        data = yaml.load(f, Loader=_UniqueKeyLoader) or {}
     cfg = RunConfig.model_validate(data)
     # resolve relative paths against the config file location
     base = path.resolve().parent

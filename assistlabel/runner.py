@@ -190,21 +190,27 @@ def make_depth_writer(cfg: RunConfig):
         paths = out_paths(cfg.dataset.out_dir, image_path, cfg.dataset.image_dir)
         depth: np.ndarray = result["depth_m"]
 
-        # sanity sentinel: near-empty or absurd depth means the engine or
-        # preprocessing is misaligned — fail the image instead of storing junk
-        invalid_ratio = float((~np.isfinite(depth) | (depth <= 0)).mean())
+        # sanity sentinel: near-empty depth means the engine or preprocessing
+        # is misaligned — fail the image instead of storing junk. Do not use
+        # the raw max: a single sky/horizon outlier >200m is normal in outdoor
+        # scenes and used to reject the whole image. Judge the typical value
+        # (median) instead, and let quantization clip saturated far pixels.
+        valid = np.isfinite(depth) & (depth > 0)
+        invalid_ratio = float((~valid).mean())
         if invalid_ratio > 0.95:
             raise ValueError(
                 f"depth map has {invalid_ratio:.0%} invalid pixels (engine/preprocessing misaligned?)"
             )
-        dmax = float(np.nanmax(depth)) if np.isfinite(depth).any() else 0.0
-        if dmax > 200.0:
-            raise ValueError(f"depth max {dmax:.1f}m exceeds 200m sanity bound")
+        median_m = float(np.median(depth[valid])) if valid.any() else 0.0
+        if median_m > 200.0:
+            raise ValueError(f"depth median {median_m:.1f}m exceeds 200m sanity bound")
+        saturated_ratio = float((valid & (depth > 65.5)).sum() / max(int(valid.sum()), 1))
 
         save_depth_png(depth, paths["depth_png"], compression=cfg.depth.png_compression)
         return {
             "source_image_hash": file_hash(image_path),
             "model": cfg.depth.model,
+            "depth_saturated_ratio": round(saturated_ratio, 6),
         }
 
     return write
@@ -550,6 +556,48 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
     return write
 
 
+def _write_classes_txt(cfg: RunConfig) -> None:
+    """Write classes.txt (class index -> name, matching COCO category_id)."""
+    classes_txt = Path(cfg.dataset.out_dir) / "classes.txt"
+    classes_txt.parent.mkdir(parents=True, exist_ok=True)
+    classes_txt.write_text(
+        "\n".join(name for name in cfg.detect.classes) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _check_rle_dependency() -> None:
+    """Fail once with a clear message instead of failing every image."""
+    try:
+        import pycocotools  # noqa: F401
+    except ImportError as exc:
+        raise EngineError(
+            "detect.seg_format='rle' requires pycocotools "
+            "(pip install pycocotools)"
+        ) from exc
+
+
+def _load_ontology_fragments(
+    journal_path: Path, ontology_hash: str, drop_stale: bool
+) -> tuple[dict[str, dict], set[str]]:
+    """Load journal fragments; when re-running under a changed ontology
+    (``--redo-detect``), discard fragments recorded with another hash and
+    report their file_names so old annotations are removed too."""
+    raw = fragment_store_load(journal_path)
+    if not drop_stale:
+        return raw, set()
+    kept: dict[str, dict] = {}
+    dropped: set[str] = set()
+    for name, frag in raw.items():
+        # While redoing, legacy fragments (no hash) are unknown and must not
+        # be mixed with the new ontology either.
+        if frag.get("ontology_hash") == ontology_hash:
+            kept[name] = frag
+        else:
+            dropped.add(name)
+    return kept, dropped
+
+
 def _detect_write_worker(write, manifest: Manifest, ontology_hash: str,
                          image_path: Path, rgb: np.ndarray, dets: list[Detection]):
     """Runs inside the write pool: semantic + viz, returns the COCO fragment.
@@ -576,6 +624,7 @@ def _run_detect_phase(
     pid,
     ontology_hash: str,
     coco_path: Path,
+    drop_stale_ontology: bool = False,
 ) -> None:
     """Pipelined detect phase: producer decode -> (image, prompt) pair
     inference -> thread pool writes semantic/viz; COCO fragments merge in the
@@ -587,6 +636,13 @@ def _run_detect_phase(
     prompts_by_class = [
         (name, prompt) for name, prompt in cfg.detect.class_prompts.items()
     ]
+    prompt_texts = [p for _c, p in prompts_by_class]
+    # fail before touching any image: overlong prompts used to raise a
+    # per-image tokenizer error, which marked every single image failed
+    if hasattr(engine, "validate_prompts"):
+        engine.validate_prompts(prompt_texts)
+    if cfg.detect.seg_format == "rle":
+        _check_rle_dependency()
     class_ids = {name: i + 1 for i, name in enumerate(cfg.detect.classes)}
     # 每类的有效阈值：单独覆盖 or 全局 conf_thres；引擎请求只用全类最低下限
     conf_overrides = cfg.detect.class_conf_overrides
@@ -601,15 +657,8 @@ def _run_detect_phase(
         for i, name in enumerate(cfg.detect.classes)
     ]
 
-    # 写入 classes.txt（类别索引 → 类别名，与 COCO category_id 一致，从 1 开始）
-    classes_txt = Path(cfg.dataset.out_dir) / "classes.txt"
-    classes_txt.parent.mkdir(parents=True, exist_ok=True)
-    classes_txt.write_text(
-        "\n".join(name for name, _ in cfg.detect.classes.items()) + "\n",
-        encoding="utf-8",
-    )
+    _write_classes_txt(cfg)
     write = make_detect_writer(cfg, prompts_by_class, class_ids, conf_by_class)
-    prompt_texts = [p for _c, p in prompts_by_class]
 
     q: queue.Queue = queue.Queue(maxsize=max(2, cfg.detect.prefetch))
     sentinel = object()
@@ -631,7 +680,9 @@ def _run_detect_phase(
     # Append-only journal: one flushed line per image, annotations.json is
     # rebuilt once at the end (full rewrites here were O(N^2) on big datasets).
     journal_path = fragment_store_path(coco_path)
-    fragments = fragment_store_load(journal_path)
+    fragments, stale_fragment_names = _load_ontology_fragments(
+        journal_path, ontology_hash, drop_stale_ontology
+    )
 
     def ingest(done: list) -> None:
         """Persist each fragment, then publish ``done``; advance progress."""
@@ -647,8 +698,9 @@ def _run_detect_phase(
             n_objects = 0
             if fragment:
                 name = fragment["image"]["file_name"]
+                stored = {**fragment, "ontology_hash": ontology_hash}
                 try:
-                    fragment_store_append(journal_path, fragment)
+                    fragment_store_append(journal_path, stored)
                 except Exception as exc:  # noqa: BLE001 - disk full, etc.
                     manifest.mark(path, "detect", STATUS_FAILED,
                                   error=f"journal write failed: {exc}")
@@ -657,11 +709,15 @@ def _run_detect_phase(
                     report.failures.append({"image": path, "task": "detect",
                                             "error": f"journal write failed: {exc}"})
                     continue
-                fragments[name] = fragment
+                fragments[name] = stored
                 n_objects = len(fragment["annotations"])
             # done only after the fragment is on disk
-            manifest.mark(path, "detect", STATUS_DONE,
-                          n_objects=n_objects, ontology_hash=ontology_hash)
+            extra = {"n_objects": n_objects, "ontology_hash": ontology_hash}
+            try:
+                extra["source_image_hash"] = file_hash(path)
+            except OSError:
+                pass
+            manifest.mark(path, "detect", STATUS_DONE, **extra)
         progress.advance(pid, n)
         manifest.maybe_save(5.0)
 
@@ -676,9 +732,12 @@ def _run_detect_phase(
         if done:
             ingest(done)
 
+    fallback_warned = False
+
     def infer_image(rgb: np.ndarray) -> tuple[list[Detection] | None, str | None]:
         """All prompts for one image in a single engine call, so the SAM3
         vision encoding is computed once and reused across prompts."""
+        nonlocal fallback_warned
         try:
             dets = engine.infer(
                 rgb, prompts=prompt_texts,
@@ -687,7 +746,34 @@ def _run_detect_phase(
                 nms_iou=cfg.detect.nms_iou,
             )
             return dets, None
-        except Exception:  # batch-level failure (OOM): degrade to one prompt
+        except Exception as exc:  # batch-level failure (OOM): degrade
+            # Remember a smaller prompt_batch for the rest of the run; otherwise
+            # every subsequent image pays the same failing batched decode first.
+            params = getattr(engine, "params", None)
+            cur_batch = params.get("prompt_batch") if isinstance(params, dict) else None
+            if isinstance(cur_batch, int) and cur_batch > 1:
+                params["prompt_batch"] = max(1, cur_batch // 2)
+            if not fallback_warned:
+                fallback_warned = True
+                shown_batch = (
+                    params.get("prompt_batch", 1) if isinstance(params, dict) else 1
+                )
+                console.print(
+                    f"[yellow]detect: batched decode failed ({exc}); "
+                    f"retrying with prompt_batch={shown_batch} "
+                    f"/ per-prompt fallback[/]"
+                )
+            if hasattr(engine, "infer_fallback"):
+                # shares one vision encoding across all per-prompt retries
+                dets, errors = engine.infer_fallback(
+                    rgb, prompt_texts,
+                    conf_thres=conf_floor,
+                    max_objects_per_prompt=cfg.detect.max_objects_per_prompt,
+                    nms_iou=cfg.detect.nms_iou,
+                )
+                if errors:
+                    return None, "; ".join(errors)
+                return dets, None
             dets, errors = [], []
             for text in prompt_texts:
                 try:
@@ -696,15 +782,17 @@ def _run_detect_phase(
                         max_objects_per_prompt=cfg.detect.max_objects_per_prompt,
                         nms_iou=cfg.detect.nms_iou,
                     ))
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(str(exc))
+                except Exception as exc2:  # noqa: BLE001
+                    errors.append(str(exc2))
             if errors:
                 return None, "; ".join(errors)
             return dets, None
 
     def persist_coco() -> None:
         """Merge the journal once and write annotations.json atomically."""
-        apply_fragments_to_coco(coco, fragments)
+        apply_fragments_to_coco(
+            coco, fragments, drop_names=stale_fragment_names
+        )
         coco_save(coco, coco_path)
         fragment_store_rewrite(journal_path, fragments)
 
@@ -760,20 +848,23 @@ def _detect_categories(cfg: RunConfig) -> list[dict]:
     ]
 
 
-def rebuild_detect_coco(cfg: RunConfig) -> None:
+def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> None:
     """Rebuild annotations.json from the journal.
 
     Needed when a previous run journaled its fragments but died before the
     final merge (or when ``resume`` finds every image already done).
     """
+    _write_classes_txt(cfg)
     coco_path = Path(cfg.dataset.out_dir) / "annotations.json"
     journal_path = fragment_store_path(coco_path)
-    fragments = fragment_store_load(journal_path)
-    if not fragments:
+    fragments, stale_names = _load_ontology_fragments(
+        journal_path, _ontology_hash(cfg), drop_stale_ontology
+    )
+    if not fragments and not stale_names:
         return
     coco = coco_load(coco_path)
     coco["categories"] = _detect_categories(cfg)
-    apply_fragments_to_coco(coco, fragments)
+    apply_fragments_to_coco(coco, fragments, drop_names=stale_names)
     coco_save(coco, coco_path)
     fragment_store_rewrite(journal_path, fragments)
 
@@ -806,9 +897,13 @@ def run_pipeline(
 
     started = _time.perf_counter()
     tasks = tasks or cfg.tasks
+    if "detect" in tasks and not cfg.detect.classes:
+        raise EngineError("detect task requires non-empty detect.classes in run.yaml")
     registry = ModelRegistry.load()
     images = scan_images(cfg.dataset.image_dir, cfg.dataset.patterns)
-    if limit:
+    if limit is not None:
+        if limit < 1:
+            raise ValueError(f"--limit must be >= 1, got {limit}")
         images = images[:limit]
     if not images:
         raise RuntimeError(f"No images found under {cfg.dataset.image_dir}")
@@ -834,15 +929,6 @@ def run_pipeline(
                 rec.get("tasks", {}).pop(task, None)
         manifest.save()
 
-    # P1-7: warn when done detect labels predate an ontology.yaml change
-    if resume and "detect" in tasks:
-        stale = ontology_mismatch_count(cfg, manifest)
-        if stale:
-            console.print(
-                f"[yellow]WARNING: {stale} detect labels were produced with a different "
-                f"ontology.yaml. Rerun with --redo-detect to refresh them.[/]"
-            )
-
     console.print(
         f"[bold]AssistLabel[/] | images: [cyan]{len(images)}[/] | tasks: [cyan]{','.join(tasks)}[/] "
         f"| depth batch: [cyan]{cfg.depth.batch_size}[/] | source: [cyan]{cfg.download.source}[/] "
@@ -863,13 +949,25 @@ def run_pipeline(
         )
 
     try:
+        # Refuse to mix labels from a different ontology; --redo-detect clears
+        # stale statuses and reprocesses them cleanly.
+        if resume and "detect" in tasks:
+            stale = ontology_mismatch_count(cfg, manifest)
+            if stale:
+                raise RuntimeError(
+                    f"{stale} detect labels were produced with a different "
+                    "detect.classes definition in run.yaml. "
+                    "Rerun with --redo-detect to refresh them consistently."
+                )
         for task in tasks:
             pending = [im for im in images if not (resume and manifest.is_done(str(im), task))]
             if not pending:
                 if task == "detect":
                     # a previous run may have journaled labels but died before
                     # merging them into annotations.json
-                    rebuild_detect_coco(cfg)
+                    rebuild_detect_coco(
+                        cfg, drop_stale_ontology=("detect" in redo)
+                    )
                 continue
             # load OUTSIDE the Progress context: the bar must not render
             # while the model is still loading
@@ -877,6 +975,8 @@ def run_pipeline(
                 engine = _load_engine(cfg, registry, cfg.depth.model, cfg.depth.device,
                                       cfg.depth.half, cfg.download.source)
             elif task == "detect":
+                if cfg.detect.seg_format == "rle":
+                    _check_rle_dependency()  # fail before loading the model
                 engine = _load_engine(cfg, registry, cfg.detect.model, cfg.detect.device,
                                       cfg.detect.half, cfg.download.source,
                                       extra_params={"prompt_batch": cfg.detect.prompt_batch})
@@ -890,7 +990,8 @@ def run_pipeline(
                 else:
                     _run_detect_phase(cfg, engine, pending, manifest, report, progress, pid,
                                       ontology_hash=_ontology_hash(cfg),
-                                      coco_path=Path(cfg.dataset.out_dir) / "annotations.json")
+                                      coco_path=Path(cfg.dataset.out_dir) / "annotations.json",
+                                      drop_stale_ontology=("detect" in redo))
                 if report.failed:
                     progress.update(pid, description=f"{task} · {report.failed} failed")
             # unload phase engines so the next phase can take the GPU

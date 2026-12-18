@@ -100,6 +100,71 @@ class Sam3Engine(BaseEngine):
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()
 
+    # -- validation / fallback ---------------------------------------------
+    def validate_prompts(self, prompts: list[str]) -> None:
+        """Fail loudly before processing any image if a prompt exceeds the
+        text encoder's max length (CLIP/SAM3 text encoder caps at 32 tokens;
+        Sam3Processor pads to 32 but does not truncate, so an overlong prompt
+        raises a cryptic per-image ValueError later)."""
+        tokenizer = getattr(self._processor, "tokenizer", None)
+        if tokenizer is None or not prompts:
+            return
+        text_cfg = getattr(getattr(self._model, "text_encoder", None), "config", None)
+        max_len = int(getattr(text_cfg, "max_position_embeddings", 32) or 32)
+        bad: list[tuple[str, int]] = []
+        for prompt in prompts:
+            try:
+                n_tokens = len(tokenizer.encode(prompt, add_special_tokens=True))
+            except Exception:  # noqa: BLE001 - let the real encode path report it
+                continue
+            if n_tokens > max_len:
+                bad.append((prompt, n_tokens))
+        if bad:
+            detail = "; ".join(f"{p!r} ({n} tokens)" for p, n in bad)
+            raise EngineError(
+                f"SAM3 prompt(s) exceed the {max_len}-token text encoder limit: "
+                f"{detail}. Shorten them in run.yaml detect.classes."
+            )
+
+    def infer_fallback(
+        self,
+        image_rgb: np.ndarray,
+        prompts: list[str],
+        conf_thres: float = 0.5,
+        max_objects_per_prompt: int = 50,
+        nms_iou: float = 0.7,
+        **params,
+    ) -> tuple[list[Detection], list[str]]:
+        """Decode prompts one by one while sharing one vision encoding.
+
+        Used when batched decoding fails (e.g. OOM with large prompt_batch):
+        unlike calling ``infer`` per prompt this runs the expensive vision
+        encoder only once. Returns ``(detections, errors)``.
+        """
+        if self._model is None or self._processor is None:
+            raise EngineError(f"{self.name}: call load() before infer()")
+        torch = self._torch
+        out: list[Detection] = []
+        errors: list[str] = []
+        target = (image_rgb.shape[0], image_rgb.shape[1])
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
+            try:
+                vision = self._vision_embedding(image_rgb)
+            except Exception as exc:  # noqa: BLE001 - e.g. vision encoder OOM
+                return out, [str(exc)]
+            for prompt in prompts:
+                try:
+                    dets = self._decode_one(
+                        vision, prompt, target,
+                        conf_thres, max_objects_per_prompt, nms_iou,
+                    )
+                    for det in dets:
+                        det.label = prompt
+                    out.extend(dets)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{prompt}: {exc}")
+        return out, errors
+
     # -- inference ----------------------------------------------------------
     def infer(
         self,
@@ -194,11 +259,14 @@ class Sam3Engine(BaseEngine):
         cached = self._text_cache.get(prompt)
         if cached is None:
             inputs = self._processor(text=[prompt], return_tensors="pt").to(self.device)
-            with self._torch.no_grad():
-                embeds = self._model.get_text_features(
-                    input_ids=inputs["input_ids"],
-                    attention_mask=inputs.get("attention_mask"),
-                )
+            try:
+                with self._torch.no_grad():
+                    embeds = self._model.get_text_features(
+                        input_ids=inputs["input_ids"],
+                        attention_mask=inputs.get("attention_mask"),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                raise EngineError(f"SAM3 text encoding failed for prompt {prompt!r}: {exc}") from exc
             cached = (embeds, inputs.get("attention_mask"))
             self._text_cache[prompt] = cached
         return cached
