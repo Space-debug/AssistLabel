@@ -96,6 +96,10 @@ class DepthAnything3Engine(BaseEngine):
 
         self._model.input_processor = _InlineInputProcessor()
 
+    @property
+    def process_res(self) -> int:
+        return int(self.params.get("process_res", PROCESS_RES) or PROCESS_RES)
+
     def batch_key(self, image_rgb: np.ndarray) -> tuple[int, int]:
         """Processed (H, W) this image will have after DA3's input processor.
 
@@ -105,7 +109,7 @@ class DepthAnything3Engine(BaseEngine):
         their borders and the depth is stretched back over the wrong geometry.
         """
         h, w = image_rgb.shape[:2]
-        scale = PROCESS_RES / float(max(w, h))
+        scale = self.process_res / float(max(w, h))
         nw = max(1, int(round(w * scale)))
         nh = max(1, int(round(h * scale)))
 
@@ -123,7 +127,9 @@ class DepthAnything3Engine(BaseEngine):
         """True batched inference: DA3's native API accepts an image list."""
         if self._model is None:
             raise EngineError(f"{self.name}: call load() before infer()")
-        prediction = self._model.inference(list(images_rgb))
+        prediction = self._model.inference(
+            list(images_rgb), process_res=self.process_res
+        )
         outs: list[dict] = []
         for im, depth in zip(images_rgb, prediction.depth):
             d = np.asarray(depth, dtype=np.float32)

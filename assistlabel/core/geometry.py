@@ -129,12 +129,16 @@ def mask_to_ultralytics_polygons(mask: np.ndarray) -> list[np.ndarray]:
     return [c.reshape(-1, 2).astype(float) for c in contours if len(c) >= 3]
 
 
-def mask_to_coco_segmentation(mask: np.ndarray) -> tuple[list[list[float]], float]:
+def mask_to_coco_segmentation(
+    mask: np.ndarray, epsilon_ratio: float = 0.0
+) -> tuple[list[list[float]], float]:
     """bool (H, W) mask -> COCO polygon segmentation + total area.
 
-    Contour extraction matches ultralytics' mask->polygon converter exactly
-    (same findContours call, no simplification), so a COCO polygon produced
-    here survives ultralytics' ``convert_coco`` round-trip bit-for-bit.
+    With ``epsilon_ratio == 0`` (default) contour extraction matches
+    ultralytics' mask->polygon converter exactly (same findContours call, no
+    simplification), so a COCO polygon produced here survives ultralytics'
+    ``convert_coco`` round-trip bit-for-bit. A positive ``epsilon_ratio``
+    applies Douglas-Peucker simplification (fraction of contour perimeter).
 
     Returns ``(segmentation, area)`` where ``segmentation`` is a list of flat
     coordinate lists ``[[x1,y1,...,xn,yn], ...]`` and ``area`` is the sum of
@@ -144,8 +148,15 @@ def mask_to_coco_segmentation(mask: np.ndarray) -> tuple[list[list[float]], floa
     segmentation = []
     total_area = 0.0
     for poly in polys:
-        segmentation.append([round(float(c), 2) for pt in poly for c in pt])
-        x, y = poly[:, 0], poly[:, 1]
+        pts = poly
+        if epsilon_ratio > 0 and len(pts) >= 3:
+            contour = pts.reshape(-1, 1, 2).astype(np.float32)
+            eps = float(epsilon_ratio) * cv2.arcLength(contour, True)
+            approx = cv2.approxPolyDP(contour, eps, True)
+            if len(approx) >= 3:
+                pts = approx.reshape(-1, 2).astype(np.float64)
+        segmentation.append([round(float(c), 2) for pt in pts for c in pt])
+        x, y = pts[:, 0], pts[:, 1]
         total_area += abs(0.5 * (np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1))))
     return segmentation, total_area
 

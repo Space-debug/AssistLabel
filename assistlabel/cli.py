@@ -55,6 +55,7 @@ depth:
   device: cuda
   half: true                   # bf16 weights (CUDA); DA3 keeps fp32 weights, bf16 autocast
   batch_size: 4                # GPU batch; raise on big VRAM (8-16), lower on OOM
+  # process_res: 504           # DA3 processing resolution (longest edge)
   prefetch: 4                  # decoded images kept ready ahead of the GPU
   write_workers: 2             # PNG/meta write threads overlapping inference
   png_compression: 3           # 0 fastest / 9 smallest
@@ -69,6 +70,7 @@ detect:
   # prompt_batch: 8             # prompts decoded per forward (default 4; 8 is faster on >=16GB)
   # image_batch: 2              # images sharing one vision forward (default 1; 2-4 on >=24GB)
   seg_format: polygon           # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
+  # polygon_simplify: 0.0      # polygon Douglas-Peucker epsilon (0=exact; 0.002 shrinks JSON)
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   prefetch: 2                  # decoded images kept ready ahead of the GPU
   write_workers: 2             # COCO fragment/RLE write threads overlapping inference
@@ -443,6 +445,10 @@ def export(
     fmt: str = typer.Option("yolo", "--format", help="yolo (boxes) | yolo-seg (polygons)"),
     split: float = typer.Option(0.75, "--split", help="Train fraction (<1.0 writes a val split too)."),
     seed: int = typer.Option(0, "--seed", help="Random seed for train/val split."),
+    simplify: float = typer.Option(
+        0.0, "--simplify",
+        help="Polygon simplification epsilon ratio for yolo-seg (0=off, e.g. 0.002).",
+    ),
 ):
     """从 detect 的 COCO 标注导出 ultralytics 训练布局。
 
@@ -457,6 +463,9 @@ def export(
             f"Unknown format: {fmt} (valid: yolo, yolo-seg; COCO annotations "
             "and depth are produced natively by run)"
         )
+        raise typer.Exit(code=2)
+    if simplify < 0 or simplify > 0.5:
+        err_console.print(f"--simplify must be between 0 and 0.5, got {simplify}")
         raise typer.Exit(code=2)
 
     coco_json = Path(cfg.dataset.out_dir) / "annotations.json"
@@ -474,7 +483,7 @@ def export(
     out_dir = Path(cfg.dataset.out_dir) / "ultralytics"
     stats = export_ultralytics(
         coco_json, out_dir, image_dir=cfg.dataset.image_dir, split=split,
-        seed=seed, segmentation=(fmt == "yolo-seg"),
+        seed=seed, segmentation=(fmt == "yolo-seg"), simplify=simplify,
     )
     console.print(
         f"{fmt.upper()} -> [cyan]{out_dir}[/]: train={stats['train']} val={stats['val']} "

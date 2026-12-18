@@ -47,6 +47,11 @@ class DepthCfg(BaseModel):
         description="bf16 model weights on CUDA (see engines; fp16 is not used)",
     )
     batch_size: int = Field(default=4, ge=1, description="Images per GPU batch")
+    process_res: int = Field(
+        default=504, ge=64, le=4096,
+        description="DA3 processing resolution (longest edge; 504 default, "
+        "raise for finer depth at the cost of speed/memory)",
+    )
     prefetch: int = Field(default=4, ge=1, description="Decoded images kept ahead of the GPU")
     write_workers: int = Field(default=2, ge=1, description="Threads writing PNGs while GPU infers")
     png_compression: int = Field(default=3, ge=0, le=9, description="PNG compression (0 fastest, 9 smallest)")
@@ -91,6 +96,11 @@ class DetectCfg(BaseModel):
     )
     seg_format: str = Field(
         default="polygon", description="COCO segmentation format: polygon | rle"
+    )
+    polygon_simplify: float = Field(
+        default=0.0, ge=0.0, le=0.5,
+        description="Douglas-Peucker epsilon ratio for polygon segmentation "
+        "(0 = exact ultralytics-compatible contours, e.g. 0.002 to shrink JSON)",
     )
     fuse_depth: bool = Field(
         default=False,

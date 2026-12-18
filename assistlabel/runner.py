@@ -707,7 +707,9 @@ def make_detect_writer(cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
             else:
                 from .core.geometry import mask_to_coco_segmentation
 
-                segmentation, poly_area = mask_to_coco_segmentation(det.mask)
+                segmentation, poly_area = mask_to_coco_segmentation(
+                    det.mask, epsilon_ratio=cfg.detect.polygon_simplify
+                )
                 area = round(poly_area, 1)
 
             ann = {
@@ -1308,8 +1310,11 @@ def run_pipeline(
             # load OUTSIDE the Progress context: the bar must not render
             # while the model is still loading
             if task == "depth":
-                engine = _load_engine(cfg, registry, cfg.depth.model, cfg.depth.device,
-                                      cfg.depth.half, cfg.download.source)
+                engine = _load_engine(
+                    cfg, registry, cfg.depth.model, cfg.depth.device,
+                    cfg.depth.half, cfg.download.source,
+                    extra_params={"process_res": cfg.depth.process_res},
+                )
             elif task == "detect":
                 if cfg.detect.seg_format == "rle":
                     _check_rle_dependency()  # fail before loading the model

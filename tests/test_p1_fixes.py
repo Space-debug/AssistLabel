@@ -368,6 +368,64 @@ def test_merge_shards_refuses_active_shard(tmp_path):
         lock.release()
 
 
+def test_da3_process_res_affects_batch_key():
+    from assistlabel.engines.depth_anything3 import DepthAnything3Engine
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    default = DepthAnything3Engine("x", {})
+    finer = DepthAnything3Engine("x", {"process_res": 756})
+    assert default.batch_key(img) == (280, 504)
+    assert finer.batch_key(img) == (420, 756)
+
+
+def test_polygon_simplify_reduces_points():
+    from assistlabel.core.geometry import mask_to_coco_segmentation
+
+    mask = np.zeros((120, 120), dtype=np.uint8)
+    cv2.circle(mask, (60, 60), 35, 1, -1)
+    # add a few jagged pixels to make the raw contour verbose
+    for x in range(30, 90, 3):
+        mask[25 + (x % 3), x] = 1
+    seg_raw, area_raw = mask_to_coco_segmentation(mask.astype(bool))
+    seg_simp, area_simp = mask_to_coco_segmentation(
+        mask.astype(bool), epsilon_ratio=0.01
+    )
+    n_raw = sum(len(p) // 2 for p in seg_raw)
+    n_simp = sum(len(p) // 2 for p in seg_simp)
+    assert n_simp < n_raw
+    assert area_raw > 0 and area_simp > 0
+
+
+def test_export_yolo_seg_simplify_reduces_polygon_points(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    cv2.imwrite(str(raw / "a.jpg"), np.zeros((100, 100, 3), np.uint8))
+    zigzag = []
+    for x in range(10, 90, 4):
+        zigzag += [float(x), float(20 if (x // 4) % 2 else 30)]
+    zigzag += [90.0, 80.0, 10.0, 80.0]
+    coco = coco_empty_store(["car"])
+    iid = coco_upsert_image(coco, "a.jpg", 100, 100)
+    coco["annotations"].append({
+        "id": 1, "image_id": iid, "category_id": 1,
+        "segmentation": [zigzag],
+        "bbox": [10.0, 20.0, 80.0, 60.0], "area": 1000, "iscrowd": 0, "score": 0.9,
+    })
+    coco_path = tmp_path / "annotations.json"
+    coco_path.write_text(json.dumps(coco), encoding="utf-8")
+
+    def point_count(out_name: str, simplify: float) -> int:
+        export_ultralytics(
+            coco_path, tmp_path / out_name, image_dir=raw,
+            split=1.0, segmentation=True, simplify=simplify,
+        )
+        label = next((tmp_path / out_name / "labels").rglob("*.txt"))
+        toks = label.read_text(encoding="utf-8").split()
+        return (len(toks) - 1) // 2
+
+    assert point_count("raw_seg", 0.0) > point_count("simp_seg", 0.05)
+
+
 def test_fragment_load_warns_on_corrupt_middle_line(tmp_path):
     from assistlabel.io.annotations import fragment_store_load
 

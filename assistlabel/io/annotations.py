@@ -442,6 +442,20 @@ def _segmentation_polygons(ann: dict, w: float, h: float) -> list[np.ndarray]:
     return polys
 
 
+def _simplify_polygon(poly: np.ndarray, ratio: float) -> np.ndarray:
+    """Douglas-Peucker simplify an (N,2) polygon; ratio is fraction of perimeter."""
+    if ratio <= 0 or len(poly) < 4:
+        return poly
+    import cv2
+
+    contour = poly.reshape(-1, 1, 2).astype(np.float32)
+    eps = float(ratio) * cv2.arcLength(contour, True)
+    approx = cv2.approxPolyDP(contour, eps, True)
+    if len(approx) < 3:
+        return poly
+    return approx.reshape(-1, 2).astype(np.float64)
+
+
 def export_ultralytics(
     coco_json: str | Path,
     out_dir: str | Path,
@@ -450,6 +464,7 @@ def export_ultralytics(
     seed: int = 0,
     copy_fallback: bool = True,
     segmentation: bool = False,
+    simplify: float = 0.0,
 ) -> dict:
     """Write a ready-to-train ultralytics dataset layout from the detect
     COCO store::
@@ -463,7 +478,8 @@ def export_ultralytics(
     (``class cx cy w h``); with ``segmentation=True`` labels are YOLO-seg
     polygons (``class x1 y1 x2 y2 ...``, normalized; RLE masks and polygon
     segmentations are both supported, falling back to the bbox rectangle when
-    a usable mask is absent).
+    a usable mask is absent). ``simplify`` optionally applies Douglas-Peucker
+    simplification (fraction of perimeter) to polygons.
 
     Train/val assignment is a seeded random split over images. Returns a
     stats dict: {"train": n, "val": n}.
@@ -521,6 +537,7 @@ def export_ultralytics(
                         dtype=np.float64,
                     )]
                 for poly in polys:
+                    poly = _simplify_polygon(poly, simplify)
                     xs = np.clip(poly[:, 0] / w, 0.0, 1.0)
                     ys = np.clip(poly[:, 1] / h, 0.0, 1.0)
                     coords = " ".join(

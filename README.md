@@ -105,6 +105,7 @@ depth:
   device: cuda
   half: true                     # bf16 权重（CUDA；DA3 权重仍为 fp32，计算已是 bf16）
   batch_size: 4                  # GPU 批量；显存充足可调到 8~16，OOM 则减小
+  # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
   prefetch: 4                    # 解码预取队列深度（GPU 前保持的就绪图像数）
   write_workers: 2               # PNG/元数据写盘线程（与推理重叠）
   png_compression: 3             # PNG 压缩级别：0 最快 / 9 最小
@@ -119,6 +120,7 @@ detect:
   # prompt_batch: 8              # 每次 forward 解码的提示词数（默认 4；≥16GB 卡可设 8）
   # image_batch: 2               # 每批视觉编码的图像数（默认 1；≥24GB 卡可设 2-4）
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
+  # polygon_simplify: 0.0        # polygon Douglas-Peucker 比例（0=精确；0.002 可显著减小 JSON）
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   prefetch: 2                    # 解码预取队列深度
   write_workers: 2               # COCO 片段编码/RLE 线程（与推理重叠）
@@ -230,14 +232,15 @@ assistlabel status -c run.yaml [--tasks depth,detect]
 ### 3.4 export — 导出训练格式
 
 ```
-assistlabel export -c run.yaml --format yolo [--split 0.75]      # 检测框
-assistlabel export -c run.yaml --format yolo-seg [--split 0.75]  # 实例分割 polygon
+assistlabel export -c run.yaml --format yolo [--split 0.75] [--seed 0]      # 检测框
+assistlabel export -c run.yaml --format yolo-seg [--split 0.75] [--simplify 0.002]  # 实例分割
 ```
 
 从 `annotations.json` 派生 ultralytics 训练布局
 （`images/ labels/ train/val + data.yaml`）。`yolo` 写检测框，
 `yolo-seg` 写 YOLO 分割多边形（同时支持 COCO polygon 与 RLE 掩码，缺失掩码时
-回退为 bbox 矩形）。
+回退为 bbox 矩形；`--simplify` 可选 Douglas-Peucker 简化，减少顶点数）。
+每次导出会先清理旧的 `images/` 与 `labels/`，避免更改 split/seed/类别后残留旧文件。
 
 ### 3.5 viz — 生成可视化
 

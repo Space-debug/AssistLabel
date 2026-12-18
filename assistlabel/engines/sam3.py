@@ -50,6 +50,8 @@ class Sam3Engine(BaseEngine):
         # prompt -> (text encoder output, attention mask); prompts are fixed for
         # a run, so the text encoder is paid once per class, not per image
         self._text_cache: dict[str, tuple] = {}
+        # tuple(prompts) -> stacked (text_embeds, attention_mask) chunk cache
+        self._text_batch_cache: dict[tuple[str, ...], tuple] = {}
 
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         try:
@@ -89,6 +91,7 @@ class Sam3Engine(BaseEngine):
             processor = Sam3Processor(Sam3ImageProcessor(), tokenizer)
         self._processor = processor
         self._text_cache.clear()
+        self._text_batch_cache.clear()
         validate = self.params.get("validate_prompts")
         if validate:
             self.validate_prompts(list(validate))
@@ -104,6 +107,7 @@ class Sam3Engine(BaseEngine):
         self._model = None
         self._processor = None
         self._text_cache.clear()
+        self._text_batch_cache.clear()
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()
 
@@ -216,7 +220,7 @@ class Sam3Engine(BaseEngine):
             return [[] for _ in images_rgb]
 
         torch = self._torch
-        out: list[list[Detection]] = []
+        out: list[list[Detection]] = [[] for _ in images_rgb]
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
             inputs = self._processor(
                 images=list(images_rgb), return_tensors="pt"
@@ -226,22 +230,69 @@ class Sam3Engine(BaseEngine):
                     pixel_values=inputs["pixel_values"]
                 )
             chunk_size = self._prompt_batch
-            for idx, image in enumerate(images_rgb):
-                target = (image.shape[0], image.shape[1])
-                image_vision = self._slice_vision(vision, idx)
-                dets: list[Detection] = []
-                for start in range(0, len(prompts), chunk_size):
-                    chunk = prompts[start:start + chunk_size]
-                    dets_per_prompt = self._decode_chunk(
-                        image_vision, chunk, target, conf_thres,
-                        max_objects_per_prompt, nms_iou,
+            slices = [self._slice_vision(vision, i) for i in range(len(images_rgb))]
+            targets = [(im.shape[0], im.shape[1]) for im in images_rgb]
+            for start in range(0, len(prompts), chunk_size):
+                chunk = prompts[start:start + chunk_size]
+                text_embeds, text_mask = self._text_batch(chunk)
+                if text_mask is None:
+                    for idx, (image_vision, target) in enumerate(zip(slices, targets)):
+                        dets_per_prompt = self._decode_chunk(
+                            image_vision, chunk, target, conf_thres,
+                            max_objects_per_prompt, nms_iou,
+                        )
+                        self._extend_labeled(out[idx], chunk, dets_per_prompt)
+                    continue
+                # Batch this prompt chunk across all images in one decoder
+                # forward (image-major batch layout: each image repeated for
+                # every prompt in the chunk).
+                n_img = len(images_rgb)
+                m_prompt = len(chunk)
+                combined_vision = self._concat_vision(
+                    [self._repeat_vision(v, m_prompt) for v in slices]
+                )
+                pooled = text_embeds.pooler_output.repeat(
+                    (n_img,) + (1,) * (text_embeds.pooler_output.dim() - 1)
+                )
+                mask_rep = text_mask.repeat((n_img,) + (1,) * (text_mask.dim() - 1))
+                with torch.no_grad():
+                    outputs = self._model(
+                        vision_embeds=combined_vision,
+                        text_embeds=types.SimpleNamespace(pooler_output=pooled),
+                        attention_mask=mask_rep,
                     )
-                    for prompt, prompt_dets in zip(chunk, dets_per_prompt):
-                        for det in prompt_dets:
-                            det.label = prompt
-                        dets.extend(prompt_dets)
-                out.append(dets)
+                target_sizes = [t for t in targets for _ in range(m_prompt)]
+                dets_flat = self._postprocess(
+                    outputs, target_sizes, conf_thres,
+                    max_objects_per_prompt, nms_iou,
+                )
+                for idx in range(n_img):
+                    sl = dets_flat[idx * m_prompt:(idx + 1) * m_prompt]
+                    self._extend_labeled(out[idx], chunk, sl)
         return out
+
+    @staticmethod
+    def _extend_labeled(dst: list[Detection], chunk: list[str],
+                        dets_per_prompt: list[list[Detection]]) -> None:
+        for prompt, prompt_dets in zip(chunk, dets_per_prompt):
+            for det in prompt_dets:
+                det.label = prompt
+            dst.extend(prompt_dets)
+
+    def _concat_vision(self, parts):
+        """Concatenate per-image vision embeddings along the batch dim."""
+        return types.SimpleNamespace(
+            fpn_hidden_states=[
+                self._torch.cat([p.fpn_hidden_states[l] for p in parts], dim=0)
+                for l in range(len(parts[0].fpn_hidden_states))
+            ],
+            fpn_position_encoding=[
+                self._torch.cat([p.fpn_position_encoding[l] for p in parts], dim=0)
+                for l in range(len(parts[0].fpn_position_encoding))
+            ],
+            hidden_states=None,
+            attentions=None,
+        )
 
     def infer_pairs(
         self,
@@ -357,14 +408,22 @@ class Sam3Engine(BaseEngine):
 
         Returns ``(text_embeds, attention_mask)`` or ``(None, None)`` when any
         prompt lacks a padding mask (then the caller falls back to a per-prompt
-        forward, matching the model's own expectation).
+        forward, matching the model's own expectation). Chunk results are
+        cached because prompt chunks repeat for every image.
         """
+        key = tuple(prompts)
+        hit = self._text_batch_cache.get(key)
+        if hit is not None:
+            return hit
         cached = [self._text_embedding(p) for p in prompts]
         if any(mask is None for _e, mask in cached):
+            self._text_batch_cache[key] = (None, None)
             return None, None
         pooled = self._torch.cat([e.pooler_output for e, _m in cached], dim=0)
         mask = self._torch.cat([m for _e, m in cached], dim=0)
-        return types.SimpleNamespace(pooler_output=pooled), mask
+        result = (types.SimpleNamespace(pooler_output=pooled), mask)
+        self._text_batch_cache[key] = result
+        return result
 
     def _repeat_vision(self, vision, count: int):
         """Repeat one image's vision embeds across ``count`` prompts.
