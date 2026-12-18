@@ -418,12 +418,30 @@ def status(
             "eta": eta,
         })
 
+    shard_rows = []
+    for sd in sorted(shard_dirs):
+        sm = Manifest(sd / "manifest.jsonl")
+        counts = {t: {"done": 0, "failed": 0} for t in task_list}
+        for rec in sm.records.values():
+            for task in task_list:
+                st = rec.get("tasks", {}).get(task, {}).get("status")
+                if st == "done":
+                    counts[task]["done"] += 1
+                elif st == "failed":
+                    counts[task]["failed"] += 1
+        shard_rows.append({
+            "shard": sd.name,
+            "images": len(sm.records),
+            "tasks": counts,
+        })
+
     if as_json:
         typer.echo(json.dumps({
             "images": len(images),
             "tasks": rows,
             "warnings": warnings,
             "failures": failures,
+            "shards": shard_rows,
         }, ensure_ascii=False))
         return
 
@@ -440,6 +458,19 @@ def status(
             row["eta"],
         )
     console.print(table)
+
+    if shard_rows:
+        stable = Table(title=f"Unmerged shards ({len(shard_rows)})")
+        stable.add_column("shard")
+        stable.add_column("images", justify="right")
+        for task in task_list:
+            stable.add_column(f"{task} done/failed", justify="right")
+        for sr in shard_rows:
+            stable.add_row(
+                sr["shard"], str(sr["images"]),
+                *[f"{sr['tasks'][t]['done']}/{sr['tasks'][t]['failed']}" for t in task_list],
+            )
+        console.print(stable)
 
 
 def _fmt_eta(seconds: float) -> str:

@@ -211,6 +211,20 @@ def test_qa_counts_zero_detection_images_and_reviews_them_first(tmp_path):
     assert sample_review_list(out, n=2)[0] == "empty.png"
 
 
+def test_qa_depth_sampling_spreads_across_dataset(tmp_path):
+    from assistlabel.io.depth_io import save_depth_png
+    from assistlabel.qa import _sample_depth_valid_ratios
+
+    out = tmp_path / "out"
+    depth = out / "depth"
+    depth.mkdir(parents=True)
+    for i in range(10):
+        arr = np.ones((4, 4), np.float32) if i < 5 else np.zeros((4, 4), np.float32)
+        save_depth_png(arr, depth / f"f{i}.png")
+    # evenly spaced picks index 0 (valid) and index 5 (all invalid)
+    assert _sample_depth_valid_ratios(out, limit=2) == [1.0, 0.0]
+
+
 def test_qa_reports_manifest_failures(tmp_path):
     out = tmp_path / "out"
     out.mkdir()

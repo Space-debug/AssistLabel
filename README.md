@@ -196,11 +196,12 @@ assistlabel run -c run.yaml [选项]
 ### 3.2.1 run-batch — 多配置顺序批处理（复用模型）
 
 ```bash
-assistlabel run-batch cfg1.yaml cfg2.yaml [...] [--limit N] [--wait-lock SEC]
+assistlabel run-batch cfg1.yaml cfg2.yaml [...] [--limit N] [--wait-lock SEC] [--unload-between]
 ```
 
 在同一进程内顺序处理多个 `run.yaml`，模型、设备、精度相同的配置会直接复用
 已加载权重（省去每个目录 ~15-40s 的加载时间）；选项与 `run` 基本一致。
+小显存机器可加 `--unload-between`，每个配置结束后释放模型（不复用）。
 
 ### 3.2.2 多 GPU 分片：run --shard-* + merge-shards
 
@@ -217,23 +218,26 @@ assistlabel verify -c run.yaml
 ```
 
 每个 shard 写到 `<out_dir>/shards/shard_<i>/`，`merge-shards` 幂等合并（depth PNG
-优先硬链接，不额外占空间；合并后确认无误可删除 `shards/` 目录）。支持断点续跑：
-中断后对未完成 shard 用同样的 `--shard-index/--shard-count` 重跑即可。
+优先硬链接，不额外占空间；合并会拒绝仍在运行/持有锁的 shard；加 `--cleanup`
+可在合并成功后自动删除 `shards/` 目录）。支持断点续跑：中断后对未完成 shard
+用同样的 `--shard-index/--shard-count` 重跑即可；`--limit` 在分片前全局截断。
 
 ### 3.3 status — 查看进度（只读，不执行处理）
 
 ```
-assistlabel status -c run.yaml [--tasks depth,detect]
+assistlabel status -c run.yaml [--tasks depth,detect] [--json]
 ```
 
-按任务显示 done / failed / pending 与平均耗时、ETA；若类别定义
-在标注后发生过变更，会提示用 `--redo-detect` 重刷。
+按任务显示 done / failed / pending 与平均耗时、ETA；存在未合并 shard 时显示
+各 shard 进度；若类别定义或 detect 参数在标注后变更，会提示用 `--redo-detect`
+重刷。`--json` 输出机器可读进度（含警告与失败原因摘要）。`verify` 同样支持 `--json`。
 
 ### 3.4 export — 导出训练格式
 
 ```
 assistlabel export -c run.yaml --format yolo [--split 0.75] [--seed 0]      # 检测框
 assistlabel export -c run.yaml --format yolo-seg [--split 0.75] [--simplify 0.002]  # 实例分割
+assistlabel export -c run.yaml --format labelme                             # X-AnyLabeling 互操作
 ```
 
 从 `annotations.json` 派生 ultralytics 训练布局
@@ -241,6 +245,7 @@ assistlabel export -c run.yaml --format yolo-seg [--split 0.75] [--simplify 0.00
 `yolo-seg` 写 YOLO 分割多边形（同时支持 COCO polygon 与 RLE 掩码，缺失掩码时
 回退为 bbox 矩形；`--simplify` 可选 Douglas-Peucker 简化，减少顶点数）。
 每次导出会先清理旧的 `images/` 与 `labels/`，避免更改 split/seed/类别后残留旧文件。
+`labelme` 导出每图一个 labelme JSON（polygon/rectangle shapes + score）到 `labelme/`。
 
 ### 3.5 viz — 生成可视化
 
@@ -354,7 +359,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 140 passed, 4 skipped (GPU tests optional)
+pytest tests/ -q   # 152 passed, 4 skipped (GPU tests optional)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

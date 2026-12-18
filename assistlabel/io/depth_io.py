@@ -1,6 +1,5 @@
-"""Depth map I/O: 16-bit PNG (mm) primary format, sidecar metadata,
-pseudo-color visualization. KITTI-style convention: depth_m = pixel / 1000,
-invalid = 0.
+"""Depth map I/O: 16-bit PNG (mm) primary format and pseudo-color
+visualization. KITTI-style convention: depth_m = pixel / 1000, invalid = 0.
 
 All file I/O goes through encode/tofile + fromfile/imdecode: plain
 cv2.imread/imwrite fail silently on Windows paths containing non-ASCII
@@ -9,7 +8,6 @@ characters (e.g. Chinese dataset folder names).
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 from pathlib import Path
@@ -87,12 +85,6 @@ def read_depth_png(path: str | Path) -> np.ndarray:
     return dequantize_uint16_to_m(raw)
 
 
-def save_depth_meta(path: str | Path, **meta) -> None:
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump({"depth_unit": "mm", "scale": DEPTH_SCALE, **meta}, f, ensure_ascii=False, indent=2)
-
-
 def pseudocolor(depth_m: np.ndarray, valid_only: bool = True) -> np.ndarray:
     """Turbo pseudo-color visualization (BGR uint8). Normalization uses the
     1st-99th percentile of valid pixels so outliers don't wash out the image."""
@@ -109,7 +101,3 @@ def pseudocolor(depth_m: np.ndarray, valid_only: bool = True) -> np.ndarray:
     u8 = (norm * 255).astype(np.uint8)
     colormap = getattr(cv2, "COLORMAP_TURBO", cv2.COLORMAP_JET)
     return cv2.applyColorMap(u8, colormap)
-
-
-def save_depth_color(depth_m: np.ndarray, path: str | Path) -> None:
-    imwrite_safe(path, pseudocolor(depth_m))
