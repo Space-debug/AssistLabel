@@ -167,6 +167,38 @@ def fragment_store_load(path: str | Path) -> dict[str, dict]:
     return out
 
 
+def fragment_store_append_many(
+    path: str | Path, fragments: list[dict], *, durable: bool = False
+) -> list[tuple[int, int]]:
+    """Append several fragments in one write; returns ``(offset, length)`` per
+    line in the written file (byte offsets, useful for lazy readers).
+
+    Groups per-image journal writes (one open + one flush/fsync instead of one
+    per image) while preserving the torn-tail repair and durability contract
+    of :func:`fragment_store_append`.
+    """
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    needs_newline = False
+    if p.exists() and p.stat().st_size > 0:
+        with open(p, "rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            needs_newline = rf.read(1) != b"\n"
+    positions: list[tuple[int, int]] = []
+    with open(p, "ab") as f:
+        if needs_newline:
+            f.write(b"\n")
+        for fragment in fragments:
+            line = (json.dumps(fragment, ensure_ascii=False) + "\n").encode("utf-8")
+            start = f.tell()
+            f.write(line)
+            positions.append((start, len(line)))
+        f.flush()
+        if durable:
+            os.fsync(f.fileno())
+    return positions
+
+
 def fragment_store_append(
     path: str | Path, fragment: dict, *, durable: bool = False
 ) -> None:
@@ -178,20 +210,7 @@ def fragment_store_append(
     labels on the next resume). With ``durable=True`` the append is fsynced
     so a power loss cannot lose it after the image is marked done.
     """
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    needs_newline = False
-    if p.exists() and p.stat().st_size > 0:
-        with open(p, "rb") as rf:
-            rf.seek(-1, os.SEEK_END)
-            needs_newline = rf.read(1) != b"\n"
-    with open(p, "a", encoding="utf-8") as f:
-        if needs_newline:
-            f.write("\n")
-        f.write(json.dumps(fragment, ensure_ascii=False) + "\n")
-        f.flush()
-        if durable:
-            os.fsync(f.fileno())
+    fragment_store_append_many(path, [fragment], durable=durable)
 
 
 def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None:

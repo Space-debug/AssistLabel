@@ -65,6 +65,7 @@ depth:
   batch_size: 4                # GPU batch; raise on big VRAM (8-16), lower on OOM
   # process_res: 504           # DA3 processing resolution (longest edge)
   prefetch: 4                  # decoded images kept ready ahead of the GPU
+  prefetch_workers: 2          # parallel decode threads (raise for 4K JPEG-heavy data)
   write_workers: 4             # PNG write threads overlapping inference (2 for low-core CPUs)
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
 
@@ -81,6 +82,7 @@ detect:
   # polygon_simplify: 0.0      # polygon Douglas-Peucker epsilon (0=exact; 0.002 shrinks JSON)
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   prefetch: 2                  # decoded images kept ready ahead of the GPU
+  prefetch_workers: 2          # parallel decode threads feeding the prefetch queue
   write_workers: 2             # COCO fragment/RLE write threads overlapping inference
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
     car: "car"

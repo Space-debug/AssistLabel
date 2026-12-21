@@ -65,6 +65,10 @@ class DepthCfg(BaseModel):
         "raise for finer depth at the cost of speed/memory)",
     )
     prefetch: int = Field(default=4, ge=1, description="Decoded images kept ahead of the GPU")
+    prefetch_workers: int = Field(
+        default=2, ge=1,
+        description="Parallel decode threads feeding the prefetch queue",
+    )
     write_workers: int = Field(default=4, ge=1, description="Threads writing PNGs while GPU infers")
     png_compression: int = Field(
         default=1, ge=0, le=9,
@@ -125,6 +129,10 @@ class DetectCfg(BaseModel):
         "(depth_median_m/min/max/valid_ratio) to each COCO annotation",
     )
     prefetch: int = Field(default=2, ge=1, description="Decoded images kept ahead of the GPU")
+    prefetch_workers: int = Field(
+        default=2, ge=1,
+        description="Parallel decode threads feeding the prefetch queue",
+    )
     write_workers: int = Field(default=2, ge=1, description="Threads encoding COCO fragments while GPU infers")
     classes: dict[str, str | DetectClassSpec] = Field(
         default_factory=dict,

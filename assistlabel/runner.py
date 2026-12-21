@@ -27,8 +27,10 @@ import queue
 import shutil
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +60,7 @@ from .io.annotations import (
     coco_save,
     coco_write_from_fragments,
     fragment_store_append,
+    fragment_store_append_many,
     fragment_store_load,
     fragment_store_path,
     fragment_store_rewrite,
@@ -206,25 +209,99 @@ def _warmup_task(progress: Progress, label: str) -> Callable[[], None]:
     return clear
 
 
-def _start_decode_producer(images: list[Path], maxsize: int):
-    """Start a daemon thread decoding images ahead of the GPU.
+class _DecodeProducer:
+    """Decode images ahead of the GPU, optionally in parallel, order-preserving.
 
-    Returns ``(queue, sentinel)``; items are ``(path, rgb, error)`` tuples
-    (``rgb`` is None on decode failure) and ``sentinel`` marks completion.
+    Items are ``(path, rgb, error, source_hash)`` tuples (``rgb`` is None on
+    decode failure; the hash is computed from the same bytes decoded so the
+    write/ingest path never re-reads the source file). Decode is CPU-bound and
+    releases the GIL inside OpenCV/numpy, so multiple workers scale on
+    high-resolution datasets. A stop event lets the phase shut the producer
+    down cleanly on Ctrl+C / fatal errors instead of leaking a blocked daemon
+    thread and its queued images.
     """
-    q: queue.Queue = queue.Queue(maxsize=max(2, maxsize))
-    sentinel = object()
 
-    def produce() -> None:
-        for p in images:
+    def __init__(self, images: list[Path], maxsize: int, workers: int = 1):
+        self.q: queue.Queue = queue.Queue(maxsize=max(2, maxsize))
+        self.sentinel = object()
+        self._images = list(images)
+        self._workers = max(1, int(workers))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="assistlabel-decode",
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _put(self, item: Any) -> bool:
+        while not self._stop.is_set():
             try:
-                q.put((p, _read_image_rgb(p), None))
-            except Exception as exc:  # noqa: BLE001 - corrupt / undecodable file
-                q.put((p, None, exc))
-        q.put(sentinel)
+                self.q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
 
-    threading.Thread(target=produce, daemon=True).start()
-    return q, sentinel
+    @staticmethod
+    def _decode(path: Path) -> tuple[Path, np.ndarray | None, Exception | None, str | None]:
+        try:
+            rgb, digest = _read_image_rgb_and_hash(path)
+            return path, rgb, None, digest
+        except Exception as exc:  # noqa: BLE001 - corrupt / undecodable file
+            return path, None, exc, None
+
+    def _run(self) -> None:
+        try:
+            if self._workers <= 1:
+                for p in self._images:
+                    if self._stop.is_set():
+                        return
+                    if not self._put(self._decode(p)):
+                        return
+            else:
+                with ThreadPoolExecutor(max_workers=self._workers) as pool:
+                    it = iter(self._images)
+                    inflight: deque[Future] = deque()
+                    window = max(self._workers, self.q.maxsize + self._workers - 1)
+                    exhausted = False
+                    while not self._stop.is_set():
+                        while not exhausted and len(inflight) < window:
+                            try:
+                                p = next(it)
+                            except StopIteration:
+                                exhausted = True
+                                break
+                            inflight.append(pool.submit(self._decode, p))
+                        if not inflight:
+                            break
+                        fut = inflight.popleft()
+                        while True:
+                            try:
+                                item = fut.result(timeout=0.1)
+                                break
+                            except FuturesTimeoutError:
+                                if self._stop.is_set():
+                                    return
+                        if not self._put(item):
+                            return
+                        if exhausted and not inflight:
+                            break
+            self._put(self.sentinel)
+        except Exception as exc:  # noqa: BLE001 - defensive: never hang the consumer
+            self._put((self._images[0] if self._images else Path(""), None, exc, None))
+            self._put(self.sentinel)
+
+
+def _start_decode_producer(images: list[Path], maxsize: int, workers: int = 1):
+    """Start a decode producer.
+
+    Returns ``(queue, sentinel)`` for callers that don't need lifecycle
+    control; pipeline phases use :class:`_DecodeProducer` directly.
+    """
+    producer = _DecodeProducer(images, maxsize, workers)
+    return producer.q, producer.sentinel
 
 
 def _add_failure(report: RunReport, task: str, path: Path | str, error: str) -> None:
@@ -277,12 +354,43 @@ def _import(symbol: str, module: str) -> Any:
     return getattr(importlib.import_module(module), symbol)
 
 
+_IMREAD_RGB = getattr(cv2, "IMREAD_COLOR_RGB", None)
+
+
+def _image_hash_from_bytes(data: np.ndarray) -> str:
+    """Same digest as ``dataset.file_hash`` but using already-read file bytes."""
+    h = hashlib.sha1()
+    h.update(int(data.size).to_bytes(8, "little"))
+    h.update(memoryview(data[: 64 * 1024]))
+    return h.hexdigest()[:16]
+
+
 def _read_image_rgb(path: Path) -> np.ndarray:
     data = np.fromfile(str(path), dtype=np.uint8)  # windows-safe unicode paths
+    if _IMREAD_RGB is not None:
+        img = cv2.imdecode(data, _IMREAD_RGB)
+        if img is None:
+            raise IOError(f"Cannot decode image: {path}")
+        return img
     img = cv2.imdecode(data, cv2.IMREAD_COLOR)
     if img is None:
         raise IOError(f"Cannot decode image: {path}")
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+
+def _read_image_rgb_and_hash(path: Path) -> tuple[np.ndarray, str]:
+    """Decode once and compute the content hash from the same file bytes."""
+    data = np.fromfile(str(path), dtype=np.uint8)
+    digest = _image_hash_from_bytes(data)
+    if _IMREAD_RGB is not None:
+        img = cv2.imdecode(data, _IMREAD_RGB)
+        if img is None:
+            raise IOError(f"Cannot decode image: {path}")
+        return img, digest
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None:
+        raise IOError(f"Cannot decode image: {path}")
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB), digest
 
 
 def _write_image_jpg(path: Path, img_bgr: np.ndarray) -> None:
@@ -333,8 +441,9 @@ def make_depth_writer(
 
         save_depth_png(depth, paths["depth_png"], compression=cfg.depth.png_compression)
         dh, dw = depth.shape[:2]
+        source_hash = result.get("_source_hash") or file_hash(image_path)
         return {
-            "source_image_hash": file_hash(image_path),
+            "source_image_hash": source_hash,
             "model": cfg.depth.model,
             "depth_saturated_ratio": round(saturated_ratio, 6),
             "depth_width": int(dw),
@@ -389,7 +498,11 @@ class _DepthPhase:
         self.write = make_depth_writer(cfg)
         self.batch_size = max(1, cfg.depth.batch_size)
         self.phase_failed = 0
-        self.q, self.sentinel = _start_decode_producer(images, cfg.depth.prefetch)
+        self.producer = _DecodeProducer(
+            images, cfg.depth.prefetch, cfg.depth.prefetch_workers
+        )
+        self.q = self.producer.q
+        self.sentinel = self.producer.sentinel
         self.write_pool = ThreadPoolExecutor(
             max_workers=max(1, cfg.depth.write_workers)
         )
@@ -418,9 +531,9 @@ class _DepthPhase:
         self.manifest.maybe_save(5.0)
 
     def _infer_results(
-        self, items: list[tuple[Path, np.ndarray]]
+        self, items: list[tuple[Path, np.ndarray, str | None]]
     ) -> list[dict[str, Any]]:
-        imgs = [im for _p, im in items]
+        imgs = [item[1] for item in items]
         try:
             t0 = time.perf_counter()
             out: list[Any] = self.engine.infer_batch(imgs)
@@ -432,12 +545,19 @@ class _DepthPhase:
             if _is_fatal_cuda_error(exc):
                 raise
             self.runtime_batch = max(1, self.runtime_batch // 2)
+            try:
+                torch = getattr(self.engine, "_torch", None)
+                if torch is not None and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
             console.print(
                 f"[yellow]depth: batch inference failed, halving runtime batch to "
                 f"{self.runtime_batch} for the rest of this run[/]"
             )
             out = []
-            for _p, im in items:
+            for item in items:
+                im = item[1]
                 try:
                     t0 = time.perf_counter()
                     res = self.engine.infer(im)
@@ -453,11 +573,11 @@ class _DepthPhase:
 
     def _submit_writes(
         self,
-        items: list[tuple[Path, np.ndarray]],
+        items: list[tuple[Path, np.ndarray, str | None]],
         results: list[dict[str, Any]],
     ) -> list[Future]:
         futs: list[Future] = []
-        for (path, _img), res in zip(items, results):
+        for (path, _img, digest), res in zip(items, results):
             if isinstance(res, dict) and "__error__" in res:
                 self.phase_failed += 1
                 _fail_image(
@@ -465,6 +585,8 @@ class _DepthPhase:
                     "depth", path, res["__error__"],
                 )
                 continue
+            if isinstance(res, dict) and digest:
+                res.setdefault("_source_hash", digest)
             futs.append(
                 self.write_pool.submit(
                     _depth_write_worker, self.write, self.manifest, path, res
@@ -472,7 +594,7 @@ class _DepthPhase:
             )
         return futs
 
-    def _flush(self, batch: list[tuple[Path, np.ndarray]]) -> None:
+    def _flush(self, batch: list[tuple[Path, np.ndarray, str | None]]) -> None:
         if not batch:
             return
         results = self._infer_results(batch)      # GPU busy
@@ -487,14 +609,14 @@ class _DepthPhase:
             self._collect(done_futs)
 
     def run(self) -> int:
-        batch: list[tuple[Path, np.ndarray]] = []
+        batch: list[tuple[Path, np.ndarray, str | None]] = []
         batch_key: tuple | None = None
         try:
             while True:
                 item = self.q.get()
                 if item is self.sentinel:
                     break
-                path, img, err = item
+                path, img, err, digest = item
                 if err is not None:
                     self.phase_failed += 1
                     _fail_image(
@@ -511,13 +633,14 @@ class _DepthPhase:
                 ):
                     self._flush(batch)
                     batch = []
-                batch.append((path, img))
+                batch.append((path, img, digest))
                 batch_key = key
             self._flush(batch)
             self._drain()
         finally:
             # always drain in-flight writes on Ctrl+C / engine errors so their
             # manifest marks land before run_pipeline saves and releases the lock
+            self.producer.stop()
             self.write_pool.shutdown(wait=True)
             self._drain()
             self.clear_warmup()
@@ -811,8 +934,12 @@ def make_detect_writer(
     cfg: RunConfig, prompts_by_class: list[tuple[str, str]],
     class_ids: dict[str, int],
     conf_by_class: dict[str, float] | None = None,
-) -> Callable[[Path, np.ndarray, list[Detection]], dict[str, Any]]:
-    """fn(image_path, rgb, dets) -> fragment for the COCO store.
+) -> Callable[[Path, np.ndarray | tuple[int, int], list[Detection]], dict[str, Any]]:
+    """fn(image_path, rgb_or_size, dets) -> fragment for the COCO store.
+
+    Accepts either the full RGB image (kept for direct callers/tests) or an
+    ``(h, w)`` tuple; the pipeline passes only the size so write futures do
+    not retain multi-megabyte decoded images.
 
     Returns a COCO fragment (image entry + polygon/RLE annotations, standard
     fields only). dets arrive labeled with their SAM3 prompt; the prompt ->
@@ -827,10 +954,13 @@ def make_detect_writer(
     conf_by_class = conf_by_class or {}
 
     def write(
-        image_path: Path, rgb: np.ndarray, dets: list[Detection]
+        image_path: Path, rgb: np.ndarray | tuple[int, int], dets: list[Detection]
     ) -> dict[str, Any]:
         paths = out_paths(cfg.dataset.out_dir, image_path, cfg.dataset.image_dir)
-        h, w = rgb.shape[:2]
+        if isinstance(rgb, tuple):
+            h, w = int(rgb[0]), int(rgb[1])
+        else:
+            h, w = rgb.shape[:2]
 
         # dets arrive labeled with their SAM3 prompt -> map to ontology class,
         # then apply the per-class effective threshold (override or global)
@@ -961,16 +1091,18 @@ def _load_ontology_fragments(
 
 def _detect_write_worker(
     write: Callable[..., dict[str, Any]], manifest: Manifest, ontology_hash: str,
-    image_path: Path, rgb: np.ndarray, dets: list[Detection],
+    image_path: Path, image_size: tuple[int, int], dets: list[Detection],
 ) -> tuple[str, bool, str | None, dict[str, Any] | None]:
-    """Runs inside the write pool: semantic + viz, returns the COCO fragment.
+    """Runs inside the write pool: encodes the COCO fragment.
 
-    Success is *not* marked here: the caller marks ``done`` only after the
-    fragment has been persisted to annotations.json, so a crash can never leave
-    a ``done`` record whose labels are missing from the COCO file.
+    Only the ``(h, w)`` size is passed (not the decoded RGB array) so queued
+    futures do not pin full-resolution images in memory. Success is *not*
+    marked here: the caller marks ``done`` only after the fragment has been
+    persisted to annotations.json, so a crash can never leave a ``done``
+    record whose labels are missing from the COCO file.
     """
     try:
-        fragment = write(image_path, rgb, dets)
+        fragment = write(image_path, image_size, dets)
         return str(image_path), True, None, fragment
     except Exception as exc:  # noqa: BLE001
         manifest.mark(str(image_path), "detect", STATUS_FAILED, error=str(exc))
@@ -1251,14 +1383,26 @@ class _DetectPhase:
         self.write = make_detect_writer(
             cfg, self.prompts_by_class, self.class_ids, self.conf_by_class
         )
-        self.q, self.sentinel = _start_decode_producer(images, cfg.detect.prefetch)
+        self.producer = _DecodeProducer(
+            images, cfg.detect.prefetch, cfg.detect.prefetch_workers
+        )
+        self.q = self.producer.q
+        self.sentinel = self.producer.sentinel
         self.write_pool = ThreadPoolExecutor(
             max_workers=max(1, cfg.detect.write_workers)
         )
         self.futs: list[Future] = []
+        self.max_pending_writes = max(2, max(1, cfg.detect.write_workers) * 2)
         self.detect_seconds: dict[str, float] = {}
+        # populated by the decode producer and consumed at ingest so the main
+        # thread never re-opens source images just to compute their hash
+        self.source_hashes: dict[str, str | None] = {}
         self.clear_warmup = _warmup_task(progress, "sam3 warmup")
         self.phase_failed = 0
+        self._prep_stop = threading.Event()
+        self._prep_thread: threading.Thread | None = None
+        self._prepared_q: queue.Queue | None = None
+        self._prep_sentinel = object()
         # Append-only journal: one flushed line per image, annotations.json is
         # rebuilt once at the end (full rewrites here were O(N^2) on big datasets).
         self.durable = durable_writes_enabled()
@@ -1272,15 +1416,18 @@ class _DetectPhase:
     def _ingest(self, done: list) -> None:
         """Persist each fragment, then publish ``done``; advance progress."""
         n = 0
+        ready: list[tuple[str, float | None, str | None, dict | None, str, int]] = []
         for f in done:
             path, ok, err, fragment = f.result()
             sec = self.detect_seconds.pop(path, None)
+            digest = self.source_hashes.pop(path, None)
             n += 1
             if not ok:
                 self.phase_failed += 1
                 _add_failure(self.report, "detect", path, err)
                 continue
-            self.report.processed += 1
+            stored = None
+            name = ""
             n_objects = 0
             if fragment:
                 name = fragment["image"]["file_name"]
@@ -1289,21 +1436,36 @@ class _DetectPhase:
                     "ontology_hash": self.ontology_hash,
                     "ontology_order_hash": self.order_hash,
                 }
-                try:
-                    fragment_store_append(
-                        self.journal_path, stored, durable=self.durable
-                    )
-                except Exception as exc:  # noqa: BLE001 - disk full, etc.
-                    if _is_disk_full_error(exc):
-                        raise
-                    error = f"journal write failed: {exc}"
+                n_objects = len(fragment["annotations"])
+            ready.append((path, sec, digest, stored, name, n_objects))
+
+        # Persist all ready fragments in one append + one fsync instead of
+        # opening/fsyncing the journal once per image on the main thread.
+        to_append = [item[3] for item in ready if item[3] is not None]
+        write_error: str | None = None
+        positions: list[tuple[int, int]] | None = None
+        if to_append:
+            try:
+                positions = fragment_store_append_many(
+                    self.journal_path, to_append, durable=self.durable
+                )
+            except Exception as exc:  # noqa: BLE001 - disk full, etc.
+                if _is_disk_full_error(exc):
+                    raise
+                write_error = f"journal write failed: {exc}"
+        pos_iter = iter(positions) if positions is not None else None
+
+        for path, sec, digest, stored, name, n_objects in ready:
+            if stored is not None:
+                if pos_iter is None:
+                    error = write_error or "journal write failed"
                     self.manifest.mark(path, "detect", STATUS_FAILED, error=error)
-                    self.report.processed -= 1
                     self.phase_failed += 1
                     _add_failure(self.report, "detect", path, error)
                     continue
+                next(pos_iter)  # byte offset (used by lazy journal stores)
                 self.fragments[name] = stored
-                n_objects = len(fragment["annotations"])
+            self.report.processed += 1
             # done only after the fragment is on disk
             extra = {
                 "n_objects": n_objects,
@@ -1314,10 +1476,13 @@ class _DetectPhase:
             }
             if sec is not None:
                 extra["seconds"] = sec
-            try:
-                extra["source_image_hash"] = file_hash(path)
-            except OSError:
-                pass
+            if digest:
+                extra["source_image_hash"] = digest
+            else:
+                try:
+                    extra["source_image_hash"] = file_hash(path)
+                except OSError:
+                    pass
             self.manifest.mark(path, "detect", STATUS_DONE, **extra)
         self.progress.advance(self.pid, n)
         self.manifest.maybe_save(5.0)
@@ -1353,16 +1518,18 @@ class _DetectPhase:
         fragment_store_rewrite(self.journal_path, self.fragments)
 
     def _process_batch(
-        self, items: list[tuple[Path, np.ndarray]], prepared: Any = None
+        self,
+        items: list[tuple[Path, np.ndarray, str | None]],
+        prepared: Any = None,
     ) -> None:
         t0 = time.perf_counter()
-        rgbs = [rgb for _p, rgb in items]
+        rgbs = [item[1] for item in items]
         if prepared is not None and self.inference.can_prefetch():
             results = self.inference.infer_batch_images_prepared(rgbs, prepared)
         else:
             results = self.inference.infer_batch_images(rgbs)
         per = round((time.perf_counter() - t0) / max(len(items), 1), 4)
-        for (path, rgb), (dets, err) in zip(items, results):
+        for (path, rgb, digest), (dets, err) in zip(items, results):
             if err is not None:
                 self.phase_failed += 1
                 _fail_image(
@@ -1372,20 +1539,35 @@ class _DetectPhase:
                 continue
             self.clear_warmup()
             self.detect_seconds[str(path)] = per
+            self.source_hashes[str(path)] = digest
+            image_size = (int(rgb.shape[0]), int(rgb.shape[1]))
             self.futs.append(self.write_pool.submit(
                 _detect_write_worker, self.write, self.manifest,
-                self.ontology_hash, path, rgb, dets,
+                self.ontology_hash, path, image_size, dets,
             ))
+            # Backpressure: never let queued write futures accumulate without
+            # bound (each holds its Detection masks until the fragment encoder
+            # finishes). Ingest the oldest one synchronously when over budget.
+            while len(self.futs) > self.max_pending_writes:
+                self._ingest([self.futs.pop(0)])
         self._drain_finished()
 
     def _prefetch_batches(self) -> None:
-        batch: list[tuple[Path, np.ndarray | None, Exception | None]] = []
-        while True:
-            item = self.q.get()
+        batch: list[tuple[Path, np.ndarray | None, Exception | None, str | None]] = []
+        while not self._prep_stop.is_set():
+            try:
+                item = self.q.get(timeout=0.1)
+            except queue.Empty:
+                continue
             if item is self.sentinel:
                 if batch:
                     self._emit_prepared_batch(batch)
-                self._prepared_q.put(self._prep_sentinel)
+                while not self._prep_stop.is_set():
+                    try:
+                        self._prepared_q.put(self._prep_sentinel, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
                 return
             batch.append(item)
             if len(batch) >= max(1, self.inference.runtime_image_batch):
@@ -1393,29 +1575,36 @@ class _DetectPhase:
                 batch = []
 
     def _emit_prepared_batch(self, batch: list) -> None:
-        valid_rgbs = [rgb for _path, rgb, err in batch if err is None]
+        if self._prep_stop.is_set():
+            return
+        valid_rgbs = [rgb for _path, rgb, err, _digest in batch if err is None]
         prepared = None
         if valid_rgbs:
             try:
                 prepared = self.engine.prepare_images(valid_rgbs)
             except Exception:  # noqa: BLE001 - fall back to in-line preprocessing
                 prepared = None
-        self._prepared_q.put((batch, prepared))
+        while not self._prep_stop.is_set():
+            try:
+                self._prepared_q.put((batch, prepared), timeout=0.1)
+                return
+            except queue.Full:
+                continue
 
     def run(self) -> int:
-        pending_batch: list[tuple[Path, np.ndarray]] = []
+        pending_batch: list[tuple[Path, np.ndarray, str | None]] = []
         pending_exc: BaseException | None = None
         use_prefetch = (
             self.inference.can_prefetch()
             and self.inference.runtime_image_batch > 1
         )
         if use_prefetch:
-            self._prepared_q: queue.Queue = queue.Queue(maxsize=2)
-            self._prep_sentinel = object()
-            threading.Thread(
+            self._prepared_q = queue.Queue(maxsize=2)
+            self._prep_thread = threading.Thread(
                 target=self._prefetch_batches, daemon=True,
                 name="assistlabel-detect-prep",
-            ).start()
+            )
+            self._prep_thread.start()
         try:
             if use_prefetch:
                 while True:
@@ -1423,8 +1612,8 @@ class _DetectPhase:
                     if item is self._prep_sentinel:
                         break
                     batch_items, prepared = item
-                    valid: list[tuple[Path, np.ndarray]] = []
-                    for path, rgb, err in batch_items:
+                    valid: list[tuple[Path, np.ndarray, str | None]] = []
+                    for path, rgb, err, digest in batch_items:
                         if err is not None:
                             self.phase_failed += 1
                             _fail_image(
@@ -1433,15 +1622,16 @@ class _DetectPhase:
                             )
                             self._drain_finished()
                         else:
-                            valid.append((path, rgb))
+                            valid.append((path, rgb, digest))
                     if valid:
                         self._process_batch(valid, prepared=prepared)
+                    prepared = None
             else:
                 while True:
                     item = self.q.get()
                     if item is self.sentinel:
                         break
-                    path, rgb, err = item
+                    path, rgb, err, digest = item
                     if err is not None:
                         self.phase_failed += 1
                         _fail_image(
@@ -1450,7 +1640,7 @@ class _DetectPhase:
                         )
                         self._drain_finished()
                         continue
-                    pending_batch.append((path, rgb))
+                    pending_batch.append((path, rgb, digest))
                     if len(pending_batch) >= self.inference.runtime_image_batch:
                         self._process_batch(pending_batch)
                         pending_batch.clear()
@@ -1463,8 +1653,14 @@ class _DetectPhase:
             pending_exc = exc
             raise
         finally:
-            # also runs on Ctrl+C: finish outstanding writes and publish journal
+            # also runs on Ctrl+C: stop background threads, finish outstanding
+            # writes and publish journal
             try:
+                self._prep_stop.set()
+                self.producer.stop()
+                if self._prep_thread is not None:
+                    self._prep_thread.join(timeout=1.0)
+                    self._prep_thread = None
                 self.write_pool.shutdown(wait=True)
                 if self.futs:
                     self._ingest(self.futs)
