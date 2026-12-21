@@ -125,6 +125,7 @@ detect:
   nms_iou: 0.7                   # 类内 NMS
   # prompt_batch: 8              # 每次 forward 解码的提示词数（默认按显存自动：≥40GB 最多 22，≥24GB 最多 16，否则 8）
   # image_batch: 8               # 每批视觉编码的图像数（默认按显存自动：≥40GB→8, ≥20GB→4, ≥12GB→2）
+  # decode_batch: 16             # 解码器合批上限（默认 16 内存安全；32/64 约 +4% 速度但 +8GB 显存）
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.002      # 大标注量/大目标场景推荐 0.002，可显著减小 JSON/fragment 体积（默认 0 保持精确）
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
@@ -355,11 +356,14 @@ autotune 约需 4.5~5s 且瞬时占 ~37GB，24/40GB 卡会 OOM；稳态仅快约
 
 SAM3 检测阶段：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用
 （阶段开始、预取线程启动前一次性预编码全部 prompt，避免首批推理持锁阻塞预取）；
+在 CUDA 下预处理线程会提前把 `pixel_values` 转成 bf16（与 autocast 数值一致，
+H2D 约 10ms→5ms/8 图、CPU 缓冲 97→49MB）；
 多个提示词在 decoder 侧合批（`detect.prompt_batch`，默认 8；<16GB 卡可降到 4，
 OOM 会自动减半重试）；
 可用 `detect.image_batch`（默认按显存自动：≥40GB→8, ≥20GB→4, ≥12GB→2, 否则 1）把多张图的视觉+解码合批，
-内部 decoder decode_batch 固定上限 16（实测 8 图×8 提示 decode16 峰值 8.9GB
-vs decode64 的 22.7GB 且耗时相同；不再随显存自动放宽）；解码失败会先减半
+内部 decoder decode_batch 默认上限 16（实测 8 图×5 提示 decode40/64 仅快 ~4%
+但显存峰值 8.8→16.3GB，故默认保持内存安全；显存充足可用 `detect.decode_batch`
+显式调高）；解码失败会先减半
 `prompt_batch` 重试，再降级逐提示词。显存侧：只重复不同 prompt 共享视图中
 DETR 消费的 FPN 层，其余层零拷贝切片；vision 编码后立即释放 `pixel_values`；
 mask 批量 D2H 按 64MB 字节预算分块，并复制为独立数组（避免行视图长期持有整块
@@ -436,7 +440,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 216 passed, 5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 217 passed, 5 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

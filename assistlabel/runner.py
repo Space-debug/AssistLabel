@@ -1502,6 +1502,9 @@ class _DetectInference:
         self.engine = engine
         self.prompt_texts = prompt_texts
         self.conf_floor = conf_floor
+        params = getattr(engine, "params", None)
+        if isinstance(params, dict) and cfg.detect.decode_batch is not None:
+            params["decode_batch"] = max(1, int(cfg.detect.decode_batch))
         _auto_detect_batching(cfg, engine, len(prompt_texts))
         self.runtime_image_batch = _auto_image_batch(cfg, engine)
         self.fallback_warned = False

@@ -115,6 +115,13 @@ class DetectCfg(BaseModel):
         "auto from GPU memory (>=40GB: 8, >=20GB: 4, >=12GB: 2, else 1); "
         "set an explicit int to override.",
     )
+    decode_batch: int | None = Field(
+        default=None,
+        ge=1,
+        description="Combined decoder batch (images * prompts per forward); "
+        "None = memory-safe 16. Raising (32/64) gives ~4% speedup at +8GB "
+        "VRAM on 80GB-class cards.",
+    )
     seg_format: str = Field(
         default="polygon", description="COCO segmentation format: polygon | rle"
     )

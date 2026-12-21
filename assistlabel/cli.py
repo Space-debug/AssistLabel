@@ -79,6 +79,7 @@ detect:
   nms_iou: 0.7
   # prompt_batch: 8             # prompts decoded per forward (default 8; lower on <16GB)
   # image_batch: 8              # images sharing one vision forward (default: auto by VRAM)
+  # decode_batch: 16            # combined decoder batch cap (16 memory-safe; 32/64 ~+4% speed, +8GB)
   seg_format: polygon           # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.002    # recommended 0.002 for large datasets (default 0 = exact)
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注

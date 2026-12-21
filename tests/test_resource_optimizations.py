@@ -618,6 +618,19 @@ def test_quantize_reuses_precomputed_valid_mask():
     assert b[1, 1] == 65535
 
 
+def test_detect_decode_batch_config_overrides_auto():
+    from assistlabel.runner import _DetectInference
+
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": "/tmp/raw", "out_dir": "/tmp/out"},
+        "detect": {"classes": {"car": "car"}, "decode_batch": 32},
+    })
+    assert cfg.detect.decode_batch == 32
+    engine = SimpleNamespace(params={})
+    _DetectInference(cfg, engine, ["car"], 0.5)
+    assert engine.params["decode_batch"] == 32
+
+
 def test_detect_phase_prewarms_prompts_before_prefetch(tmp_path):
     import io
 
