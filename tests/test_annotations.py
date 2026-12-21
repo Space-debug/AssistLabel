@@ -1,3 +1,4 @@
+import json
 import numpy as np
 import pytest
 
@@ -105,3 +106,52 @@ def test_export_ultralytics_from_coco(tmp_path):
     assert cls == "0"  # category_id 1 -> YOLO class 0
     assert all(0.0 < float(v) < 1.0 for v in (cx, cy, w, h))
     assert f"nc: 1" in (out / "data.yaml").read_text()
+
+
+def test_coco_streaming_header_and_annotation_groups(tmp_path):
+    from assistlabel.io.annotations import (
+        coco_header_streamable,
+        coco_save,
+        iter_coco_annotation_groups,
+    )
+
+    store = coco_empty_store(["car"])
+    iid1 = coco_upsert_image(store, "a.png", 10, 10)
+    iid2 = coco_upsert_image(store, "b.png", 10, 10)
+    for n, iid in enumerate((iid1, iid1, iid2), start=1):
+        store["annotations"].append({
+            "id": n, "image_id": iid, "category_id": 1,
+            "segmentation": [], "bbox": [0, 0, 1, 1], "area": 1,
+            "iscrowd": 0, "score": 0.9,
+        })
+    path = tmp_path / "annotations.json"
+    coco_save(store, path)
+    header = coco_header_streamable(path)
+    assert header is not None
+    categories, images = header
+    assert categories == store["categories"] and images == store["images"]
+    groups = list(iter_coco_annotation_groups(path))
+    assert [(iid, len(anns)) for iid, anns in groups] == [(iid1, 2), (iid2, 1)]
+
+    # non-contiguous annotations (e.g. category-major external COCO) signal fallback
+    bad = tmp_path / "bad.json"
+    bad_text = json.dumps({
+        "categories": store["categories"],
+        "images": store["images"],
+        "annotations": [
+            store["annotations"][0], store["annotations"][2],
+            store["annotations"][1],
+        ],
+    })
+    bad.write_text(bad_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="non-contiguous"):
+        list(iter_coco_annotation_groups(bad))
+
+    # legacy order (images, annotations, categories) is not streamable -> fallback
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({
+        "images": store["images"],
+        "annotations": store["annotations"],
+        "categories": store["categories"],
+    }), encoding="utf-8")
+    assert coco_header_streamable(legacy) is None

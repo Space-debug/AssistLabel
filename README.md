@@ -194,6 +194,7 @@ assistlabel run -c run.yaml [选项]
 | `--force` | 跳过磁盘剩余空间预检 |
 | `--wait-lock SEC` | 等待其他进程释放 manifest 锁的最长秒数（默认 0 立即失败） |
 | `--shard-index I --shard-count N` | 多 GPU 分片：仅处理第 I/N 份图像，写入 `out_dir/shards/shard_I`（完成后用 `merge-shards` 合并） |
+| `--gpus N` | 自动拉起 N 个 GPU shard 子进程并等待，全部成功后自动 `merge-shards`；日志写入 `out_dir/shards/logs/`（使用 `CUDA_VISIBLE_DEVICES` 中前 N 个设备） |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
 关键元数据（manifest / COCO / journal）默认执行 fsync 落盘；若使用慢速网络盘等可设环境变量 `ASSISTLABEL_FSYNC=0` 关闭以获得更高吞吐（进程崩溃仍可续跑/`verify` 修复，但不保证掉电瞬间的持久性）。
@@ -211,7 +212,10 @@ assistlabel run-batch cfg1.yaml cfg2.yaml [...] [--limit N] [--wait-lock SEC] [-
 ### 3.2.2 多 GPU 分片：run --shard-* + merge-shards
 
 ```bash
-# 8 卡并行处理同一个数据集（各 shard 独立 manifest/锁，互不冲突）
+# 一条命令自动拉起 8 个 shard 进程、等待并在全部成功后合并
+assistlabel run -c run.yaml --gpus 8
+
+# 或者手动分片（各 shard 独立 manifest/锁，互不冲突）
 for i in $(seq 0 7); do
   CUDA_VISIBLE_DEVICES=$i assistlabel run -c run.yaml \
     --shard-index $i --shard-count 8 &
@@ -271,7 +275,7 @@ assistlabel validate -c run.yaml [--sample 50] [--report PATH] [--seed 0]
 生成 `report.html`（类别分布、置信度直方图、深度有效率）与
 `review_list.txt`（按置信度分层抽样：零检出单列、按各类置信度桶比例分配名额，
 `--sample` 控制条数，`--seed` 控制层内抽样的可复现随机种子）。
-`verify` / `validate` 通过流式 JSON 读取 `annotations.json`，不会把大文件整体载入内存。
+`verify` / `validate` / `export` / `viz` 通过流式 JSON 读取 `annotations.json`（新写出的 COCO 将 `categories`/`images` 置于 `annotations` 之前），不会把大文件整体载入内存；旧格式文件自动回退全量加载。
 
 ### 3.7 verify — 产物完整性校验
 
@@ -344,8 +348,9 @@ RLE 计算，单图写盘 CPU 开销约降 8 倍。`detect.conf_thres` 调高可
 > 隐藏约 1~2s 的模型加载时间。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
 > 计算 mask）；如需进一步启用内核融合，可设 `ASSISTLABEL_COMPILE=1` 使用
-> `torch.compile`（首次调用会编译约 20~30s，动态 batch shape 可能重编译，且浮点融合
-> 会使极少数边界检测分数/数量略有差异，默认关闭）。
+> `torch.compile`：只对首个完整 batch shape 做静态编译（约 20~30s），末尾不足一批或
+> 提示分块变化自动走 eager，避免反复重编译；浮点融合会使极少数边界检测分数/数量略有
+> 差异，默认关闭。
 
 ---
 

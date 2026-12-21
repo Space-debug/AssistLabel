@@ -54,11 +54,21 @@ def coco_load(path: str | Path) -> dict:
 
 def coco_save(coco: dict, path: str | Path) -> None:
     """Atomically write a COCO dict (tmp + rename, like the manifest)."""
+    # Header-first key order lets streaming consumers read categories/images
+    # without scanning the annotations array (JSON object order is irrelevant
+    # to standard COCO readers).
+    ordered: dict[str, Any] = {}
+    for key in ("categories", "images", "annotations"):
+        if key in coco:
+            ordered[key] = coco[key]
+    for key, value in coco.items():
+        if key not in ordered:
+            ordered[key] = value
     with atomic_write(
         path, prefix=".coco_", suffix=".json",
         durable=durable_writes_enabled(),
     ) as f:
-        json.dump(coco, f, ensure_ascii=False)
+        json.dump(ordered, f, ensure_ascii=False)
 
 
 def coco_empty_store(class_names: list[str]) -> dict:
@@ -340,6 +350,91 @@ def iter_coco(
             )
 
 
+def coco_header_streamable(
+    path: str | Path, chunk_size: int = 1 << 20
+) -> tuple[list[dict], list[dict]] | None:
+    """Read COCO ``categories`` + ``images`` from a headered file cheaply.
+
+    Returns ``None`` when the file is not in the stream-friendly layout
+    (categories/images arrays before annotations), so callers can fall back to
+    a full ``coco_load``. Stops as soon as both header arrays end, never
+    scanning the annotations array.
+    """
+    categories: list[dict] = []
+    images: list[dict] = []
+    started_cat = started_img = False
+    done_cat = done_img = False
+    try:
+        for event, key, value in iter_coco(path, chunk_size=chunk_size):
+            if key == "annotations":
+                return None  # annotations before complete header
+            if key == "categories":
+                if event == "array_start":
+                    started_cat = True
+                elif event == "array_end":
+                    done_cat = True
+                elif event == "item":
+                    categories.append(value)
+                elif event == "value":
+                    return None
+            elif key == "images":
+                if event == "array_start":
+                    started_img = True
+                elif event == "array_end":
+                    done_img = True
+                elif event == "item":
+                    if not isinstance(value, dict):
+                        return None
+                    images.append(value)
+                elif event == "value":
+                    return None
+            if started_cat and started_img and done_cat and done_img:
+                break
+    except (OSError, ValueError):
+        return None
+    if not (done_cat and done_img):
+        return None
+    return categories, images
+
+
+def iter_coco_annotation_groups(
+    path: str | Path, chunk_size: int = 1 << 20
+) -> Iterator[tuple[Any, list[dict]]]:
+    """Yield contiguous ``(image_id, annotations)`` groups from a COCO file.
+
+    Only the annotations array is materialized one image group at a time.
+    Raises ``ValueError`` if an image's annotations are non-contiguous (a
+    layout the streaming exporters fall back to full load for).
+    """
+    closed_ids: set = set()
+    current_id = None
+    current: list[dict] = []
+    started = False
+    for event, key, value in iter_coco(path, chunk_size=chunk_size):
+        if key != "annotations" or event != "item":
+            continue
+        if not isinstance(value, dict):
+            raise ValueError("COCO annotation entry is not an object")
+        iid = value.get("image_id")
+        if not started:
+            started = True
+            current_id = iid
+            current = [value]
+        elif iid == current_id:
+            current.append(value)
+        else:
+            if current_id in closed_ids:
+                raise ValueError("non-contiguous COCO annotations for an image")
+            closed_ids.add(current_id)
+            yield current_id, current
+            current_id = iid
+            current = [value]
+    if started:
+        if current_id in closed_ids:
+            raise ValueError("non-contiguous COCO annotations for an image")
+        yield current_id, current
+
+
 def coco_write_from_fragments(
     path: str | Path, fragments: dict[str, dict], categories: list[dict]
 ) -> None:
@@ -356,7 +451,9 @@ def coco_write_from_fragments(
         path, prefix=".coco_", suffix=".json",
         durable=durable_writes_enabled(),
     ) as f:
-        f.write('{"images": [')
+        f.write('{"categories": ')
+        json.dump(categories, f, ensure_ascii=False)
+        f.write(', "images": [')
         for i, name in enumerate(names):
             image = fragments[name].get("image") or {}
             entry = {
@@ -384,9 +481,7 @@ def coco_write_from_fragments(
                 first = False
                 json.dump(item, f, ensure_ascii=False)
 
-        f.write('], "categories": ')
-        json.dump(categories, f, ensure_ascii=False)
-        f.write("}")
+        f.write("]}")
 
 
 def apply_fragments_to_coco(
@@ -605,6 +700,91 @@ def _segmentation_polygons(ann: dict, w: float, h: float) -> list[np.ndarray]:
     return polys
 
 
+def _labelme_shapes(anns: list[dict], cats: dict) -> list[dict]:
+    shapes: list[dict] = []
+    for ann in anns:
+        label = cats.get(ann.get("category_id"), "?")
+        score = float(ann.get("score", 1.0))
+        seg = ann.get("segmentation")
+        polys: list[np.ndarray] = []
+        if isinstance(seg, dict):
+            try:
+                polys = [p.astype(np.float64) for p in mask_to_polygons(rle_decode(seg))]
+            except Exception:  # noqa: BLE001
+                polys = []
+        elif isinstance(seg, list) and seg:
+            for poly in seg:
+                try:
+                    pts = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
+                except (TypeError, ValueError):
+                    continue
+                if len(pts) >= 3 and np.isfinite(pts).all():
+                    polys.append(pts)
+        if polys:
+            for poly in polys:
+                shapes.append({
+                    "label": label,
+                    "points": [[float(x), float(y)] for x, y in poly],
+                    "group_id": None,
+                    "shape_type": "polygon",
+                    "flags": {},
+                    "score": score,
+                })
+        else:
+            x, y, bw, bh = [float(v) for v in ann.get("bbox", [0, 0, 0, 0])]
+            shapes.append({
+                "label": label,
+                "points": [[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]],
+                "group_id": None,
+                "shape_type": "rectangle",
+                "flags": {},
+                "score": score,
+            })
+    return shapes
+
+
+def _write_labelme_image(
+    im: dict, anns: list[dict], cats: dict,
+    out_dir: Path, image_dir: Path,
+) -> int | None:
+    name = im.get("file_name")
+    if not name:
+        return None
+    h, w = int(im.get("height", 0)), int(im.get("width", 0))
+    src = resolve_image_path(image_dir, name)
+    if src is None:
+        return None
+    shapes = _labelme_shapes(anns, cats)
+    stem = output_stem(src, image_dir)
+    data = build_labelme(
+        name, (w, h), shapes,
+        image_path=str(src) if src.exists() else name,
+    )
+    save_labelme(data, out_dir / f"{stem}.json")
+    return len(shapes)
+
+
+def _export_labelme_full(
+    coco_json: str | Path, out_dir: Path, image_dir: Path
+) -> dict:
+    coco = coco_load(coco_json)
+    cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
+    anns_by_img: dict[int, list[dict]] = {}
+    for ann in coco.get("annotations", []):
+        anns_by_img.setdefault(ann["image_id"], []).append(ann)
+    n_images = 0
+    n_shapes = 0
+    for im in coco.get("images", []):
+        n = _write_labelme_image(
+            im, anns_by_img.get(im["id"], []), cats, out_dir, image_dir
+        )
+        if n is None:
+            continue
+        n_images += 1
+        n_shapes += n
+    return {"images": n_images, "shapes": n_shapes}
+
+
 def export_labelme(
     coco_json: str | Path, out_dir: str | Path, image_dir: str | Path
 ) -> dict:
@@ -612,75 +792,45 @@ def export_labelme(
 
     Masks/polygons become labelme ``polygon`` shapes with ``score`` attached;
     annotations without usable segmentation fall back to rectangle shapes.
-    Output files live in ``out_dir/<flattened_stem>.json``.
+    Output files live in ``out_dir/<flattened_stem>.json``. Streams a
+    header-first COCO file image-group by image-group; falls back to full load
+    for files with another layout.
     """
-    coco = coco_load(coco_json)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     image_dir = Path(image_dir)
-    cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
-    anns_by_img: dict[int, list[dict]] = {}
-    for ann in coco.get("annotations", []):
-        anns_by_img.setdefault(ann["image_id"], []).append(ann)
-
+    header = coco_header_streamable(coco_json)
+    if header is None:
+        return _export_labelme_full(coco_json, out_dir, image_dir)
+    categories, images = header
+    cats = {c["id"]: c["name"] for c in categories if isinstance(c, dict)}
+    images_by_id = {
+        im.get("id"): im for im in images if isinstance(im, dict)
+    }
     n_images = 0
     n_shapes = 0
-    for im in coco.get("images", []):
-        name = im.get("file_name")
-        if not name:
-            continue
-        h, w = int(im.get("height", 0)), int(im.get("width", 0))
-        src = resolve_image_path(image_dir, name)
-        if src is None:
-            continue
-        shapes: list[dict] = []
-        for ann in anns_by_img.get(im["id"], []):
-            label = cats.get(ann.get("category_id"), "?")
-            score = float(ann.get("score", 1.0))
-            seg = ann.get("segmentation")
-            polys: list[np.ndarray] = []
-            if isinstance(seg, dict):
-                try:
-                    polys = [p.astype(np.float64) for p in mask_to_polygons(rle_decode(seg))]
-                except Exception:  # noqa: BLE001
-                    polys = []
-            elif isinstance(seg, list) and seg:
-                for poly in seg:
-                    try:
-                        pts = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
-                    except (TypeError, ValueError):
-                        continue
-                    if len(pts) >= 3 and np.isfinite(pts).all():
-                        polys.append(pts)
-            if polys:
-                for poly in polys:
-                    shapes.append({
-                        "label": label,
-                        "points": [[float(x), float(y)] for x, y in poly],
-                        "group_id": None,
-                        "shape_type": "polygon",
-                        "flags": {},
-                        "score": score,
-                    })
-            else:
-                x, y, bw, bh = [float(v) for v in ann.get("bbox", [0, 0, 0, 0])]
-                shapes.append({
-                    "label": label,
-                    "points": [[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]],
-                    "group_id": None,
-                    "shape_type": "rectangle",
-                    "flags": {},
-                    "score": score,
-                })
-        stem = output_stem(src, image_dir)
-        data = build_labelme(
-            name, (w, h), shapes,
-            image_path=str(src) if src.exists() else name,
-        )
-        save_labelme(data, out_dir / f"{stem}.json")
-        n_images += 1
-        n_shapes += len(shapes)
-    return {"images": n_images, "shapes": n_shapes}
+    done: set = set()
+    try:
+        for iid, anns in iter_coco_annotation_groups(coco_json):
+            done.add(iid)
+            im = images_by_id.get(iid)
+            if im is None:
+                continue
+            n = _write_labelme_image(im, anns, cats, out_dir, image_dir)
+            if n is None:
+                continue
+            n_images += 1
+            n_shapes += n
+        for im in images:
+            if not isinstance(im, dict) or im.get("id") in done:
+                continue
+            n = _write_labelme_image(im, [], cats, out_dir, image_dir)
+            if n is None:
+                continue
+            n_images += 1
+        return {"images": n_images, "shapes": n_shapes}
+    except ValueError:
+        return _export_labelme_full(coco_json, out_dir, image_dir)
 
 
 def _simplify_polygon(poly: np.ndarray, ratio: float) -> np.ndarray:
@@ -693,6 +843,117 @@ def _simplify_polygon(poly: np.ndarray, ratio: float) -> np.ndarray:
     if len(approx) < 3:
         return poly
     return approx.reshape(-1, 2).astype(np.float64)
+
+
+def _reset_ultralytics_dirs(out_dir: Path) -> None:
+    for stale in ("images", "labels"):
+        target = out_dir / stale
+        if target.exists():
+            shutil.rmtree(target)
+    for sub in ("images/train", "images/val", "labels/train", "labels/val"):
+        (out_dir / sub).mkdir(parents=True, exist_ok=True)
+
+
+def _write_ultralytics_meta(out_dir: Path, cats: dict) -> dict:
+    ordered_ids = sorted(cats)
+    names = [cats[cid] for cid in ordered_ids]
+    (out_dir / "data.yaml").write_text(
+        f"path: .\ntrain: images/train\nval: images/val\n"
+        f"nc: {len(names)}\nnames: {names!r}\n",
+        encoding="utf-8",
+    )
+    return {cid: i for i, cid in enumerate(ordered_ids)}  # 0-based
+
+
+def _ultralytics_lines(
+    im: dict, anns: list[dict], yolo_id: dict,
+    segmentation: bool, simplify: float,
+) -> list[str]:
+    w, h = float(im.get("width", 0)), float(im.get("height", 0))
+    lines: list[str] = []
+    for ann in anns:
+        cid = ann.get("category_id")
+        if cid not in yolo_id:  # stale annotation from an older ontology
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        cls = yolo_id[cid]
+        x, y, bw, bh = [float(v) for v in ann.get("bbox", [0, 0, 0, 0])]
+        if segmentation:
+            polys = _segmentation_polygons(ann, w, h)
+            if not polys and bw > 0 and bh > 0:
+                polys = [np.array(
+                    [[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]],
+                    dtype=np.float64,
+                )]
+            for poly in polys:
+                poly = _simplify_polygon(poly, simplify)
+                xs = np.clip(poly[:, 0] / w, 0.0, 1.0)
+                ys = np.clip(poly[:, 1] / h, 0.0, 1.0)
+                coords = " ".join(
+                    f"{float(v):.6f}" for pair in zip(xs, ys) for v in pair
+                )
+                lines.append(f"{cls} {coords}")
+            continue
+        if bw <= 0 or bh <= 0:
+            continue
+        cx = (x + bw / 2) / w
+        cy = (y + bh / 2) / h
+        lines.append(
+            f"{cls} "
+            f"{cx:.6f} {cy:.6f} {bw / w:.6f} {bh / h:.6f}"
+        )
+    return lines
+
+
+def _write_ultralytics_image(
+    im: dict, anns: list[dict], src_img: Path, bucket: str,
+    out_dir: Path, image_dir: Path, yolo_id: dict,
+    segmentation: bool, simplify: float, copy_fallback: bool,
+) -> None:
+    lines = _ultralytics_lines(im, anns, yolo_id, segmentation, simplify)
+    # flattened relative stem keeps nested datasets from colliding
+    stem = output_stem(src_img, image_dir)
+    dst_label = out_dir / "labels" / bucket / f"{stem}.txt"
+    dst_label.write_text(
+        "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
+    )
+    dst_img = out_dir / "images" / bucket / f"{stem}{src_img.suffix}"
+    if dst_img.exists():
+        dst_img.unlink()  # allow re-export over a previous run
+    try:
+        os.link(src_img, dst_img)  # same volume: zero-copy
+    except OSError:  # cross-volume or locked -> copy
+        if not copy_fallback:
+            raise
+        shutil.copy2(src_img, dst_img)
+
+
+def _export_ultralytics_full(
+    coco_json: str | Path, out_dir: Path, image_dir: Path,
+    split: float, seed: int, copy_fallback: bool,
+    segmentation: bool, simplify: float,
+) -> dict:
+    coco = coco_load(coco_json)
+    _reset_ultralytics_dirs(out_dir)
+    cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
+    yolo_id = _write_ultralytics_meta(out_dir, cats)
+    anns_by_image: dict[int, list[dict]] = {}
+    for ann in coco.get("annotations", []):
+        anns_by_image.setdefault(ann["image_id"], []).append(ann)
+    rng = random.Random(seed)
+    stats = {"train": 0, "val": 0}
+    for im in coco.get("images", []):
+        src_img = resolve_image_path(image_dir, im.get("file_name", ""))
+        if src_img is None or not src_img.exists():
+            continue  # never emit label sidecars for missing source images
+        bucket = "train" if rng.random() < split else "val"
+        _write_ultralytics_image(
+            im, anns_by_image.get(im["id"], []), src_img, bucket,
+            out_dir, image_dir, yolo_id, segmentation, simplify, copy_fallback,
+        )
+        stats[bucket] += 1
+    return stats
 
 
 def export_ultralytics(
@@ -720,89 +981,59 @@ def export_ultralytics(
     a usable mask is absent). ``simplify`` optionally applies Douglas-Peucker
     simplification (fraction of perimeter) to polygons.
 
-    Train/val assignment is a seeded random split over images. Returns a
-    stats dict: {"train": n, "val": n}.
+    Train/val assignment is a seeded random split over images. Streams
+    header-first COCO files without materializing all annotations; falls back
+    to full load for other layouts. Returns {"train": n, "val": n}.
     """
-    coco = coco_load(coco_json)
     out_dir = Path(out_dir)
-    # clear previous layout so a changed split/seed/class set cannot leave
-    # stale images or labels behind in the train/val buckets
-    for stale in ("images", "labels"):
-        target = out_dir / stale
-        if target.exists():
-            shutil.rmtree(target)
-    for sub in ("images/train", "images/val", "labels/train", "labels/val"):
-        (out_dir / sub).mkdir(parents=True, exist_ok=True)
-
-    cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
-    ordered_ids = sorted(cats)
-    names = [cats[cid] for cid in ordered_ids]
-    (out_dir / "data.yaml").write_text(
-        f"path: .\ntrain: images/train\nval: images/val\n"
-        f"nc: {len(names)}\nnames: {names!r}\n",
-        encoding="utf-8",
-    )
-
-    anns_by_image: dict[int, list[dict]] = {}
-    for ann in coco.get("annotations", []):
-        anns_by_image.setdefault(ann["image_id"], []).append(ann)
-
-    rng = random.Random(seed)
-    stats = {"train": 0, "val": 0}
     image_dir = Path(image_dir)
-    yolo_id = {cid: i for i, cid in enumerate(sorted(cats))}  # 0-based
-    for im in coco.get("images", []):
+    header = coco_header_streamable(coco_json)
+    if header is None:
+        return _export_ultralytics_full(
+            coco_json, out_dir, image_dir, split, seed,
+            copy_fallback, segmentation, simplify,
+        )
+    categories, images = header
+    _reset_ultralytics_dirs(out_dir)
+    cats = {c["id"]: c["name"] for c in categories if isinstance(c, dict)}
+    yolo_id = _write_ultralytics_meta(out_dir, cats)
+    rng = random.Random(seed)
+    plan: dict = {}
+    plan_order: list[tuple[dict, Path, str]] = []
+    for im in images:
+        if not isinstance(im, dict):
+            continue
         src_img = resolve_image_path(image_dir, im.get("file_name", ""))
         if src_img is None or not src_img.exists():
-            continue  # never emit label sidecars for missing source images
+            continue
         bucket = "train" if rng.random() < split else "val"
-        w, h = float(im.get("width", 0)), float(im.get("height", 0))
-        lines = []
-        for ann in anns_by_image.get(im["id"], []):
-            cid = ann.get("category_id")
-            if cid not in yolo_id:  # stale annotation from an older ontology
+        plan[im.get("id")] = (im, src_img, bucket)
+        plan_order.append((im, src_img, bucket))
+    stats = {"train": 0, "val": 0}
+    done: set = set()
+    try:
+        for iid, anns in iter_coco_annotation_groups(coco_json):
+            done.add(iid)
+            item = plan.get(iid)
+            if item is None:
                 continue
-            if w <= 0 or h <= 0:
-                continue
-            cls = yolo_id[cid]
-            x, y, bw, bh = [float(v) for v in ann.get("bbox", [0, 0, 0, 0])]
-            if segmentation:
-                polys = _segmentation_polygons(ann, w, h)
-                if not polys and bw > 0 and bh > 0:
-                    polys = [np.array(
-                        [[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]],
-                        dtype=np.float64,
-                    )]
-                for poly in polys:
-                    poly = _simplify_polygon(poly, simplify)
-                    xs = np.clip(poly[:, 0] / w, 0.0, 1.0)
-                    ys = np.clip(poly[:, 1] / h, 0.0, 1.0)
-                    coords = " ".join(
-                        f"{float(v):.6f}" for pair in zip(xs, ys) for v in pair
-                    )
-                    lines.append(f"{cls} {coords}")
-                continue
-            if bw <= 0 or bh <= 0:
-                continue
-            cx = (x + bw / 2) / w
-            cy = (y + bh / 2) / h
-            lines.append(
-                f"{cls} "
-                f"{cx:.6f} {cy:.6f} {bw / w:.6f} {bh / h:.6f}"
+            im, src_img, bucket = item
+            _write_ultralytics_image(
+                im, anns, src_img, bucket, out_dir, image_dir,
+                yolo_id, segmentation, simplify, copy_fallback,
             )
-        # flattened relative stem keeps nested datasets from colliding
-        stem = output_stem(src_img, image_dir)
-        dst_label = out_dir / "labels" / bucket / f"{stem}.txt"
-        dst_label.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-
-        dst_img = out_dir / "images" / bucket / f"{stem}{src_img.suffix}"
-        if dst_img.exists():
-            dst_img.unlink()  # allow re-export over a previous run
-        try:
-            os.link(src_img, dst_img)  # same volume: zero-copy
-        except OSError:  # cross-volume or locked -> copy
-            if not copy_fallback:
-                raise
-            shutil.copy2(src_img, dst_img)
-        stats[bucket] += 1
-    return stats
+            stats[bucket] += 1
+        for im, src_img, bucket in plan_order:
+            if im.get("id") in done:
+                continue
+            _write_ultralytics_image(
+                im, [], src_img, bucket, out_dir, image_dir,
+                yolo_id, segmentation, simplify, copy_fallback,
+            )
+            stats[bucket] += 1
+        return stats
+    except ValueError:
+        return _export_ultralytics_full(
+            coco_json, out_dir, image_dir, split, seed,
+            copy_fallback, segmentation, simplify,
+        )

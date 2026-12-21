@@ -53,6 +53,7 @@ from .engines.mock import MockDepthEngine, MockDetectEngine
 from .fusion.box_depth import annotate_detections_with_depth
 from .io.annotations import (
     apply_fragments_to_coco,
+    coco_header_streamable,
     coco_load,
     coco_save,
     coco_write_from_fragments,
@@ -60,6 +61,7 @@ from .io.annotations import (
     fragment_store_load,
     fragment_store_path,
     fragment_store_rewrite,
+    iter_coco_annotation_groups,
     rle_area,
     rle_decode,
     rle_encode,
@@ -576,7 +578,9 @@ def build_viz(
 
     ``kinds`` filters which visualizations to build (default all); ``limit``
     caps the number of images handled per kind; ``workers`` > 1 renders
-    independent images concurrently with a thread pool.
+    independent images concurrently with a thread pool. Header-first COCO
+    files are consumed image-group by image-group without loading all
+    annotations; other layouts fall back to full load.
     """
     tasks = set(kinds or ["depth", "detect", "semantic"])
     out_dir = Path(cfg.dataset.out_dir)
@@ -623,69 +627,58 @@ def build_viz(
         counts["depth"] = summarize(run_map(one_depth, capped(files)))
 
     # annotations.json is shared by semantic and detect previews
-    coco = None
-    if tasks & {"semantic", "detect"}:
-        coco_path = out_dir / "annotations.json"
-        if coco_path.exists():
-            coco = coco_load(coco_path)
-        else:
-            console.print(
-                f"[yellow]viz: skipped semantic/detect ({coco_path} not found) "
-                f"- run the detect task first[/]"
-            )
-
-    # semantic: semantic_viz/*.jpg（从 COCO RLE/polygon 解码按类别上色）
-    if "semantic" in tasks and coco is not None:
-        cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
-        max_cid = max(
-            list(cats) + [a.get("category_id", 0) for a in coco.get("annotations", [])],
-            default=0,
+    coco_path = out_dir / "annotations.json"
+    viz_kinds = [k for k in ("semantic", "detect") if k in tasks]
+    if viz_kinds and not coco_path.exists():
+        console.print(
+            f"[yellow]viz: skipped semantic/detect ({coco_path} not found) "
+            f"- run the detect task first[/]"
         )
-        palette = _semantic_palette(max(int(max_cid), 0) + 1)
-        sem_viz_dir = out_dir / "semantic_viz"
-        sem_viz_dir.mkdir(parents=True, exist_ok=True)
-        anns_by_img: dict[int, list[dict]] = {}
-        for ann in coco.get("annotations", []):
-            anns_by_img.setdefault(ann["image_id"], []).append(ann)
+        return counts
+    if not viz_kinds:
+        return counts
 
-        def one_semantic(im: dict[str, Any]) -> tuple[bool, str | None]:
+    semantic_dir = out_dir / "semantic_viz"
+    detect_dir = out_dir / "detect_viz"
+    if "semantic" in viz_kinds:
+        semantic_dir.mkdir(parents=True, exist_ok=True)
+    if "detect" in viz_kinds:
+        detect_dir.mkdir(parents=True, exist_ok=True)
+
+    def make_renderers(cats: dict, initial_max_cid: int = 0):
+        class_ids = {name: cid for cid, name in cats.items()}
+        palette_state = [_semantic_palette(max(int(initial_max_cid), 0) + 1)]
+
+        def ensure_cid(cid: int) -> None:
+            if cid >= len(palette_state[0]):
+                palette_state[0] = _semantic_palette(cid + 1)
+
+        def one_semantic(im: dict[str, Any], anns: list[dict]) -> tuple[bool, str | None]:
             try:
                 h, w = im.get("height", 0), im.get("width", 0)
                 if h <= 0 or w <= 0:
                     return False, None
                 canvas = np.zeros((h, w), dtype=np.uint8)
-                for ann in anns_by_img.get(im["id"], []):
+                for ann in anns:
                     mask = _seg_to_mask(ann["segmentation"], h, w)
                     if mask is None:
                         continue
                     cid = ann.get("category_id", 0)
-                    if 0 <= cid < len(palette):
+                    ensure_cid(cid)
+                    if 0 <= cid < len(palette_state[0]):
                         canvas[mask] = cid
+                palette = palette_state[0]
                 color = palette[np.clip(canvas, 0, len(palette) - 1)]
                 src = resolve_image_path(image_dir, im.get("file_name", ""))
                 if src is None:
                     return False, f"semantic viz skipped {im.get('file_name')}: unsafe path"
                 stem = output_stem(src, image_dir)
-                _write_image_jpg(sem_viz_dir / (stem + ".jpg"), color)
+                _write_image_jpg(semantic_dir / (stem + ".jpg"), color)
                 return True, None
             except Exception as exc:  # noqa: BLE001
                 return False, f"semantic viz skipped {im.get('file_name')}: {exc}"
 
-        counts["semantic"] = summarize(
-            run_map(one_semantic, capped(coco.get("images", [])))
-        )
-
-    # detect: COCO anns -> detect_viz/*.jpg（在源图上叠加实例掩码 + 框 + 标签）
-    if "detect" in tasks and coco is not None:
-        cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
-        class_ids = {name: cid for cid, name in cats.items()}
-        anns_by_img: dict[int, list[dict]] = {}
-        for ann in coco.get("annotations", []):
-            anns_by_img.setdefault(ann["image_id"], []).append(ann)
-        detect_viz_dir = out_dir / "detect_viz"
-        detect_viz_dir.mkdir(parents=True, exist_ok=True)
-
-        def one_detect(im: dict[str, Any]) -> tuple[bool, str | None]:
+        def one_detect(im: dict[str, Any], anns: list[dict]) -> tuple[bool, str | None]:
             src = resolve_image_path(image_dir, im.get("file_name", ""))
             if src is None:
                 return False, f"detect: unsafe source path {im.get('file_name')}, skipped"
@@ -695,7 +688,7 @@ def build_viz(
                 h, w = im.get("height", 0), im.get("width", 0)
                 rgb = _read_image_rgb(src)
                 dets: list[Detection] = []
-                for ann in anns_by_img.get(im["id"], []):
+                for ann in anns:
                     mask = _seg_to_mask(ann["segmentation"], h, w)
                     if mask is None:
                         continue
@@ -712,15 +705,101 @@ def build_viz(
                     class_ids=class_ids,
                 )
                 stem = output_stem(src, image_dir)
-                _write_image_jpg(detect_viz_dir / (stem + ".jpg"), vis)
+                _write_image_jpg(detect_dir / (stem + ".jpg"), vis)
                 return True, None
             except Exception as exc:  # noqa: BLE001
                 return False, f"detect viz skipped {im.get('file_name')}: {exc}"
 
-        counts["detect"] = summarize(
-            run_map(one_detect, capped(coco.get("images", [])))
+        def render(im: dict[str, Any], anns: list[dict]) -> dict[str, tuple[bool, str | None]]:
+            out: dict[str, tuple[bool, str | None]] = {}
+            if "semantic" in viz_kinds:
+                out["semantic"] = one_semantic(im, anns)
+            if "detect" in viz_kinds:
+                out["detect"] = one_detect(im, anns)
+            return out
+
+        return render
+
+    def accumulate(results: list[dict[str, tuple[bool, str | None]]]) -> None:
+        for kind in viz_kinds:
+            kind_results = [r[kind] for r in results if kind in r]
+            counts[kind] += summarize(kind_results)
+
+    def full_load_run() -> None:
+        coco = coco_load(coco_path)
+        cats = {
+            c["id"]: c["name"] for c in coco.get("categories", [])
+            if isinstance(c, dict)
+        }
+        max_cid = max(
+            list(cats) + [
+                a.get("category_id", 0)
+                for a in coco.get("annotations", []) if isinstance(a, dict)
+            ],
+            default=0,
         )
-    return counts
+        render = make_renderers(cats, int(max_cid))
+        anns_by_img: dict[int, list[dict]] = {}
+        for ann in coco.get("annotations", []):
+            if isinstance(ann, dict):
+                anns_by_img.setdefault(ann.get("image_id"), []).append(ann)
+        wanted = capped(coco.get("images", []))
+        results = run_map(
+            lambda im: render(im, anns_by_img.get(im.get("id"), [])), wanted
+        )
+        accumulate(results)
+
+    header = coco_header_streamable(coco_path)
+    if header is None:
+        full_load_run()
+        return counts
+    categories, images = header
+    cats = {
+        c["id"]: c["name"] for c in categories if isinstance(c, dict)
+    }
+    max_cid = max(list(cats), default=0)
+    render = make_renderers(cats, max_cid)
+    wanted = [im for im in capped(images) if isinstance(im, dict)]
+    wanted_by_id = {im.get("id"): im for im in wanted}
+    done: set = set()
+    try:
+        if wanted:
+            render_pool = (
+                ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+            )
+            pending: list[Any] = []
+
+            def submit(im: dict[str, Any], anns: list[dict]) -> None:
+                if render_pool is None:
+                    results = [render(im, anns)]
+                    accumulate(results)
+                else:
+                    pending.append(render_pool.submit(render, im, anns))
+                    if len(pending) >= workers * 2:
+                        accumulate([pending.pop(0).result()])
+
+            try:
+                for iid, anns in iter_coco_annotation_groups(coco_path):
+                    im = wanted_by_id.get(iid)
+                    if im is None:
+                        continue
+                    done.add(iid)
+                    submit(im, anns)
+                for im in wanted:
+                    if im.get("id") in done:
+                        continue
+                    submit(im, [])
+                while pending:
+                    accumulate([pending.pop(0).result()])
+            finally:
+                if render_pool is not None:
+                    render_pool.shutdown(wait=True)
+        return counts
+    except ValueError:
+        for kind in viz_kinds:
+            counts[kind] = 0
+        full_load_run()
+        return counts
 
 
 # ---------------------------------------------------------------------------
