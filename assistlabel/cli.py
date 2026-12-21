@@ -1196,6 +1196,66 @@ def models_download(
             console.print(f"Model ready -> [cyan]{path}[/]")
 
 
+@models_app.command("verify")
+def models_verify(
+    key: str = typer.Argument(None, help="Model key to verify (default: all registered models)."),
+    compute_hash: bool = typer.Option(
+        False, "--hash", help="Also compute SHA-256 for cached files (slow for large weights).",
+    ),
+):
+    """Verify cached model files are complete (and optionally print SHA-256)."""
+    import importlib
+
+    from . import hub
+    from .core.registry import ModelRegistry
+
+    registry = ModelRegistry.load()
+    specs = [registry.get(key)] if key else [
+        s for s in registry.all() if not s.provider.startswith("mock")
+    ]
+    rows = []
+    bad = 0
+    for spec in specs:
+        if spec.provider.startswith("mock"):
+            rows.append((spec.key, "mock", "nothing to verify"))
+            continue
+        try:
+            if spec.provider in _FILE_BASED_PROVIDERS:
+                mod = importlib.import_module(_FILE_BASED_PROVIDERS[spec.provider])
+                files = list(mod.REQUIRED_FILES)
+            else:
+                files = ["config.json"]
+            path = hub.cached_model_dir(spec.hf_id, spec.ms_id, files)
+        except Exception as exc:  # noqa: BLE001
+            rows.append((spec.key, "error", str(exc)))
+            bad += 1
+            continue
+        if not path:
+            rows.append((spec.key, "missing", "not in local cache"))
+            bad += 1
+            continue
+        result = hub.check_cached_files(path, files, compute_hash=compute_hash)
+        if result["issues"]:
+            rows.append((spec.key, "broken", "; ".join(result["issues"])))
+            bad += 1
+        else:
+            detail = path if not compute_hash else (
+                "; ".join(f"{n}: {h[:16]}..." for n, h in result["hashes"].items())
+            )
+            rows.append((spec.key, "ok", detail))
+    table = Table(title="Model cache verification")
+    table.add_column("model")
+    table.add_column("status")
+    table.add_column("detail")
+    for model_key, status, detail in rows:
+        style = {"ok": "green", "broken": "red", "missing": "yellow",
+                 "error": "red", "mock": "dim"}.get(status, "")
+        table.add_row(model_key, f"[{style}]{status}[/]", detail)
+    console.print(table)
+    if bad:
+        raise typer.Exit(code=1)
+
+
 @models_app.command("check")
 def models_check():
     """环境体检：torch/CUDA、transformers、modelscope、下载源逐项检查。"""

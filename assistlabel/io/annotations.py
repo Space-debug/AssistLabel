@@ -1165,6 +1165,59 @@ def rle_encode(mask: np.ndarray) -> dict:
     return {"size": list(rle["size"]), "counts": counts}
 
 
+def rle_encode_roi(
+    mask: np.ndarray, bbox: tuple[int, int, int, int],
+    height: int, width: int,
+) -> dict:
+    """Encode a cropped ROI mask to COCO compressed RLE without full-mask alloc.
+
+    Builds the uncompressed run counts from an ``height x ROI_width`` Fortran
+    buffer (only the object's columns), merges the leading/trailing all-zero
+    columns, then lets pycocotools compress via ``frPyObjects``. Output is
+    byte-identical to encoding a full-resolution mask with pycocotools.
+    """
+    from pycocotools import mask as _mask
+
+    x0, y0, x1, y1 = (int(v) for v in bbox)
+    arr = np.asarray(mask)
+    if arr.dtype != np.bool_:
+        arr = arr > 0
+    rh, rw = y1 - y0, x1 - x0
+    if (
+        rh <= 0 or rw <= 0 or x0 < 0 or y0 < 0
+        or x1 > width or y1 > height or arr.shape != (rh, rw)
+    ):
+        raise ValueError("invalid ROI/mask shape for rle_encode_roi")
+    block = np.zeros((height, rw), dtype=bool, order="F")
+    block[y0:y1, :] = arr
+    flat = block.ravel(order="F")
+    transitions = np.flatnonzero(flat[1:] != flat[:-1]) + 1
+    counts = np.diff(
+        np.concatenate(([0], transitions, [flat.size]))
+    ).astype(np.int64)
+    if flat[0]:
+        counts = np.concatenate(([0], counts))
+    prefix_zeros = x0 * height
+    suffix_zeros = (width - x1) * height
+    if prefix_zeros:
+        counts[0] += prefix_zeros
+    if suffix_zeros:
+        if len(counts) % 2 == 1:
+            counts[-1] += suffix_zeros
+        else:
+            counts = np.concatenate((counts, [suffix_zeros]))
+    rle = _mask.frPyObjects(
+        {"size": [height, width], "counts": counts.tolist()},
+        height, width,
+    )
+    if isinstance(rle, list):
+        rle = rle[0]
+    out_counts = rle["counts"]
+    if isinstance(out_counts, (bytes, bytearray)):
+        out_counts = out_counts.decode("latin-1")
+    return {"size": list(rle["size"]), "counts": out_counts}
+
+
 def rle_area(rle: dict) -> int:
     """Compute mask area directly from a COCO RLE without decoding it."""
     from pycocotools import mask as _mask

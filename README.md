@@ -342,6 +342,7 @@ score/area 类型）、源图内容是否变更（stale）。`--deep` 额外交�
 assistlabel models list [--kind depth|detect_segment]   # 浏览模型（含中文说明）
 assistlabel models info KEY                             # 单个模型完整规格
 assistlabel models download KEY [--source auto]         # 预下载权重
+assistlabel models verify [KEY] [--hash]                # 校验本地缓存完整性（可算 SHA-256）
 assistlabel models check                                # 环境体检
 ```
 
@@ -471,7 +472,9 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > 记录实际 assigned 数量（`--limit` 下 status 的 shard ETA 仍准确）；detect 解码
 > 按预计代价大图优先调度；标注 journal 的 JSON 序列化已下沉到写线程池
 > （ingest 线程只做顺序 append+fsync），manifest 增量保存序列化移到锁外，
-> 可选 orjson 进一步加速。
+> 可选 orjson 进一步加速；RLE 标注直接由 ROI 生成 COCO 压缩 RLE
+> （`rle_encode_roi`），不再为每个对象重建整张全分辨率 bool 掩码，输出与全图
+> 编码逐字节一致。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
 > 计算 mask）；如需进一步启用内核融合，可在 run.yaml 设 `depth.compile: true` /
 > `detect.compile: true`（或 `ASSISTLABEL_COMPILE=1` 全局开关）使用
@@ -532,7 +535,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 292 passed, 8 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 295 passed, 8 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

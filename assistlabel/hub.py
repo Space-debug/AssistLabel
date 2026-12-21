@@ -256,6 +256,36 @@ def _order(source: str) -> list[str]:
 
 
 # -- public API --------------------------------------------------------------
+def check_cached_files(
+    snapshot_dir: str | Path, filenames: list[str], *, compute_hash: bool = False
+) -> dict:
+    """Check cached files for completeness; optionally compute SHA-256."""
+    import hashlib
+    from pathlib import Path
+
+    root = Path(snapshot_dir)
+    issues: list[str] = []
+    hashes: dict[str, str] = {}
+    for name in filenames:
+        target = root / name
+        if not _file_looks_complete(target):
+            issues.append(f"{name}: missing or truncated")
+            continue
+        if compute_hash:
+            h = hashlib.sha256()
+            try:
+                with open(target, "rb") as f:
+                    while True:
+                        chunk = f.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                hashes[name] = h.hexdigest()
+            except OSError as exc:
+                issues.append(f"{name}: unreadable ({exc})")
+    return {"issues": issues, "hashes": hashes}
+
+
 def cached_model_dir(
     hf_id: str,
     ms_id: str = "",

@@ -75,6 +75,7 @@ from .io.annotations import (
     rle_bbox,
     rle_decode,
     rle_encode,
+    rle_encode_roi,
 )
 from .io.dataset import (
     atomic_write,
@@ -1529,17 +1530,29 @@ def _build_viz(
     tasks = set(kinds or ["depth", "detect", "semantic"])
     max_side = max(0, int(max_side))
 
-    def _preview(img: np.ndarray) -> np.ndarray:
+    def _preview_size(hh: int, ww: int) -> tuple[int, int] | None:
         if max_side <= 0:
-            return img
-        hh, ww = img.shape[:2]
+            return None
         longest = max(hh, ww)
         if longest <= max_side:
-            return img
+            return None
         scale = max_side / float(longest)
-        nw = max(1, int(round(ww * scale)))
-        nh = max(1, int(round(hh * scale)))
-        return cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+        return (
+            max(1, int(round(ww * scale))),
+            max(1, int(round(hh * scale))),
+        )
+
+    def _preview(img: np.ndarray) -> np.ndarray:
+        size = _preview_size(img.shape[0], img.shape[1])
+        if size is None:
+            return img
+        return cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+
+    def _preview_u16(raw: np.ndarray) -> np.ndarray:
+        size = _preview_size(raw.shape[0], raw.shape[1])
+        if size is None:
+            return raw
+        return cv2.resize(raw, size, interpolation=cv2.INTER_AREA)
     out_dir = Path(cfg.dataset.out_dir)
     image_dir = Path(cfg.dataset.image_dir)
     counts = {"depth": 0, "detect": 0, "semantic": 0}
@@ -1584,7 +1597,7 @@ def _build_viz(
                     raise ValueError(f"expected uint16 depth PNG, got {raw.dtype}")
                 _write_image_jpg(
                     depth_viz / (p.stem + ".jpg"),
-                    _preview(pseudocolor_u16(raw)),
+                    pseudocolor_u16(_preview_u16(raw)),
                 )
                 return True, None
             except Exception as exc:  # noqa: BLE001 - skip corrupt file, keep going
@@ -1884,17 +1897,24 @@ def make_detect_writer(
                 ):
                     # Inconsistent ROI metadata: treat mask as full-frame.
                     mask_bbox = None
-                elif cfg.detect.seg_format == "rle":
-                    # RLE needs the full image grid; rebuild transiently in
-                    # the write worker (queued masks stay cropped).
-                    full = np.zeros((h, w), dtype=bool)
-                    full[by0:by1, bx0:bx1] = mask
-                    mask = full
-                    mask_bbox = None
+                # RLE uses ROI offsets directly in rle_encode_roi below; no
+                # need to rebuild a full-resolution bool mask.
             # bbox is derived from the contour/RLE conversion itself instead
             # of two extra full-resolution row/column projection scans.
             if cfg.detect.seg_format == "rle":
-                segmentation = rle_encode(mask)
+                try:
+                    if mask_bbox is not None:
+                        segmentation = rle_encode_roi(mask, mask_bbox, h, w)
+                    else:
+                        segmentation = rle_encode(mask)
+                except ValueError:
+                    full = np.zeros((h, w), dtype=bool)
+                    if mask_bbox is not None:
+                        bx0, by0, bx1, by1 = (int(v) for v in mask_bbox)
+                        full[by0:by1, bx0:bx1] = mask
+                    else:
+                        full[:] = mask
+                    segmentation = rle_encode(full)
                 bbox = rle_bbox(segmentation)
                 if bbox[2] <= 0 or bbox[3] <= 0:
                     continue
