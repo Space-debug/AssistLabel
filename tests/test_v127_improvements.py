@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -297,7 +298,8 @@ def test_viz_skip_empty_and_cli_option(tmp_path):
     assert sorted(p.name for p in (cfg.dataset.out_dir / "semantic_viz").glob("*")) == ["a.jpg"]
     assert sorted(p.name for p in (cfg.dataset.out_dir / "detect_viz").glob("*")) == ["a.jpg"]
     res = CliRunner().invoke(app, ["help", "viz"])
-    assert res.exit_code == 0 and "--skip-empty" in res.output
+    plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res.output)
+    assert res.exit_code == 0 and "--skip-empty" in plain
 
 
 def test_run_banner_shows_auto_and_effective_batches(tmp_path, monkeypatch):
