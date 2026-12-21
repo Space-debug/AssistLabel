@@ -227,7 +227,7 @@ class LazyFragmentStore:
     def __init__(
         self,
         path: str | Path,
-        entries: dict[str, tuple[int, int, int, int]],
+        entries: dict[str, tuple[int, int, int, int, str | None, str | None]],
         stale_names: set[str],
     ):
         self.path = Path(path)
@@ -251,12 +251,16 @@ class LazyFragmentStore:
             return default
         return self[name]
 
+    def entry_meta(self, name: str) -> tuple[str | None, str | None, int, int]:
+        _offset, _length, width, height, ont, order = self._entries[name]
+        return ont, order, width, height
+
     def image_info(self, name: str) -> dict[str, Any]:
-        _offset, _length, width, height = self._entries[name]
+        _offset, _length, width, height, _ont, _order = self._entries[name]
         return {"file_name": name, "width": width, "height": height}
 
     def __getitem__(self, name: str) -> dict:
-        offset, length, _width, _height = self._entries[name]
+        offset, length, *_meta = self._entries[name]
         with open(self.path, "rb") as f:
             f.seek(offset)
             raw = f.read(length)
@@ -279,8 +283,77 @@ class LazyFragmentStore:
             int(length),
             int(image.get("width", 0) or 0),
             int(image.get("height", 0) or 0),
+            fragment.get("ontology_hash"),
+            fragment.get("ontology_order_hash"),
         )
         self.stale_names.discard(name)
+
+
+class MergedFragmentStore:
+    """Read-only union of lazy fragment stores (shard merge).
+
+    Keeps only per-image offsets/paths in RAM; fragment payloads are read from
+    whichever journal/COCO source owns each image, one at a time.
+    """
+
+    def __init__(self):
+        # name -> ("disk", Path, offset, length, width, height)
+        #      or ("mem", dict)
+        self._entries: dict[str, tuple] = {}
+        self.stale_names: set[str] = set()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._entries
+
+    def keys(self):
+        return self._entries.keys()
+
+    def get(self, name: str, default=None):
+        if name not in self._entries:
+            return default
+        return self[name]
+
+    def put_lazy(self, name: str, src: LazyFragmentStore) -> None:
+        offset, length, width, height, _ont, _order = src._entries[name]
+        self._entries[name] = ("disk", src.path, offset, length, width, height)
+
+    def put_fragment(self, name: str, frag: dict) -> None:
+        self._entries[name] = ("mem", frag)
+
+    def image_info(self, name: str) -> dict[str, Any]:
+        entry = self._entries[name]
+        if entry[0] == "mem":
+            image = entry[1].get("image") or {}
+            return {
+                "file_name": name,
+                "width": int(image.get("width", 0) or 0),
+                "height": int(image.get("height", 0) or 0),
+            }
+        _tag, _path, _offset, _length, width, height = entry
+        return {"file_name": name, "width": width, "height": height}
+
+    def __getitem__(self, name: str) -> dict:
+        entry = self._entries[name]
+        if entry[0] == "mem":
+            return entry[1]
+        _tag, path, offset, length, _width, _height = entry
+        with open(path, "rb") as f:
+            f.seek(offset)
+            raw = f.read(length)
+        frag = json.loads(raw.decode("utf-8"))
+        if not isinstance(frag, dict):
+            raise KeyError(f"fragment for {name!r} is not a JSON object")
+        return frag
+
+    def iter_fragments_sorted(self):
+        for name in sorted(self._entries):
+            yield name, self[name]
 
 
 def fragment_store_lazy(
@@ -294,7 +367,7 @@ def fragment_store_lazy(
     ontology filtering (same last-line-wins semantics as
     :func:`fragment_store_load` + ``_load_ontology_fragments``)."""
     p = Path(path)
-    entries: dict[str, tuple[int, int, int, int]] = {}
+    entries: dict[str, tuple[int, int, int, int, str | None, str | None]] = {}
     stale_names: set[str] = set()
     if not p.exists():
         return LazyFragmentStore(p, entries, stale_names)
@@ -335,6 +408,8 @@ def fragment_store_lazy(
                 len(raw),
                 int(image.get("width", 0) or 0),
                 int(image.get("height", 0) or 0),
+                frag.get("ontology_hash"),
+                frag.get("ontology_order_hash"),
             )
     return LazyFragmentStore(p, entries, stale_names)
 
