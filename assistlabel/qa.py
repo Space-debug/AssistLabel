@@ -6,8 +6,10 @@ Stats are derived from the native ``detect/annotations.json`` COCO store.
 from __future__ import annotations
 
 import json
+import os
 import random
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -188,21 +190,34 @@ def _add_score_hist(score_hist: Counter, score: float) -> None:
 
 
 def _sample_depth_valid_ratios(out_dir: Path, limit: int = 200) -> list[float]:
-    ratios = []
     depth_dir = out_dir / "depth"
     if not depth_dir.is_dir():
-        return ratios
+        return []
     files = sorted(depth_dir.glob("*.png"))
     if limit <= 0:
-        return ratios
+        return []
     if len(files) > limit:
         step = len(files) / float(limit)
         files = [files[min(len(files) - 1, int(i * step))] for i in range(limit)]
-    for p in files:
+
+    def one(p: Path) -> float | None:
         raw = imread_unchanged(p)
         if raw is None or raw.dtype != np.uint16:
-            continue
-        ratios.append(round(float((raw > 0).mean()), 4))
+            return None
+        return round(float((raw > 0).mean()), 4)
+
+    if len(files) >= 4:
+        # PNG decode releases the GIL; parallelize the sampled reads.
+        workers = min(8, len(files), max(1, os.cpu_count() or 1))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(one, files))
+            return [r for r in results if r is not None]
+    ratios = []
+    for p in files:
+        value = one(p)
+        if value is not None:
+            ratios.append(value)
     return ratios
 
 

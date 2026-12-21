@@ -200,6 +200,27 @@ class _ShapeBucketCompiledCall:
         return self._fn(*args, **kwargs)
 
 
+def _crop_mask_rows(
+    host: np.ndarray,
+) -> list[tuple[np.ndarray, tuple[int, int, int, int]]]:
+    """Crop each (H, W) bool mask in ``host`` to its tight foreground ROI."""
+    out: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
+    for i in range(int(host.shape[0])):
+        mask = host[i]
+        rows = np.flatnonzero(mask.any(axis=1))
+        if rows.size == 0:
+            out.append((np.zeros((0, 0), dtype=bool), (0, 0, 0, 0)))
+            continue
+        y0, y1 = int(rows[0]), int(rows[-1]) + 1
+        cols = np.flatnonzero(mask[y0:y1].any(axis=0))
+        x0, x1 = int(cols[0]), int(cols[-1]) + 1
+        out.append((
+            np.array(mask[y0:y1, x0:x1], dtype=bool, copy=True),
+            (x0, y0, x1, y1),
+        ))
+    return out
+
+
 class _LazyMaskEmbeddings:
     """Deferred instance-mask logits: compute only for surviving queries.
 
@@ -1159,12 +1180,16 @@ class Sam3Engine(BaseEngine):
             outputs = self._call_model(vision, text_embeds, text_mask, 1)
         return self._postprocess(outputs, [target], conf_thres, max_objects, nms_iou)[0]
 
-    def _masks_to_cpu(self, masks: list[Any]) -> list[np.ndarray]:
+    def _masks_to_cpu(
+        self, masks: list[Any], crop: bool = False
+    ) -> list[Any]:
         """Copy GPU bool masks to independent numpy arrays via pinned memory.
 
         Pageable ``.cpu()`` runs at ~2GB/s; a reusable pinned host buffer
         reaches ~20GB/s (measured 8x4K masks 36ms -> ~3ms), and skipping the
         GPU ``torch.cat`` avoids an extra full-size device allocation.
+        With ``crop=True`` returns ``(roi_mask, (x0, y0, x1, y1))`` tuples
+        directly so full-resolution host copies are never materialized.
         """
         torch = self._torch
         if not masks:
@@ -1186,6 +1211,8 @@ class Sam3Engine(BaseEngine):
                     flat[off:off + k].copy_(t)
                     off += k
                 host = flat.numpy()
+                if crop:
+                    return _crop_mask_rows(host)
                 return [
                     np.array(host[i], dtype=bool, copy=True)
                     for i in range(total)
@@ -1196,6 +1223,8 @@ class Sam3Engine(BaseEngine):
             torch.cat(masks, dim=0).cpu().numpy()
             if len(masks) > 1 else masks[0].cpu().numpy()
         )
+        if crop:
+            return _crop_mask_rows(flat_np)
         return [np.array(flat_np[i], dtype=bool, copy=True) for i in range(total)]
 
     def _postprocess(
@@ -1215,6 +1244,7 @@ class Sam3Engine(BaseEngine):
         small chunks (grouped by target size).
         """
         torch = self._torch
+        crop_masks = bool(self.params.get("crop_masks"))
         scores_all = outputs.pred_logits.sigmoid()
         if getattr(outputs, "presence_logits", None) is not None:
             scores_all = scores_all * outputs.presence_logits.sigmoid()
@@ -1283,9 +1313,17 @@ class Sam3Engine(BaseEngine):
                 def transfer() -> None:
                     if not batch_entries:
                         return
-                    arrays = self._masks_to_cpu(batch_masks)
-                    for (idx, pos, _query), mask in zip(batch_entries, arrays):
-                        results[idx][pos].mask = mask
+                    arrays = self._masks_to_cpu(batch_masks, crop=crop_masks)
+                    if crop_masks:
+                        for (idx, pos, _query), (mask, bbox) in zip(
+                            batch_entries, arrays
+                        ):
+                            det = results[idx][pos]
+                            det.mask = mask
+                            det.mask_bbox = bbox
+                    else:
+                        for (idx, pos, _query), mask in zip(batch_entries, arrays):
+                            results[idx][pos].mask = mask
                     batch_entries.clear()
                     batch_masks.clear()
 
@@ -1329,7 +1367,17 @@ class Sam3Engine(BaseEngine):
                     ups = torch.nn.functional.interpolate(
                         probs, size=(h, w), mode="bilinear", align_corners=False,
                     )[:, 0]
-                    masks_np = self._masks_to_cpu([ups > 0.5])
-                    for (idx, pos, _query), mask in zip(chunk, masks_np):
-                        results[idx][pos].mask = mask
+                    masks_np = self._masks_to_cpu(
+                        [ups > 0.5], crop=crop_masks
+                    )
+                    if crop_masks:
+                        for (idx, pos, _query), (mask, bbox) in zip(
+                            chunk, masks_np
+                        ):
+                            det = results[idx][pos]
+                            det.mask = mask
+                            det.mask_bbox = bbox
+                    else:
+                        for (idx, pos, _query), mask in zip(chunk, masks_np):
+                            results[idx][pos].mask = mask
         return results

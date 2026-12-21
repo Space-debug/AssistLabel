@@ -1766,3 +1766,49 @@ def test_export_parallel_workers_matches_sequential(tmp_path):
     for name in f1:
         assert (lm_seq / name).read_text(encoding="utf-8") == \
             (lm_par / name).read_text(encoding="utf-8")
+
+
+def test_crop_mask_rows_and_polygon_roi_mask_are_exact():
+    from assistlabel.engines.sam3 import _crop_mask_rows
+    from assistlabel.runner import _polygon_seg_to_roi_mask, _seg_to_mask
+
+    masks = np.zeros((3, 60, 80), dtype=bool)
+    masks[1, 10:25, 20:50] = True
+    masks[1, 30:32, 60:65] = True
+    masks[2, 5:9, 3:7] = True
+    packed = _crop_mask_rows(masks)
+    assert len(packed) == 3
+    assert packed[0][0].shape == (0, 0) and packed[0][1] == (0, 0, 0, 0)
+    for i, (roi, bbox) in enumerate(packed):
+        recon = np.zeros((60, 80), dtype=bool)
+        x0, y0, x1, y1 = bbox
+        if x1 > x0 and y1 > y0:
+            recon[y0:y1, x0:x1] = roi
+        assert np.array_equal(recon, masks[i])
+
+    seg = [
+        [10.5, 12.2, 40.7, 12.2, 40.7, 35.9, 10.5, 35.9],
+        [50.0, 40.0, 70.0, 40.0, 70.0, 55.0, 50.0, 55.0],
+    ]
+    for h, w in ((60, 80), (200, 300)):
+        got = _polygon_seg_to_roi_mask(seg, h, w)
+        assert got is not None
+        roi, bbox = got
+        recon = np.zeros((h, w), dtype=bool)
+        x0, y0, x1, y1 = bbox
+        recon[y0:y1, x0:x1] = roi
+        assert np.array_equal(recon, _seg_to_mask(seg, h, w))
+
+
+def test_qa_depth_sampling_parallel_matches_sequential(tmp_path):
+    from assistlabel.io.depth_io import save_depth_png
+    from assistlabel.qa import _sample_depth_valid_ratios
+
+    out = tmp_path / "out"
+    depth = out / "depth"
+    depth.mkdir(parents=True)
+    for i in range(10):
+        arr = np.ones((4, 4), np.float32) if i % 2 == 0 else np.zeros((4, 4), np.float32)
+        save_depth_png(arr, depth / f"f{i:02d}.png")
+    ratios = _sample_depth_valid_ratios(out, limit=10)
+    assert ratios == [1.0 if i % 2 == 0 else 0.0 for i in range(10)]

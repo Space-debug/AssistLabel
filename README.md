@@ -383,11 +383,13 @@ mask 批量 D2H 按 64MB 字节预算分块，并复制为独立数组（避免�
 缓冲区）；`unload` 会清理 transformers SAM3 的全局位置编码 LRU 缓存并 GC，
 释放引擎卸载后残留的数百 MB 显存。
 后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例上采样掩码；预处理完成
-后预取队列只保留 `(h, w)` 与预处理张量，立即释放整张 RGB 解码缓冲；推理结果
-进入写盘队列前先把实例掩码裁剪为紧致 ROI（`Detection.mask_bbox`），队列只持有
-目标像素（4K 单实例由 8.3MB 降到通常几十~几百 KB），写盘/RLE/深度融合按偏移
-还原到全图坐标，输出与全图掩码完全一致；`viz` 的 detect 渲染与深度伪彩也复用
-ROI 掩码（`pseudocolor_u16` 直接读 uint16，不再转整张 float32）；
+后预取队列只保留 `(h, w)` 与预处理张量，立即释放整张 RGB 解码缓冲；SAM3 后处理支持直接返回紧致 ROI 掩码（`crop_masks`，流水线默认开启，在 pinned
+传输后按掩码 bbox 裁剪、不再复制整张全分辨率 bool 图；直接调用引擎默认仍返回
+全图掩码契约）；写盘队列只持有目标像素（`Detection.mask_bbox`，4K 单实例由
+8.3MB 降到通常几十~几百 KB），写盘/RLE/深度融合按偏移还原到全图坐标，输出与
+全图掩码完全一致；`viz` 的 detect 渲染对 polygon 直接栅格化到 ROI 画布（不再为
+每个对象分配整图 mask），深度伪彩用 `pseudocolor_u16` 直接读 uint16，不再转整张
+float32；`validate` 抽样深度有效率并行读取 PNG；
 写盘阶段检测 future 按 `write_workers*2` 背压并整批交给 ingest（慢盘时也保持
 一次 append+fsync），只传递 `(h, w)` 而不持有完整 RGB 解码图；
 journal append+fsync 与 manifest 发布由独立 ingest 线程完成，与下一批 GPU 推理重叠；
@@ -478,7 +480,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 237 passed, 7 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 239 passed, 7 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

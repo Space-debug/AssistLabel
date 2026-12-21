@@ -1010,6 +1010,42 @@ def _seg_to_mask(seg, h: int, w: int) -> np.ndarray | None:
     return None
 
 
+def _polygon_seg_to_roi_mask(
+    seg: list, h: int, w: int,
+) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
+    """Rasterize a polygon segmentation into a tight ROI mask directly.
+
+    Avoids allocating/filling a full HxW canvas per object in detect_viz;
+    equivalent to rasterizing full-frame and cropping (padded 1px ROI).
+    """
+    polys: list[np.ndarray] = []
+    min_x = min_y = max_x = max_y = None
+    for poly in seg:
+        pts = np.asarray(poly, dtype=np.int32).reshape(-1, 2)
+        if not pts.size:
+            continue
+        polys.append(pts)
+        px0, py0 = int(pts[:, 0].min()), int(pts[:, 1].min())
+        px1, py1 = int(pts[:, 0].max()), int(pts[:, 1].max())
+        min_x = px0 if min_x is None else min(min_x, px0)
+        min_y = py0 if min_y is None else min(min_y, py0)
+        max_x = px1 if max_x is None else max(max_x, px1)
+        max_y = py1 if max_y is None else max(max_y, py1)
+    if not polys or min_x is None:
+        return None
+    x0 = max(0, min_x - 1)
+    y0 = max(0, min_y - 1)
+    x1 = min(w, max_x + 2)
+    y1 = min(h, max_y + 2)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    roi = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    offset = np.array([x0, y0], dtype=np.int32)
+    for pts in polys:
+        cv2.fillPoly(roi, [pts - offset], 1)
+    return roi.view(np.bool_), (x0, y0, x1, y1)
+
+
 def build_viz(
     cfg: RunConfig,
     kinds: list[str] | None = None,
@@ -1165,16 +1201,24 @@ def _build_viz(
                 image_bgr = _read_image_bgr(src)
                 dets: list[Detection] = []
                 for ann in anns:
-                    mask = _seg_to_mask(ann["segmentation"], h, w)
-                    if mask is None or mask.shape != (h, w):
-                        continue
+                    seg = ann.get("segmentation")
+                    mask_bbox = None
+                    if isinstance(seg, list) and seg:
+                        packed = _polygon_seg_to_roi_mask(seg, h, w)
+                        if packed is None:
+                            continue
+                        mask, mask_bbox = packed
+                    else:
+                        mask = _seg_to_mask(seg, h, w)
+                        if mask is None or mask.shape != (h, w):
+                            continue
                     bx = ann.get("bbox", [0, 0, 0, 0])
                     cat = cats.get(ann["category_id"], "?")
                     dets.append(Detection(
                         label=cat, score=float(ann.get("score", 1.0)),
                         box=(float(bx[0]), float(bx[1]),
                              float(bx[0] + bx[2]), float(bx[1] + bx[3])),
-                        mask=mask,
+                        mask=mask, mask_bbox=mask_bbox,
                     ))
                 if dets:
                     crop_detection_masks(dets, h, w)
@@ -1891,6 +1935,11 @@ class _DetectPhase:
             for i, name in enumerate(cfg.detect.classes)
         ]
         self.inference = _DetectInference(cfg, engine, prompt_texts, self.conf_floor)
+        # Ask engines that support it to return tight ROI masks (with
+        # Detection.mask_bbox) directly from postprocessing, avoiding full-res
+        # host copies before the write queue.
+        if isinstance(getattr(engine, "params", None), dict):
+            engine.params["crop_masks"] = True
         # Encode prompts once up front (also applies VRAM-aware prompt_batch)
         # so the first inference batch does not block the prefetch thread on
         # the shared processor lock.
