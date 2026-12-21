@@ -125,24 +125,37 @@ def _collect_stats_data(
             class_counts = Counter()
             per_image = Counter()
             image_ids: list = []
-            for name, frag in store.iter_annotations():
+            for (name, n_ann, min_s, counts_json, hist_json
+                 ) in store.iter_annotation_stats():
                 iid = len(image_ids) + 1
                 image_ids.append(iid)
                 if collect_review:
                     files[iid] = name
-                anns = frag.get("annotations", [])
-                if not isinstance(anns, list):
-                    anns = []
-                per_image[iid] = len(anns)
-                for ann in anns:
-                    if not isinstance(ann, dict):
-                        continue
-                    cid = ann.get("category_id")
-                    class_counts[cats.get(cid, str(cid))] += 1
-                    score = float(ann.get("score", 1.0))
-                    _add_score_hist(score_hist, score)
-                    if collect_review:
-                        min_score[iid] = min(min_score.get(iid, 1.01), score)
+                per_image[iid] = int(n_ann)
+                if counts_json:
+                    try:
+                        counts_map = json.loads(counts_json)
+                    except ValueError:
+                        counts_map = {}
+                    if isinstance(counts_map, dict):
+                        for cid_raw, count in counts_map.items():
+                            try:
+                                cid = int(cid_raw)
+                            except (TypeError, ValueError):
+                                cid = cid_raw
+                            class_counts[cats.get(cid, str(cid))] += int(count)
+                if hist_json:
+                    try:
+                        hist_map = json.loads(hist_json)
+                    except ValueError:
+                        hist_map = {}
+                    if isinstance(hist_map, dict):
+                        for bucket, count in hist_map.items():
+                            score_hist[str(bucket)] += int(count)
+                if collect_review and int(n_ann) > 0:
+                    min_score[iid] = (
+                        float(min_s) if min_s is not None else 1.0
+                    )
             n_images = len(image_ids)
             counts = [per_image.get(iid, 0) for iid in image_ids]
         finally:

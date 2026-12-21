@@ -412,7 +412,9 @@ assistlabel help models download  # 多级子命令
   `annotations.json`/`annotations.jsonl`/`manifest.jsonl` 三份文件。
   - 表：`images`（图像元数据/`total_objects`）、`tasks`（逐图逐任务状态、耗时、错误与扩展 JSON）、
     `annotations`（每图 COCO fragment，按 `file_name` 唯一；`payload` 使用 zlib level 1 压缩并带
-    `encoding` 标记，压缩率不高时保留原始字节，读取兼容旧未压缩行）、`phase_stats`、`meta`（schema/类别/stamp）。
+    `encoding` 标记，压缩率不高时保留原始字节，读取兼容旧未压缩行；同时维护
+    `n_annotations`/`min_score`/`category_counts`/`score_hist` 轻量统计列）、`phase_stats`、
+    `meta`（schema/类别/stamp）。
   - 每个 detect 结果与 `detect=done` 状态在同一事务提交；depth 写盘批次通过
     `mark_many` 合并为单事务（legacy manifest 仍逐条 mark）；崩溃后由 SQLite 恢复，
     `--resume` 不再扫描/压缩 JSONL 日志。WAL 配置 `journal_size_limit`、`wal_autocheckpoint`，
@@ -421,6 +423,9 @@ assistlabel help models download  # 多级子命令
     `merge_shards` 流式分块合并并直接复制已压缩 payload（无需解压/重压）；
     `verify --deep` 单遍流式遍历 annotations 而非逐图点查；detect payload 的
     JSON 编码与 zlib 压缩都在写线程池并行完成，ingest 线程只做事务提交。
+  - `validate` QA 直接读取 `n_annotations`/`min_score`/`category_counts`/`score_hist`
+    统计列聚合类别分布、置信度直方图和复核清单，不再解压/解析标注 payload；
+    schema v2 旧库首次打开自动一次性回填统计列（schema_version=3）。
   - 磁盘占用：128 图真实 SAM3 标注（raw journal 19.3MB）zlib 压缩后约 6.1MB（3.15×）；8 图真实
     v2.0 三文件共 4.5MB → v2.1 单 `state.sqlite3` 约 524KB（约 8.6× 减少）。
   - 按需导出：`status`/`verify`/`validate`/`viz`/`export --format yolo|yolo-seg|labelme` 直接读 SQLite；
@@ -688,7 +693,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 327 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 329 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

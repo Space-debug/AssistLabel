@@ -34,7 +34,7 @@ STATUS_FAILED = "failed"
 STATUS_PENDING = "pending"
 
 STORE_FILENAME = "state.sqlite3"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 from .pipeline import ManifestLockedError
@@ -65,6 +65,51 @@ def _decode_payload(blob: bytes | memoryview | None, encoding: int | None) -> by
     if int(encoding or 0) == 1:
         return zlib.decompress(raw)
     return raw
+
+
+_QA_SCORE_BUCKETS = (0.5, 0.6, 0.7, 0.8, 0.9, 1.01)
+
+
+def _score_bucket(score: float) -> str | None:
+    for i, edge in enumerate(_QA_SCORE_BUCKETS):
+        if score < edge:
+            low = _QA_SCORE_BUCKETS[i - 1] if i else 0.0
+            return f"{low:.1f}-{edge:.1f}"
+    return None
+
+
+def _annotation_stats_from_fragment(
+    fragment: dict[str, Any] | None,
+) -> tuple[int, float | None, str, str]:
+    """Compute lightweight QA aggregates stored alongside each fragment."""
+    anns = fragment.get("annotations") if isinstance(fragment, dict) else None
+    if not isinstance(anns, list):
+        anns = []
+    category_counts: dict[str, int] = {}
+    score_hist: dict[str, int] = {}
+    min_score: float | None = None
+    for ann in anns:
+        if not isinstance(ann, dict):
+            continue
+        cid = ann.get("category_id")
+        if cid is not None:
+            key = str(cid)
+            category_counts[key] = category_counts.get(key, 0) + 1
+        try:
+            score = float(ann.get("score", 1.0))
+        except (TypeError, ValueError):
+            score = 1.0
+        if min_score is None or score < min_score:
+            min_score = score
+        bucket = _score_bucket(score)
+        if bucket is not None:
+            score_hist[bucket] = score_hist.get(bucket, 0) + 1
+    return (
+        len(anns),
+        min_score,
+        _compact_dumps(category_counts),
+        _compact_dumps(score_hist),
+    )
 
 
 def open_read_store(out_dir: str | Path) -> "RunStore | None":
@@ -452,6 +497,10 @@ class RunStore:
                         ontology_order_hash TEXT,
                         payload BLOB NOT NULL,
                         encoding INTEGER NOT NULL DEFAULT 0,
+                        n_annotations INTEGER NOT NULL DEFAULT 0,
+                        min_score REAL,
+                        category_counts TEXT NOT NULL DEFAULT '{}',
+                        score_hist TEXT NOT NULL DEFAULT '{}',
                         updated REAL NOT NULL DEFAULT 0
                     );
                     CREATE TABLE IF NOT EXISTS phase_stats (
@@ -474,6 +523,21 @@ class RunStore:
                         "ALTER TABLE annotations ADD COLUMN "
                         "encoding INTEGER NOT NULL DEFAULT 0"
                     )
+                for name, ddl in (
+                    ("n_annotations",
+                     "ALTER TABLE annotations ADD COLUMN "
+                     "n_annotations INTEGER NOT NULL DEFAULT 0"),
+                    ("min_score",
+                     "ALTER TABLE annotations ADD COLUMN min_score REAL"),
+                    ("category_counts",
+                     "ALTER TABLE annotations ADD COLUMN "
+                     "category_counts TEXT NOT NULL DEFAULT '{}'"),
+                    ("score_hist",
+                     "ALTER TABLE annotations ADD COLUMN "
+                     "score_hist TEXT NOT NULL DEFAULT '{}'"),
+                ):
+                    if name not in cols:
+                        self._conn.execute(ddl)
                 self._conn.execute(
                     "INSERT OR REPLACE INTO meta(key,value) "
                     "VALUES('schema_version',?)",
@@ -481,6 +545,7 @@ class RunStore:
                 )
             except BaseException:
                 raise
+        self._backfill_annotation_stats_if_needed()
 
     def _migrate_legacy_if_needed(self) -> None:
         with self._mu:
@@ -558,6 +623,51 @@ class RunStore:
         ):
             if path.exists():
                 self._record_legacy_mtime(key, path)
+
+    def _backfill_annotation_stats_if_needed(self) -> None:
+        if self._meta("annotation_stats_version") == "1":
+            return
+        # Backfill old v2 rows that have payloads but zero/unset stats.
+        last = ""
+        updated = 0
+        while True:
+            with self._mu:
+                rows = self._conn.execute(
+                    "SELECT file_name, payload, encoding FROM annotations "
+                    "WHERE file_name > ? ORDER BY file_name LIMIT 256",
+                    (last,),
+                ).fetchall()
+            if not rows:
+                break
+            last = rows[-1][0]
+            updates = []
+            for name, payload, encoding in rows:
+                try:
+                    raw = _decode_payload(payload, encoding)
+                    frag = json.loads(raw.decode("utf-8"))
+                    stats = _annotation_stats_from_fragment(frag)
+                except Exception:  # noqa: BLE001 - leave bad payload for verify
+                    continue
+                updates.append((stats[0], stats[1], stats[2], stats[3], name))
+            if updates:
+                with self._mu:
+                    self._conn.execute("BEGIN")
+                    try:
+                        self._conn.executemany(
+                            "UPDATE annotations SET n_annotations=?, min_score=?, "
+                            "category_counts=?, score_hist=? WHERE file_name=?",
+                            updates,
+                        )
+                        self._conn.execute("COMMIT")
+                    except BaseException:
+                        self._conn.execute("ROLLBACK")
+                        raise
+                updated += len(updates)
+        with self._mu:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key,value) "
+                "VALUES('annotation_stats_version','1')"
+            )
 
     def _meta(self, key: str) -> str | None:
         with self._mu:
@@ -932,6 +1042,9 @@ class RunStore:
         height = int(image.get("height", 0) or 0)
         raw = _compact_dumps(fragment).encode("utf-8")
         payload, encoding = _encode_payload(raw)
+        n_ann, min_score, cat_counts, score_hist = (
+            _annotation_stats_from_fragment(fragment)
+        )
         ont = fragment.get("ontology_hash")
         order = fragment.get("ontology_order_hash")
         now = time.time()
@@ -944,14 +1057,19 @@ class RunStore:
             )
         self._conn.execute(
             "INSERT INTO annotations(file_name, image_key, width, height, "
-            "ontology_hash, ontology_order_hash, payload, encoding, updated) "
-            "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(file_name) DO UPDATE SET "
+            "ontology_hash, ontology_order_hash, payload, encoding, "
+            "n_annotations, min_score, category_counts, score_hist, updated) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file_name) DO UPDATE SET "
             "image_key=excluded.image_key, width=excluded.width, "
             "height=excluded.height, ontology_hash=excluded.ontology_hash, "
             "ontology_order_hash=excluded.ontology_order_hash, "
             "payload=excluded.payload, encoding=excluded.encoding, "
-            "updated=excluded.updated",
-            (file_name, ikey, width, height, ont, order, payload, encoding, now),
+            "n_annotations=excluded.n_annotations, "
+            "min_score=excluded.min_score, "
+            "category_counts=excluded.category_counts, "
+            "score_hist=excluded.score_hist, updated=excluded.updated",
+            (file_name, ikey, width, height, ont, order, payload, encoding,
+             n_ann, min_score, cat_counts, score_hist, now),
         )
 
     def record_detect_result(
@@ -972,6 +1090,9 @@ class RunStore:
         else:
             raw = _compact_dumps(fragment).encode("utf-8")
         payload, encoding = _encode_payload(raw)
+        n_ann, min_score, cat_counts, score_hist = (
+            _annotation_stats_from_fragment(fragment)
+        )
         ont = fragment.get("ontology_hash")
         order = fragment.get("ontology_order_hash")
         extra = dict(task_extra)
@@ -988,14 +1109,19 @@ class RunStore:
                 )
                 self._conn.execute(
                     "INSERT INTO annotations(file_name, image_key, width, height, "
-                    "ontology_hash, ontology_order_hash, payload, encoding, updated) "
-                    "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(file_name) DO UPDATE SET "
+                    "ontology_hash, ontology_order_hash, payload, encoding, "
+                    "n_annotations, min_score, category_counts, score_hist, updated) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file_name) DO UPDATE SET "
                     "image_key=excluded.image_key, width=excluded.width, "
                     "height=excluded.height, ontology_hash=excluded.ontology_hash, "
                     "ontology_order_hash=excluded.ontology_order_hash, "
                     "payload=excluded.payload, encoding=excluded.encoding, "
-                    "updated=excluded.updated",
-                    (name, key, width, height, ont, order, payload, encoding, now),
+                    "n_annotations=excluded.n_annotations, "
+                    "min_score=excluded.min_score, "
+                    "category_counts=excluded.category_counts, "
+                    "score_hist=excluded.score_hist, updated=excluded.updated",
+                    (name, key, width, height, ont, order, payload, encoding,
+                     n_ann, min_score, cat_counts, score_hist, now),
                 )
                 self._conn.execute(
                     "INSERT INTO tasks(image_key, task, status, seconds, error, "
@@ -1041,6 +1167,9 @@ class RunStore:
                         else:
                             raw = _compact_dumps(fragment).encode("utf-8")
                         payload, encoding = _encode_payload(raw)
+                    n_ann, min_score, cat_counts, score_hist = (
+                        _annotation_stats_from_fragment(fragment)
+                    )
                     ont = fragment.get("ontology_hash")
                     order = fragment.get("ontology_order_hash")
                     extra = dict(task_extra)
@@ -1054,16 +1183,21 @@ class RunStore:
                     self._conn.execute(
                         "INSERT INTO annotations(file_name, image_key, width, "
                         "height, ontology_hash, ontology_order_hash, payload, "
-                        "encoding, updated) VALUES(?,?,?,?,?,?,?,?,?) "
+                        "encoding, n_annotations, min_score, category_counts, "
+                        "score_hist, updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(file_name) DO UPDATE SET "
                         "image_key=excluded.image_key, width=excluded.width, "
                         "height=excluded.height, "
                         "ontology_hash=excluded.ontology_hash, "
                         "ontology_order_hash=excluded.ontology_order_hash, "
                         "payload=excluded.payload, encoding=excluded.encoding, "
+                        "n_annotations=excluded.n_annotations, "
+                        "min_score=excluded.min_score, "
+                        "category_counts=excluded.category_counts, "
+                        "score_hist=excluded.score_hist, "
                         "updated=excluded.updated",
                         (name, key, width, height, ont, order, payload,
-                         encoding, now),
+                         encoding, n_ann, min_score, cat_counts, score_hist, now),
                     )
                     self._conn.execute(
                         "INSERT INTO tasks(image_key, task, status, seconds, "
@@ -1313,9 +1447,29 @@ class RunStore:
             with self._mu:
                 rows = self._conn.execute(
                     "SELECT file_name, image_key, width, height, ontology_hash, "
-                    "ontology_order_hash, payload, encoding, updated "
+                    "ontology_order_hash, payload, encoding, n_annotations, "
+                    "min_score, category_counts, score_hist, updated "
                     "FROM annotations WHERE file_name > ? ORDER BY file_name "
                     "LIMIT ?",
+                    (last, int(chunk_size)),
+                ).fetchall()
+            if not rows:
+                return
+            last = rows[-1][0]
+            for row in rows:
+                yield row
+
+    def iter_annotation_stats(
+        self, *, chunk_size: int = 512
+    ) -> Iterator[tuple[str, int, float | None, str, str]]:
+        """Stream lightweight QA stats without decompressing payloads."""
+        last = ""
+        while True:
+            with self._mu:
+                rows = self._conn.execute(
+                    "SELECT file_name, n_annotations, min_score, "
+                    "category_counts, score_hist FROM annotations "
+                    "WHERE file_name > ? ORDER BY file_name LIMIT ?",
                     (last, int(chunk_size)),
                 ).fetchall()
             if not rows:
@@ -1375,7 +1529,8 @@ class RunStore:
 
             pending_ann: list[tuple] = []
             for row in other.iter_raw_annotation_rows():
-                name, image_key, width, height, ont, order, payload, enc, updated = row
+                (name, image_key, width, height, ont, order, payload, enc,
+                 n_ann, min_score, cat_counts, score_hist, updated) = row
                 if drop_stale:
                     same_ont = ont == ontology_hash
                     same_order = (
@@ -1388,7 +1543,8 @@ class RunStore:
                         continue
                 pending_ann.append((
                     name, image_key, width, height, ont, order,
-                    payload, enc, updated,
+                    payload, enc, n_ann, min_score, cat_counts,
+                    score_hist, updated,
                 ))
                 if len(pending_ann) >= 256:
                     annotations += self._insert_raw_annotations(pending_ann)
@@ -1404,20 +1560,27 @@ class RunStore:
             self._conn.execute("BEGIN")
             try:
                 for (name, image_key, width, height, ont, order,
-                     payload, enc, updated) in rows:
+                     payload, enc, n_ann, min_score, cat_counts,
+                     score_hist, updated) in rows:
                     self._conn.execute(
                         "INSERT INTO annotations(file_name, image_key, width, "
                         "height, ontology_hash, ontology_order_hash, payload, "
-                        "encoding, updated) VALUES(?,?,?,?,?,?,?,?,?) "
+                        "encoding, n_annotations, min_score, category_counts, "
+                        "score_hist, updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(file_name) DO UPDATE SET "
                         "image_key=excluded.image_key, width=excluded.width, "
                         "height=excluded.height, "
                         "ontology_hash=excluded.ontology_hash, "
                         "ontology_order_hash=excluded.ontology_order_hash, "
                         "payload=excluded.payload, encoding=excluded.encoding, "
+                        "n_annotations=excluded.n_annotations, "
+                        "min_score=excluded.min_score, "
+                        "category_counts=excluded.category_counts, "
+                        "score_hist=excluded.score_hist, "
                         "updated=excluded.updated",
                         (name, image_key, width, height, ont, order,
-                         payload, enc, updated),
+                         payload, enc, n_ann, min_score, cat_counts,
+                         score_hist, updated),
                     )
                 self._conn.execute("COMMIT")
             except BaseException:

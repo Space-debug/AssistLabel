@@ -519,3 +519,97 @@ def test_detect_write_worker_returns_precompressed_for_store(tmp_path):
         assert payload != R.fragment_line_bytes(stored).rstrip(b"\r\n")
     finally:
         store.release()
+
+
+def test_store_annotation_stats_drive_qa_without_payload_decode(tmp_path):
+    from assistlabel.qa import collect_stats
+    from assistlabel.core.store import open_read_store
+
+    cfg, _ = _project(tmp_path, tasks=["detect"])
+    assert run_pipeline(cfg, ["detect"], resume=False).failed == 0
+    out = cfg.dataset.out_dir
+    stats = collect_stats(out)
+    assert stats["images"] == 2
+    assert stats["class_counts"] == {"car": 2}
+    assert stats["score_hist"] == {"0.9-1.0": 2}
+    assert stats["objects_per_image"]["mean"] == 1.0
+
+    store = open_read_store(out)
+    assert store is not None
+    try:
+        rows = list(store.iter_annotation_stats())
+        assert len(rows) == 2
+        assert all(row[1] == 1 for row in rows)
+        assert all(row[2] == 0.9 for row in rows)
+        # overwrite one fragment with two lower-score annotations -> metadata
+        frag = store.get_annotation("img0.png")
+        frag["annotations"].extend([
+            dict(frag["annotations"][0], score=0.72),
+            dict(frag["annotations"][0], score=0.95),
+        ])
+        store.put_annotation(frag)
+        # corrupt all payload blobs: QA still works from stored stats only
+        store._conn.execute(
+            "UPDATE annotations SET payload=x'00', encoding=0"
+        )
+    finally:
+        store.release()
+    stats2 = collect_stats(out)
+    assert stats2["class_counts"] == {"car": 4}
+    assert stats2["objects_per_image"]["max"] == 3
+    assert stats2["score_hist"] == {"0.7-0.8": 1, "0.9-1.0": 3}
+
+
+def test_store_schema_v2_stats_backfill(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "state.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE images (key TEXT PRIMARY KEY, file_name TEXT,
+            width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0,
+            total_objects INTEGER NOT NULL DEFAULT 0, updated REAL NOT NULL DEFAULT 0);
+        CREATE TABLE tasks (image_key TEXT NOT NULL, task TEXT NOT NULL,
+            status TEXT NOT NULL, seconds REAL, error TEXT,
+            extras TEXT NOT NULL DEFAULT '{}', updated REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (image_key, task));
+        CREATE TABLE annotations (file_name TEXT PRIMARY KEY,
+            image_key TEXT NOT NULL, width INTEGER NOT NULL DEFAULT 0,
+            height INTEGER NOT NULL DEFAULT 0, ontology_hash TEXT,
+            ontology_order_hash TEXT, payload BLOB NOT NULL,
+            encoding INTEGER NOT NULL DEFAULT 0, updated REAL NOT NULL DEFAULT 0);
+        CREATE TABLE phase_stats (task TEXT PRIMARY KEY,
+            wall_seconds REAL NOT NULL DEFAULT 0,
+            images INTEGER NOT NULL DEFAULT 0, updated REAL NOT NULL DEFAULT 0);
+    """)
+    frag = {
+        "image": {"file_name": "a.png", "width": 10, "height": 10},
+        "ontology_hash": "h", "ontology_order_hash": "o",
+        "annotations": [
+            {"category_id": 2, "bbox": [1, 1, 2, 2], "score": 0.65},
+            {"category_id": 2, "bbox": [1, 1, 2, 2], "score": 0.85},
+        ],
+    }
+    import json as _json
+    conn.execute(
+        "INSERT INTO annotations(file_name, image_key, width, height, "
+        "ontology_hash, ontology_order_hash, payload, encoding) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        ("a.png", "/x/a.png", 10, 10, "h", "o",
+         _json.dumps(frag).encode(), 0),
+    )
+    conn.execute("INSERT INTO meta(key,value) VALUES('schema_version','2')")
+    conn.commit()
+    conn.close()
+
+    store = RunStore(db)
+    try:
+        rows = list(store.iter_annotation_stats())
+        assert rows == [(
+            "a.png", 2, 0.65,
+            '{"2":2}', '{"0.6-0.7":1,"0.8-0.9":1}',
+        )]
+        assert store.get_annotation("a.png")["annotations"][0]["score"] == 0.65
+    finally:
+        store.release()
