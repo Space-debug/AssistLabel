@@ -184,9 +184,15 @@ def _bench_roi_interpolation(quick: bool, results: dict[str, float]) -> None:
             raise RuntimeError("ROI interpolation mismatch in benchmark")
         if m1 is not None and (b1 != b2 or not torch.equal(m1, m2)):
             raise RuntimeError("ROI interpolation mismatch in benchmark")
-    repeats = 5 if quick else 4
-    results["roi_mask_full_interp_ms"] = _time_ms(full_interp, repeats)
-    results["roi_mask_crop_ms"] = _time_ms(tiled, repeats)
+    # Sub-millisecond operations: time batches of calls to reduce timer/OS
+    # jitter; min-of-batches keeps the regression gate stable on shared hosts.
+    batch = 5 if quick else 10
+
+    def batch_ms(fn) -> float:
+        return _time_ms(lambda: [fn() for _ in range(batch)], 5, warmup=1) / batch
+
+    results["roi_mask_full_interp_ms"] = round(batch_ms(full_interp), 4)
+    results["roi_mask_crop_ms"] = round(batch_ms(tiled), 4)
 
 
 def _bench_manifest(tmp: Path, quick: bool, results: dict[str, float]) -> None:

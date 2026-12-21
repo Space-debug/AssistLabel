@@ -8,12 +8,127 @@ characters (e.g. Chinese dataset folder names).
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from .dataset import atomic_write
+
+_PNG_BACKENDS = ("auto", "opencv", "imagecodecs")
+_imagecodecs_mod = None
+_imagecodecs_checked = False
+
+
+def _get_imagecodecs():
+    """Lazily import optional imagecodecs (libpng/libspng) backend."""
+    global _imagecodecs_mod, _imagecodecs_checked
+    if not _imagecodecs_checked:
+        _imagecodecs_checked = True
+        try:
+            import imagecodecs as mod  # type: ignore
+            _imagecodecs_mod = mod
+        except Exception:  # noqa: BLE001 - optional acceleration
+            _imagecodecs_mod = None
+    return _imagecodecs_mod
+
+
+def imagecodecs_available() -> bool:
+    return _get_imagecodecs() is not None
+
+
+def resolve_png_backend(backend: str | None = None) -> str:
+    """Resolve ``auto``/``opencv``/``imagecodecs`` to an available backend.
+
+    ``backend`` (or env ``ASSISTLABEL_PNG_BACKEND`` when None) accepts
+    auto/opencv/imagecodecs. ``auto`` selects imagecodecs when installed;
+    missing imagecodecs falls back to opencv instead of failing a run.
+    """
+    value = backend
+    if value is None or not str(value).strip():
+        value = os.environ.get("ASSISTLABEL_PNG_BACKEND", "auto")
+    elif str(value).strip().lower() == "auto":
+        env_val = os.environ.get("ASSISTLABEL_PNG_BACKEND", "").strip()
+        if env_val:
+            value = env_val
+    name = str(value).strip().lower()
+    if name not in _PNG_BACKENDS:
+        raise ValueError(
+            f"png_backend must be one of: {', '.join(_PNG_BACKENDS)}"
+        )
+    if name == "imagecodecs":
+        return "imagecodecs" if imagecodecs_available() else "opencv"
+    if name == "opencv":
+        return "opencv"
+    return "imagecodecs" if imagecodecs_available() else "opencv"
+
+
+def _imagecodecs_encode_depth(
+    raw: np.ndarray, compression: int, strategy: str
+) -> bytes:
+    ic = _get_imagecodecs()
+    if ic is None:
+        raise RuntimeError("imagecodecs is not installed")
+    level = max(0, min(9, int(compression)))
+    chosen = strategy if strategy in _PNG_STRATEGIES else "default"
+    if level == 0:
+        return bytes(ic.png_encode(raw, level=0))
+    if chosen == "rle":
+        # Matches OpenCV RLE size while avoiding libpng default filter cost on
+        # high-entropy depth: ~2x faster than cv2 RLE on noisy 1080p maps.
+        return bytes(
+            ic.png_encode(raw, level=1, strategy=3, filter=16)
+        )
+    if chosen == "huffman":
+        return bytes(ic.png_encode(raw, level=max(1, level), strategy=2))
+    if chosen == "fixed":
+        return bytes(ic.png_encode(raw, level=max(1, level), strategy=4))
+    # Default/adaptive (real depth maps and smooth synthetic): explicit UP
+    # filter at zlib level 1 is ~2x faster than OpenCV default at similar size
+    # (1080p real depth: ~25ms/530KB vs cv2 ~51ms/547KB).
+    return bytes(
+        ic.png_encode(
+            raw, level=max(1, level), strategy=0, filter=32
+        )
+    )
+
+
+def decode_png_rgb(
+    data: np.ndarray | bytes, backend: str | None = None
+) -> np.ndarray | None:
+    """Decode an 8-bit PNG as RGB uint8 with imagecodecs, or None to fallback.
+
+    imagecodecs returns RGB directly (unlike cv2's BGR), avoiding a channel
+    conversion copy. Non-8-bit/unsupported layouts return None so callers
+    fall back to OpenCV for exact cv2 semantics.
+    """
+    if resolve_png_backend(backend) != "imagecodecs":
+        return None
+    ic = _get_imagecodecs()
+    if ic is None:
+        return None
+    try:
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            data = np.frombuffer(data, dtype=np.uint8)
+        arr = ic.png_decode(data)
+        if arr is None or arr.dtype != np.uint8:
+            return None
+        if arr.ndim == 2:
+            arr = np.repeat(arr[:, :, None], 3, axis=2)
+        elif arr.ndim == 3:
+            if arr.shape[2] == 1:
+                arr = np.repeat(arr, 3, axis=2)
+            elif arr.shape[2] == 4:
+                arr = arr[:, :, :3]
+            elif arr.shape[2] != 3:
+                return None
+        else:
+            return None
+        return np.ascontiguousarray(arr)
+    except Exception:  # noqa: BLE001 - fallback to cv2
+        return None
+
 
 DEPTH_SCALE = 1000.0  # mm per meter
 MAX_UINT16 = 65535  # clip at 65.5 m
@@ -54,12 +169,32 @@ def dequantize_uint16_to_m(depth_u16: np.ndarray) -> np.ndarray:
     return np.asarray(depth_u16, dtype=np.float32) / DEPTH_SCALE
 
 
-def imread_unchanged(path: str | Path) -> np.ndarray | None:
+def imread_unchanged(
+    path: str | Path, backend: str | None = None
+) -> np.ndarray | None:
     """cv2.imread equivalent that works on Windows non-ASCII paths.
 
-    Returns None when the file cannot be decoded (mirrors cv2 behavior).
+    PNG files may use the optional imagecodecs backend (``backend`` or
+    ``ASSISTLABEL_PNG_BACKEND``); any decode failure or missing package falls
+    back to OpenCV. Channel ordering matches cv2 (BGR for color images).
+    Returns None when the file cannot be decoded.
     """
-    data = np.fromfile(str(path), dtype=np.uint8)
+    p = Path(path)
+    data = np.fromfile(str(p), dtype=np.uint8)
+    if p.suffix.lower() == ".png" and resolve_png_backend(backend) == "imagecodecs":
+        ic = _get_imagecodecs()
+        if ic is not None:
+            try:
+                arr = ic.png_decode(data)
+                if arr is not None:
+                    if arr.ndim == 3 and arr.shape[2] >= 3:
+                        # imagecodecs returns RGB; cv2 IMREAD_UNCHANGED is BGR
+                        arr = arr[..., :3][..., ::-1] if arr.shape[2] == 3 else np.concatenate(
+                            [arr[..., 2::-1], arr[..., 3:]], axis=2
+                        )
+                    return np.ascontiguousarray(arr)
+            except Exception:  # noqa: BLE001 - fallback to cv2
+                pass
     return cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
 
 
@@ -124,7 +259,7 @@ def resolve_png_strategy(depth_m: np.ndarray, strategy: str = "auto") -> str:
 def save_depth_png(
     depth_m: np.ndarray, path: str | Path, compression: int = 1,
     valid: np.ndarray | None = None, *, inplace: bool = False,
-    strategy: str = "auto",
+    strategy: str = "auto", backend: str | None = None,
 ) -> None:
     """Write depth as 16-bit PNG (uint16 millimeters).
 
@@ -132,9 +267,20 @@ def save_depth_png(
     9=smallest/slowest); ``strategy`` is auto/default/rle/filtered/huffman/fixed
     (auto picks default for smooth depth, RLE for noisy/high-entropy maps).
     ``inplace`` lets the caller's float array be reused for quantization.
+    ``backend`` (or ``ASSISTLABEL_PNG_BACKEND``) can select optional
+    imagecodecs/libpng acceleration (auto uses it when installed).
     """
-    params = [int(cv2.IMWRITE_PNG_COMPRESSION), int(compression)]
     chosen = resolve_png_strategy(depth_m, strategy)
+    raw = quantize_m_to_uint16(depth_m, valid=valid, inplace=inplace)
+    if resolve_png_backend(backend) == "imagecodecs":
+        data = _imagecodecs_encode_depth(raw, compression, chosen)
+        path = Path(path)
+        with atomic_write(
+            path, "wb", prefix=".img_", suffix=path.suffix
+        ) as f:
+            f.write(data)
+        return
+    params = [int(cv2.IMWRITE_PNG_COMPRESSION), int(compression)]
     if (
         compression >= 1 and chosen != "default"
         and chosen in _PNG_STRATEGIES
@@ -143,16 +289,12 @@ def save_depth_png(
             int(cv2.IMWRITE_PNG_STRATEGY),
             int(_PNG_STRATEGIES[chosen]),
         ]
-    imwrite_safe(
-        path,
-        quantize_m_to_uint16(depth_m, valid=valid, inplace=inplace),
-        params,
-    )
+    imwrite_safe(path, raw, params)
 
 
-def read_depth_png(path: str | Path) -> np.ndarray:
+def read_depth_png(path: str | Path, backend: str | None = None) -> np.ndarray:
     """Read a 16-bit depth PNG back as float32 meters (invalid = 0)."""
-    raw = imread_unchanged(path)
+    raw = imread_unchanged(path, backend=backend)
     if raw is None:
         raise IOError(f"Failed to read depth PNG: {path}")
     if raw.ndim == 3:  # defensive: some writers store 3x8bit

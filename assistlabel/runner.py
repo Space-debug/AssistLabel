@@ -92,6 +92,7 @@ from .io.dataset import (
     scan_images,
 )
 from .io.depth_io import (
+    decode_png_rgb,
     imread_unchanged,
     imwrite_safe,
     pseudocolor,
@@ -587,6 +588,7 @@ class _DecodeProducer:
         self, images: list[Path], maxsize: int, workers: int = 1,
         preprocess: Callable[[np.ndarray], Any] | None = None,
         decode_override: Callable[[Path], tuple[np.ndarray, str]] | None = None,
+        png_backend: str = "auto",
     ):
         self.q: queue.Queue = queue.Queue(maxsize=max(2, maxsize))
         self.sentinel = object()
@@ -594,6 +596,7 @@ class _DecodeProducer:
         self._workers = max(1, int(workers))
         self._preprocess = preprocess
         self._decode_override = decode_override
+        self._png_backend = png_backend
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="assistlabel-decode",
@@ -614,7 +617,12 @@ class _DecodeProducer:
 
     def _decode(self, path: Path) -> tuple[Path, Any, Exception | None, str | None]:
         try:
-            rgb, digest = _decode_rgb_and_hash(path, self._decode_override)
+            if self._png_backend == "auto":
+                rgb, digest = _decode_rgb_and_hash(path, self._decode_override)
+            else:
+                rgb, digest = _decode_rgb_and_hash(
+                    path, self._decode_override, png_backend=self._png_backend
+                )
             out = self._preprocess(rgb) if self._preprocess is not None else rgb
             return path, out, None, digest
         except Exception as exc:  # noqa: BLE001 - corrupt / undecodable file
@@ -748,6 +756,7 @@ class _SharedDecodeProducer:
         decode_override: Callable[[Path], tuple[np.ndarray, str]] | None = None,
         depth_paths: set[str] | list[Path] | None = None,
         detect_paths: set[str] | list[Path] | None = None,
+        png_backend: str = "auto",
     ):
         self.depth_q: queue.Queue = queue.Queue(maxsize=max(2, int(depth_maxsize)))
         self.detect_q: queue.Queue = queue.Queue(maxsize=max(2, int(detect_maxsize)))
@@ -756,6 +765,7 @@ class _SharedDecodeProducer:
         self._workers = max(1, int(depth_workers), int(detect_workers))
         self._preprocess = preprocess
         self._decode_override = decode_override
+        self._png_backend = png_backend
         self._depth_paths = (
             None if depth_paths is None else {str(p) for p in depth_paths}
         )
@@ -797,7 +807,12 @@ class _SharedDecodeProducer:
         need_d = self._need_depth(path)
         need_c = self._need_detect(path)
         try:
-            rgb, digest = _decode_rgb_and_hash(path, self._decode_override)
+            if self._png_backend == "auto":
+                rgb, digest = _decode_rgb_and_hash(path, self._decode_override)
+            else:
+                rgb, digest = _decode_rgb_and_hash(
+                    path, self._decode_override, png_backend=self._png_backend
+                )
         except Exception as exc:  # noqa: BLE001 - corrupt / undecodable file
             return path, None, exc, None, exc, None
         depth_payload = None
@@ -955,8 +970,7 @@ def _image_hash_from_bytes(data: np.ndarray) -> str:
     return h.hexdigest()[:16]
 
 
-def _read_image_rgb(path: Path) -> np.ndarray:
-    data = np.fromfile(str(path), dtype=np.uint8)  # windows-safe unicode paths
+def _decode_rgb_bytes(data: np.ndarray, path: Path) -> np.ndarray:
     if _IMREAD_RGB is not None:
         img = cv2.imdecode(data, _IMREAD_RGB)
         if img is None:
@@ -968,19 +982,76 @@ def _read_image_rgb(path: Path) -> np.ndarray:
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
-def _read_image_rgb_and_hash(path: Path) -> tuple[np.ndarray, str]:
+def _read_image_rgb(path: Path, png_backend: str = "auto") -> np.ndarray:
+    data = np.fromfile(str(path), dtype=np.uint8)  # windows-safe unicode paths
+    if path.suffix.lower() == ".png":
+        decoded = decode_png_rgb(data, backend=png_backend)
+        if decoded is not None:
+            return decoded
+    return _decode_rgb_bytes(data, path)
+
+
+def _read_image_rgb_and_hash(
+    path: Path, png_backend: str = "auto"
+) -> tuple[np.ndarray, str]:
     """Decode once and compute the content hash from the same file bytes."""
     data = np.fromfile(str(path), dtype=np.uint8)
     digest = _image_hash_from_bytes(data)
-    if _IMREAD_RGB is not None:
-        img = cv2.imdecode(data, _IMREAD_RGB)
+    if path.suffix.lower() == ".png":
+        decoded = decode_png_rgb(data, backend=png_backend)
+        if decoded is not None:
+            return decoded, digest
+    return _decode_rgb_bytes(data, path), digest
+
+
+class _ReducedJPEGImage(np.ndarray):
+    """RGB ndarray carrying the full source (h, w) before reduced JPEG decode."""
+
+
+def _make_reduced_jpeg_decoder(
+    process_res: int, scale_mode: int | str
+) -> Callable[[Path], tuple[np.ndarray, str]]:
+    """Opt-in depth-only reduced JPEG decode (``depth.jpeg_decode_scale``).
+
+    OpenCV reduced decode is ~1.6x faster for 1080p JPEG; the array is tagged
+    with the full source dimensions so DA3 preprocessing still records the
+    original size and depth output stays full-resolution. Only used on the
+    depth phase's own CPU decode path (disabled for shared parallel decode).
+    """
+    flags = {
+        2: getattr(cv2, "IMREAD_REDUCED_COLOR_2", None),
+        4: getattr(cv2, "IMREAD_REDUCED_COLOR_4", None),
+        8: getattr(cv2, "IMREAD_REDUCED_COLOR_8", None),
+    }
+
+    def decode(path: Path) -> tuple[np.ndarray, str]:
+        data = np.fromfile(str(path), dtype=np.uint8)
+        digest = _image_hash_from_bytes(data)
+        orig_wh = image_dimensions(path)
+        scale = scale_mode
+        if scale == "auto":
+            scale = 1
+            if orig_wh is not None:
+                max_side = max(int(orig_wh[0]), int(orig_wh[1]))
+                for candidate in (8, 4, 2):
+                    if max_side // candidate >= int(process_res):
+                        scale = candidate
+                        break
+        if scale == 1 or flags.get(int(scale)) is None:
+            return _decode_rgb_bytes(data, path), digest
+        img = cv2.imdecode(data, flags[int(scale)])
         if img is None:
             raise IOError(f"Cannot decode image: {path}")
-        return img, digest
-    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-    if img is None:
-        raise IOError(f"Cannot decode image: {path}")
-    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB), digest
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        if orig_wh is not None:
+            ow, oh = int(orig_wh[0]), int(orig_wh[1])
+        else:
+            ow, oh = int(rgb.shape[1]) * int(scale), int(rgb.shape[0]) * int(scale)
+        tagged = rgb.view(_ReducedJPEGImage)
+        tagged._assistlabel_original_size = (oh, ow)
+        return tagged, digest
+
+    return decode
 
 
 def _gpu_jpeg_enabled() -> bool:
@@ -1029,13 +1100,16 @@ def _make_gpu_jpeg_decoder(device: str) -> Callable[[Path], tuple[np.ndarray, st
 def _decode_rgb_and_hash(
     path: Path,
     decode_override: Callable[[Path], tuple[np.ndarray, str]] | None = None,
+    png_backend: str = "auto",
 ) -> tuple[np.ndarray, str]:
     if decode_override is not None and path.suffix.lower() in (".jpg", ".jpeg"):
         try:
             return decode_override(path)
         except Exception:  # noqa: BLE001 - fall back to the robust CPU path
             pass
-    return _read_image_rgb_and_hash(path)
+    if png_backend == "auto":
+        return _read_image_rgb_and_hash(path)
+    return _read_image_rgb_and_hash(path, png_backend=png_backend)
 
 
 def _read_image_bgr(path: Path) -> np.ndarray:
@@ -1110,6 +1184,7 @@ def make_depth_writer(
         save_depth_png(
             depth, paths["depth_png"], compression=cfg.depth.png_compression,
             valid=valid, inplace=True, strategy=cfg.depth.png_strategy,
+            backend=getattr(cfg, "png_backend", "auto"),
         )
         dh, dw = depth.shape[:2]
         source_hash = result.get("_source_hash") or file_hash(image_path)
@@ -1176,8 +1251,28 @@ class _DepthPhase:
         # DA3 exposes a CPU-only per-image preprocessing stage: run it in the
         # decode workers so resizing/normalization overlaps GPU inference and
         # the prefetch queue holds small processed tensors instead of RGB.
-        self.preprocess_fn = _depth_preprocess_callable(engine)
-        self.preprocess_mode = self.preprocess_fn is not None
+        base_preprocess = _depth_preprocess_callable(engine)
+        self.preprocess_mode = base_preprocess is not None
+        self.reduced_jpeg_scale: int | str = 1
+        cfg_scale = getattr(cfg.depth, "jpeg_decode_scale", 1)
+        if (
+            self.preprocess_mode and producer is None and cfg_scale != 1
+        ):
+            self.reduced_jpeg_scale = cfg_scale
+        if self.reduced_jpeg_scale != 1 and base_preprocess is not None:
+            def preprocess_with_original(rgb, _base=base_preprocess):
+                payload = _base(rgb)
+                orig = getattr(rgb, "_assistlabel_original_size", None)
+                if (
+                    orig is not None
+                    and isinstance(payload, tuple)
+                    and len(payload) == 2
+                ):
+                    return payload[0], orig
+                return payload
+            self.preprocess_fn = preprocess_with_original
+        else:
+            self.preprocess_fn = base_preprocess
         # Prefer the raw-depth variant when available: it keeps process-res
         # depth so the full-resolution upsample happens in the write workers.
         self.raw_depth = (
@@ -1197,10 +1292,19 @@ class _DepthPhase:
         self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
         if producer is None:
             ordered = _schedule_depth_images(images, engine)
+            if self.reduced_jpeg_scale != 1:
+                decode_override = _make_reduced_jpeg_decoder(
+                    cfg.depth.process_res, self.reduced_jpeg_scale
+                )
+            else:
+                decode_override = _make_gpu_jpeg_decoder(
+                    getattr(engine, "device", "")
+                )
             self.producer = _DecodeProducer(
                 ordered, self.prefetch, self.prefetch_workers,
                 preprocess=self.preprocess_fn,
-                decode_override=_make_gpu_jpeg_decoder(getattr(engine, "device", "")),
+                decode_override=decode_override,
+                png_backend=getattr(cfg, "png_backend", "auto"),
             )
         else:
             self.producer = producer
@@ -2786,6 +2890,7 @@ class _DetectPhase:
                 _schedule_detect_images(images),
                 self.prefetch, self.prefetch_workers,
                 decode_override=_make_gpu_jpeg_decoder(getattr(engine, "device", "")),
+                png_backend=getattr(cfg, "png_backend", "auto"),
             )
         else:
             self.producer = producer
@@ -3471,6 +3576,9 @@ def _depth_params_hash(cfg: RunConfig) -> str:
         "process_res": cfg.depth.process_res,
         "half": cfg.depth.half,
     }
+    jpeg_scale = getattr(cfg.depth, "jpeg_decode_scale", 1)
+    if jpeg_scale != 1:
+        data["jpeg_decode_scale"] = jpeg_scale
     return hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -3930,6 +4038,7 @@ def run_pipeline(
                     decode_override=_make_gpu_jpeg_decoder(gpu_device),
                     depth_paths={str(p) for p in pending_by_task["depth"]},
                     detect_paths={str(p) for p in pending_by_task["detect"]},
+                    png_backend=getattr(cfg, "png_backend", "auto"),
                 )
                 depth_consumer = _ProducerConsumer(
                     shared_producer, shared_producer.depth_q,

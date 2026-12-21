@@ -24,6 +24,7 @@ dependencies = [
 depth = ["torch>=2.7", "transformers>=5", "pillow>=10.0"]
 detect = ["torch>=2.7", "transformers>=5", "pillow>=10.0"]
 ms = ["modelscope>=1.18"]
+png = ["imagecodecs>=2024.1"]
 da3 = [
     "einops",
     "omegaconf",

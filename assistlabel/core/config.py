@@ -105,6 +105,29 @@ class DepthCfg(BaseModel):
         if s not in valid:
             raise ValueError(f"depth.png_strategy must be one of: {', '.join(valid)}")
         return s
+    jpeg_decode_scale: int | Literal["auto"] = Field(
+        default=1,
+        description="Depth-only JPEG reduced decode scale: 1 (full quality "
+        "default), 2/4/8 (OpenCV reduced decode; faster but depth changes "
+        "~1-1.6%), or 'auto' (largest reduction still >= process_res long "
+        "side). Disabled in parallel shared-decode mode/non-preprocessed engines.",
+    )
+
+    @field_validator("jpeg_decode_scale", mode="before")
+    @classmethod
+    def _check_jpeg_decode_scale(cls, v):
+        if isinstance(v, str):
+            s = v.strip().lower()
+            if s == "auto":
+                return "auto"
+            try:
+                v = int(s)
+            except ValueError:
+                raise ValueError("jpeg_decode_scale must be 1, 2, 4, 8, or 'auto'")
+        if isinstance(v, bool) or v not in (1, 2, 4, 8):
+            raise ValueError("jpeg_decode_scale must be 1, 2, 4, 8, or 'auto'")
+        return int(v)
+
     compile: bool | Literal["auto"] | None = Field(
         default=None,
         description="torch.compile the DA3 inner network (None = ASSISTLABEL_COMPILE "
@@ -286,7 +309,21 @@ class DownloadCfg(BaseModel):
 
 class RunConfig(BaseModel):
     dataset: DatasetCfg
+    png_backend: str = Field(
+        default="auto",
+        description="PNG backend for depth encode/source decode: auto "
+        "(imagecodecs when installed, else opencv), opencv, or imagecodecs "
+        "(optional extra: pip install imagecodecs)",
+    )
     tasks: list[str] = Field(default_factory=lambda: ["depth", "detect"])
+
+    @field_validator("png_backend")
+    @classmethod
+    def _check_png_backend(cls, v: str) -> str:
+        name = str(v).strip().lower()
+        if name not in ("auto", "opencv", "imagecodecs"):
+            raise ValueError("png_backend must be auto, opencv, or imagecodecs")
+        return name
     parallel_tasks: bool | Literal["auto"] = Field(
         default="auto",
         description="Run depth and detect phases concurrently when both tasks "

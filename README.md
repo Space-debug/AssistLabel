@@ -23,6 +23,8 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt -e .
 # 3) DA3 官方包（不在 PyPI，源码安装）
 pip install --no-deps "depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3"
+# 3b) 可选 PNG 加速后端（imagecodecs：libpng/libspng；不装则自动用 OpenCV）
+pip install imagecodecs   # 或 pip install -e ".[png]"
 
 # 4) 环境体检 + 预下载权重（ModelScope 直连）
 assistlabel models check
@@ -33,6 +35,11 @@ assistlabel models download da3-metric-L   # DA3 米制深度 ~1.3GB（默认深
 > 依赖约束以 `pyproject.toml` 为单一事实源：`depth` / `detect` / `da3` / `ms` / `dev`
 > extras 与 `requirements.txt` 保持同一组分组。也可以按需安装
 > `pip install -e ".[depth,detect,da3]"`（torch 仍需先用上面的 cu128 源安装）。
+> 可选 PNG 快速后端：安装 `imagecodecs`（`pip install imagecodecs` 或
+> `pip install -e ".[png]"`）并保持 `png_backend: auto` 即可自动启用；未安装时自动
+> 回退 OpenCV。`png_backend: opencv` 可强制关闭，环境变量
+> `ASSISTLABEL_PNG_BACKEND=opencv|imagecodecs|auto` 可覆盖默认 auto。
+>
 > numpy 约束已放宽为 `>=1.26,<3`：numpy 1.26 与 2.x 均支持（全量测试及真实
 > DA3/SAM3 推理已在 numpy 2.4.6 验证；`depth-anything-3` 元数据仍声明 `numpy<2`，
 > 它按上面的 `--no-deps` 方式安装即可正常工作）。
@@ -112,6 +119,7 @@ dataset:
 
 tasks: [depth, detect]          # 要执行的任务（任意子集: depth / detect）
 # parallel_tasks: auto         # depth/detect 并发（需 fuse_depth=false；auto=显存足够时自动开启，也可 true/false）
+# png_backend: auto            # PNG 后端：auto（已装 imagecodecs 则用，否则 opencv）/ opencv / imagecodecs
 
 download:
   source: auto                   # auto = ModelScope 优先, HF 兜底; 或 modelscope / huggingface
@@ -127,6 +135,7 @@ depth:
   # write_workers: 4             # PNG 写盘线程（省略时自动 min(cap, max(2, cpu//2))；≥64 核 cap 32）
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
   # png_strategy: auto           # auto/default/filtered/rle/huffman/fixed（auto 按深度图平滑度自适应）
+  # jpeg_decode_scale: 1         # 仅 depth JPEG 降分辨率解码：1(默认全分辨率)/2/4/8/auto（实测加速但深度约 1% 误差；输出尺寸仍为原图）
   # compile: false               # false/true/auto（auto: 待处理 ≥5000 图时启用；None=ASSISTLABEL_COMPILE 环境变量；缓存持久化）
   # compile_mode: default      # torch.compile 模式（ASSISTLABEL_COMPILE_MODE；如 reduce-overhead）
 
@@ -499,6 +508,19 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > （仍受 96MB chunk 预算约束，不再逐像素 gather；极端 OOM/8K 回退分块 ROI 插值），
 > 阈值 0.5 的掩码与全图插值逐像素一致；A100 22 类 128 图单卡全流程实测
 > 38.9s → 37.9s）。
+> PNG 可选后端 `png_backend: auto/opencv/imagecodecs`（额外 `pip install imagecodecs`）：
+> 实测 A100 主机 1080p 16-bit 深度 PNG 解码 cv2 21.3ms→imagecodecs 19.8ms（约 -7%；
+> spng 不支持 G16）；8-bit RGB 源 PNG 9.67ms→8.86ms（imagecodecs 直接返回 RGB，
+> 省去 cv2 BGR→RGB 转换；spng 8.47ms 但格式覆盖窄）；深度 PNG 写盘在真实 1080p
+> 深度图上 cv2 51.1ms/547KB → imagecodecs UP 滤波 25.0ms/530KB（约 2× 加速、体积
+> 更小），高熵噪声图 RLE+SUB 配置 85.9→41.8ms（约 2×，体积相同）；在 64 图真实
+> depth-only 流水线含模型加载 7.58s→7.09s（约 -6.5%，主要受推理/加载占比影响）。
+> 所有模式解码像素与 OpenCV 逐像素一致，写入仍走原子替换。
+> `depth.jpeg_decode_scale: 1|2|4|8|auto`（仅 depth-only/独立 depth 阶段，DA3 预处理
+> 路径；并行共享解码自动禁用）：`auto` 对 1080p 选 2（1080 长边 /2=960≥504），
+> JPEG 解码 6.28→3.91ms/张，但 DA3 深度平均相对误差约 0.96%（max ~3.3m）；4K 可
+> 选 4；默认仍 1 全分辨率。实现通过 `_ReducedJPEGImage` 携带源图原始宽高，写盘
+> 仍输出全分辨率 PNG（已验证 1920×1080 输出与 verify 通过）。
 > 可选 `ASSISTLABEL_GPU_JPEG=1`：使用 torchvision/nvJPEG 在 GPU 上解码 JPEG
 > （A100 4K JPEG 解码+D2H 约 25ms vs CPU 约 70ms；首张有 CUDA 初始化开销，
 > nvJPEG 与 libjpeg-turbo 像素可能有少量差异，失败自动回退 CPU）。
@@ -563,6 +585,8 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > - `verify --deep`（128 图真实标注、19MB COCO/journal）：摘要从 canonical JSON
 >   （sort_keys）改为排序键后的 pickle protocol 5 + SHA-256 前 16 字节，全流程
 >   1.81s→1.10s（约 -39%，JSON 解析成为主耗时）。
+> - 本轮 PNG 后端与 depth-only 降分辨率 JPEG：见上方性能段实测（PNG 写盘约 2×；
+>   深度 PNG 读约 -7%；depth-only 64 图含加载 -6.5%；降分辨率 JPEG 深度误差 ~1%）。
 > - `manifest.save()`（50k 记录）：序列化移出锁后并发 `mark()` 最大阻塞 186ms→约 50ms，
 >   顺序保存因浅拷贝 228ms→284ms（每阶段一次，换写线程不卡顿）。
 > - depth-only JPEG 降分辨率解码评估：1080p JPEG full 6.28ms → half 3.91ms
@@ -610,7 +634,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 312 passed, 8 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 315 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

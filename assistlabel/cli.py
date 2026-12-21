@@ -57,6 +57,7 @@ dataset:
 
 tasks: [depth, detect]          # any of: depth / detect
 # parallel_tasks: auto         # depth/detect concurrency; auto = when CUDA has enough free VRAM
+# png_backend: auto            # PNG backend: auto (imagecodecs if installed, else opencv) / opencv / imagecodecs
 
 download:
   source: auto                  # auto = ModelScope 优先, HF 兜底; 或 modelscope / huggingface
@@ -72,6 +73,7 @@ depth:
   # write_workers: 4           # PNG write threads; omitted = auto min(cap, max(2, cpu//2)) (cap 32 on >=64 cores)
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
   # png_strategy: auto         # auto/default/filtered/rle/huffman/fixed (auto adapts to depth smoothness)
+  # jpeg_decode_scale: 1       # depth-only JPEG reduced decode: 1 | 2 | 4 | 8 | auto (auto: best >= process_res; changes depth ~1%)
   # compile: false              # torch.compile: false/true/auto (auto: >=5000 pending images; None = env; cached)
   # compile_mode: default      # torch.compile mode (ASSISTLABEL_COMPILE_MODE env; e.g. reduce-overhead)
 

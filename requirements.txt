@@ -46,3 +46,6 @@ pytest>=8.0
 
 # COCO RLE 格式编码所需（seg_format: rle；polygon 模式下也建议安装）
 pycocotools>=2.0
+
+# 可选 PNG 加速后端（depth PNG 编解码 + 源 PNG 解码）：pip install imagecodecs
+# 启用: run.yaml png_backend: auto（默认，安装后自动使用）/ imagecodecs / opencv

@@ -1,13 +1,13 @@
 {
   "metrics": {
-    "jpeg_decode_ms": 8.18,
-    "depth_png_smooth_encode_ms": 38.831,
-    "depth_png_noisy_encode_ms": 103.586,
-    "rle_roi_ms": 112.133,
-    "viz_preview_ms": 58.059,
-    "roi_mask_full_interp_ms": 0.394,
-    "roi_mask_crop_ms": 0.371,
-    "manifest_save_ms": 43.482
+    "jpeg_decode_ms": 8.886,
+    "depth_png_smooth_encode_ms": 38.833,
+    "depth_png_noisy_encode_ms": 103.764,
+    "rle_roi_ms": 114.068,
+    "viz_preview_ms": 58.438,
+    "roi_mask_full_interp_ms": 0.5502,
+    "roi_mask_crop_ms": 0.52,
+    "manifest_save_ms": 43.386
   },
   "env": {
     "python": "3.11.17",
