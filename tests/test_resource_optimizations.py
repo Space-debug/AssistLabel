@@ -1812,3 +1812,129 @@ def test_qa_depth_sampling_parallel_matches_sequential(tmp_path):
         save_depth_png(arr, depth / f"f{i:02d}.png")
     ratios = _sample_depth_valid_ratios(out, limit=10)
     assert ratios == [1.0 if i % 2 == 0 else 0.0 for i in range(10)]
+
+
+def test_shared_decode_producer_fans_out_once_and_handles_errors(tmp_path, monkeypatch):
+    import queue as _queue
+
+    from assistlabel import runner as R
+    from assistlabel.runner import _SharedDecodeProducer
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    paths = []
+    for i in range(4):
+        p = raw / f"img{i}.png"
+        cv2.imwrite(str(p), np.full((10, 12, 3), i, np.uint8))
+        paths.append(p)
+    bad = raw / "bad.png"
+    bad.write_bytes(b"not-an-image")
+    paths.append(bad)
+
+    calls = []
+    orig = R._read_image_rgb_and_hash
+
+    def spy(p):
+        calls.append(str(p))
+        return orig(p)
+
+    monkeypatch.setattr(R, "_read_image_rgb_and_hash", spy)
+
+    def preprocess(rgb):
+        if rgb is None:
+            raise ValueError("no rgb")
+        return ("pre", rgb.shape)
+
+    shared = _SharedDecodeProducer(
+        paths, depth_maxsize=2, depth_workers=2,
+        detect_maxsize=2, detect_workers=2, preprocess=preprocess,
+    )
+
+    def drain(q, sentinel, out):
+        while True:
+            item = q.get(timeout=5.0)
+            if item is sentinel:
+                return
+            out.append(item)
+
+    depth_items: list = []
+    detect_items: list = []
+    import threading
+    t1 = threading.Thread(target=drain, args=(shared.depth_q, shared.sentinel, depth_items))
+    t2 = threading.Thread(target=drain, args=(shared.detect_q, shared.sentinel, detect_items))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    shared.consumer_done()
+    shared.consumer_done()
+    shared.force_stop()
+    assert len(calls) == len(paths)  # decoded once, not twice
+    assert [str(it[0]) for it in depth_items] == [str(p) for p in paths]
+    assert [str(it[0]) for it in detect_items] == [str(p) for p in paths]
+    for p, d_item, c_item in zip(paths, depth_items, detect_items):
+        d_path, d_payload, d_err, d_digest = d_item
+        c_path, c_rgb, c_err, c_digest = c_item
+        assert d_path == c_path == p
+        if p == bad:
+            assert d_err is not None and c_err is not None
+            assert d_payload is None and c_rgb is None
+        else:
+            assert d_err is None and c_err is None
+            assert isinstance(d_payload, tuple) and d_payload[0] == "pre"
+            assert isinstance(c_rgb, np.ndarray)
+            assert d_digest == c_digest
+
+
+def test_parallel_tasks_shared_decode_reads_each_image_once(tmp_path, monkeypatch):
+    from assistlabel import runner as R
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(4):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth", "detect"],
+        "parallel_tasks": True,
+        "depth": {"model": "mock-depth", "device": "cpu", "batch_size": 2,
+                  "prefetch": 2, "prefetch_workers": 2, "write_workers": 1},
+        "detect": {"model": "mock-detect", "device": "cpu",
+                   "classes": {"car": "car"}, "prefetch": 2,
+                   "prefetch_workers": 2, "write_workers": 1},
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+    calls = []
+    orig = R._read_image_rgb_and_hash
+
+    def spy(p):
+        calls.append(str(p))
+        return orig(p)
+
+    monkeypatch.setattr(R, "_read_image_rgb_and_hash", spy)
+    report = R.run_pipeline(cfg, ["depth", "detect"], resume=False)
+    assert report.failed == 0 and report.processed == 8
+    assert len(calls) == 4  # each source image decoded/hashed once
+    out = cfg.dataset.out_dir
+    assert len(list((out / "depth").glob("*.png"))) == 4
+    import json
+    coco = json.loads((out / "annotations.json").read_text(encoding="utf-8"))
+    assert len(coco["images"]) == 4 and len(coco["annotations"]) == 4
+
+
+def test_manifest_load_interns_repeated_strings(tmp_path):
+    from assistlabel.core.pipeline import Manifest
+
+    path = tmp_path / "manifest.jsonl"
+    m = Manifest(path)
+    m.mark("a.png", "depth", "done", model="da3-metric-L", ontology_hash="h1")
+    m.mark("b.png", "depth", "done", model="da3-metric-L", ontology_hash="h1")
+    m.save()
+    loaded = Manifest(path)
+    a = loaded.records["a.png"]["tasks"]["depth"]
+    b = loaded.records["b.png"]["tasks"]["depth"]
+    assert a["status"] is b["status"]
+    assert a["model"] is b["model"]
+    assert a["ontology_hash"] is b["ontology_hash"]

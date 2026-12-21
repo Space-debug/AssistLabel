@@ -1180,6 +1180,118 @@ class Sam3Engine(BaseEngine):
             outputs = self._call_model(vision, text_embeds, text_mask, 1)
         return self._postprocess(outputs, [target], conf_thres, max_objects, nms_iou)[0]
 
+    def _low_res_bboxes(
+        self, low: Any, h: int, w: int
+    ) -> list[tuple[int, int, int, int] | None]:
+        """Full-res ROI bboxes guaranteed to contain full-res positives.
+
+        Bilinear upsampling is a convex combination of neighboring low-res
+        probabilities, so any full-res pixel >0.5 has at least one low-res
+        neighbor >0.5. Expand the low-res positive bbox by the scale margin
+        (plus pixels) and clamp to the image.
+        """
+        torch = self._torch
+        m, lh, lw = (int(v) for v in low.shape)
+        if m == 0:
+            return []
+        rows = low.any(dim=2)
+        cols = low.any(dim=1)
+        has = rows.any(dim=1) & cols.any(dim=1)
+        yy = torch.arange(lh, device=low.device)
+        xx = torch.arange(lw, device=low.device)
+        ly0 = torch.where(rows, yy, lh).amin(dim=1)
+        ly1 = torch.where(rows, yy, -1).amax(dim=1) + 1
+        lx0 = torch.where(cols, xx, lw).amin(dim=1)
+        lx1 = torch.where(cols, xx, -1).amax(dim=1) + 1
+        bboxes = torch.stack(
+            [lx0, ly0, lx1, ly1, has.to(torch.int64)], dim=1
+        ).cpu().tolist()
+        sx = float(w) / max(lw, 1)
+        sy = float(h) / max(lh, 1)
+        out: list[tuple[int, int, int, int] | None] = []
+        for lx0v, ly0v, lx1v, ly1v, has_v in bboxes:
+            if not has_v:
+                out.append(None)
+                continue
+            x0 = max(0, int((int(lx0v) - 1.5) * sx) - 1)
+            y0 = max(0, int((int(ly0v) - 1.5) * sy) - 1)
+            x1 = min(w, int((int(lx1v) + 1.5) * sx) + 2)
+            y1 = min(h, int((int(ly1v) + 1.5) * sy) + 2)
+            out.append((x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None)
+        return out
+
+    def _cropped_gpu_masks_to_cpu(
+        self, entries: list[tuple[Any, tuple[int, int, int, int]]]
+    ) -> list[tuple[np.ndarray, tuple[int, int, int, int]]]:
+        """Copy GPU ROI mask slices to independent numpy arrays via pinned memory."""
+        torch = self._torch
+        shapes: list[tuple[int, int]] = []
+        total = 0
+        normalized: list[tuple[Any, tuple[int, int, int, int]]] = []
+        for tensor, bbox in entries:
+            x0, y0, x1, y1 = bbox
+            th, tw = max(0, y1 - y0), max(0, x1 - x0)
+            if tensor is None or th == 0 or tw == 0:
+                shapes.append((0, 0))
+                normalized.append((None, bbox))
+                continue
+            if not tensor.is_contiguous():
+                tensor = tensor.contiguous()
+            shapes.append((th, tw))
+            total += th * tw
+            normalized.append((tensor, bbox))
+        if total == 0:
+            return [
+                (np.zeros((0, 0), dtype=bool), bbox)
+                for _t, bbox in normalized
+            ]
+        if self.device == "cuda" and torch is not None:
+            try:
+                buf = self._pinned_mask_buf
+                if buf is None or int(buf.numel()) < total:
+                    buf = torch.empty(total, dtype=torch.bool, pin_memory=True)
+                    self._pinned_mask_buf = buf
+                flat = buf[:total]
+                off = 0
+                for (tensor, _bbox), (th, tw) in zip(normalized, shapes):
+                    if th == 0 or tw == 0:
+                        continue
+                    nbytes = th * tw
+                    flat[off:off + nbytes].view(th, tw).copy_(
+                        tensor, non_blocking=True
+                    )
+                    off += nbytes
+                torch.cuda.current_stream(self.device).synchronize()
+                host = flat.numpy()
+                out: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
+                off = 0
+                for (tensor, bbox), (th, tw) in zip(normalized, shapes):
+                    if th == 0 or tw == 0:
+                        out.append((np.zeros((0, 0), dtype=bool), bbox))
+                        continue
+                    nbytes = th * tw
+                    out.append((
+                        np.array(
+                            host[off:off + nbytes].reshape(th, tw),
+                            dtype=bool, copy=True,
+                        ),
+                        bbox,
+                    ))
+                    off += nbytes
+                return out
+            except Exception:  # noqa: BLE001 - fall back to pageable transfer
+                pass
+        out = []
+        for (tensor, bbox), (th, tw) in zip(normalized, shapes):
+            if th == 0 or tw == 0:
+                out.append((np.zeros((0, 0), dtype=bool), bbox))
+            else:
+                out.append((
+                    np.array(tensor.cpu().numpy(), dtype=bool, copy=True),
+                    bbox,
+                ))
+        return out
+
     def _masks_to_cpu(
         self, masks: list[Any], crop: bool = False
     ) -> list[Any]:
@@ -1307,14 +1419,26 @@ class Sam3Engine(BaseEngine):
                 device = lazy_masks.mask_embeddings.device
                 mask_bytes = max(1, int(h) * int(w))
                 max_entries = max(1, max_transfer_bytes // mask_bytes)
+                gpu_crop = (
+                    crop_masks and self.device == "cuda" and self._torch is not None
+                )
                 batch_entries: list[tuple[int, int, int]] = []
                 batch_masks: list[Any] = []
+                batch_cropped: list[tuple[Any, tuple[int, int, int, int]]] = []
 
                 def transfer() -> None:
                     if not batch_entries:
                         return
-                    arrays = self._masks_to_cpu(batch_masks, crop=crop_masks)
-                    if crop_masks:
+                    if gpu_crop:
+                        packed = self._cropped_gpu_masks_to_cpu(batch_cropped)
+                        for (idx, pos, _query), (mask, bbox) in zip(
+                            batch_entries, packed
+                        ):
+                            det = results[idx][pos]
+                            det.mask = mask
+                            det.mask_bbox = bbox
+                    elif crop_masks:
+                        arrays = self._masks_to_cpu(batch_masks, crop=True)
                         for (idx, pos, _query), (mask, bbox) in zip(
                             batch_entries, arrays
                         ):
@@ -1322,10 +1446,12 @@ class Sam3Engine(BaseEngine):
                             det.mask = mask
                             det.mask_bbox = bbox
                     else:
+                        arrays = self._masks_to_cpu(batch_masks)
                         for (idx, pos, _query), mask in zip(batch_entries, arrays):
                             results[idx][pos].mask = mask
                     batch_entries.clear()
                     batch_masks.clear()
+                    batch_cropped.clear()
 
                 for idx, items in by_batch.items():
                     instance = lazy_masks.instance_embeds[idx]
@@ -1339,11 +1465,25 @@ class Sam3Engine(BaseEngine):
                         logits = torch.einsum(
                             "mc,chw->mhw", embeddings, instance
                         ).float()
-                        probs = torch.sigmoid(logits)[:, None]
+                        probs = torch.sigmoid(logits)
                         ups = torch.nn.functional.interpolate(
-                            probs, size=(h, w), mode="bilinear", align_corners=False,
+                            probs[:, None], size=(h, w),
+                            mode="bilinear", align_corners=False,
                         )[:, 0]
-                        batch_masks.append(ups > 0.5)
+                        full_mask = ups > 0.5
+                        if gpu_crop:
+                            bboxes = self._low_res_bboxes(probs > 0.5, h, w)
+                            for j, bbox in enumerate(bboxes):
+                                if bbox is None:
+                                    batch_cropped.append((None, (0, 0, 0, 0)))
+                                else:
+                                    x0, y0, x1, y1 = bbox
+                                    batch_cropped.append((
+                                        full_mask[j, y0:y1, x0:x1],
+                                        bbox,
+                                    ))
+                        else:
+                            batch_masks.append(full_mask)
                         batch_entries.extend(chunk_items)
                         if len(batch_entries) >= max_entries:
                             transfer()
@@ -1363,13 +1503,28 @@ class Sam3Engine(BaseEngine):
                     logits = masks_all[b_idx, q_idx].float()
                     # sigmoid *before* upsampling: interpolating logits and
                     # thresholding at 0 would shrink every mask at the boundary
-                    probs = torch.sigmoid(logits)[:, None]
+                    probs = torch.sigmoid(logits)
                     ups = torch.nn.functional.interpolate(
-                        probs, size=(h, w), mode="bilinear", align_corners=False,
+                        probs[:, None], size=(h, w),
+                        mode="bilinear", align_corners=False,
                     )[:, 0]
-                    masks_np = self._masks_to_cpu(
-                        [ups > 0.5], crop=crop_masks
-                    )
+                    full_mask = ups > 0.5
+                    if crop_masks and self.device == "cuda" and self._torch is not None:
+                        bboxes = self._low_res_bboxes(probs > 0.5, h, w)
+                        entries_crop: list[tuple[Any, tuple[int, int, int, int]]] = []
+                        for j, bbox in enumerate(bboxes):
+                            if bbox is None:
+                                entries_crop.append((None, (0, 0, 0, 0)))
+                            else:
+                                x0, y0, x1, y1 = bbox
+                                entries_crop.append((
+                                    full_mask[j, y0:y1, x0:x1], bbox,
+                                ))
+                        masks_np = self._cropped_gpu_masks_to_cpu(entries_crop)
+                    else:
+                        masks_np = self._masks_to_cpu(
+                            [full_mask], crop=crop_masks
+                        )
                     if crop_masks:
                         for (idx, pos, _query), (mask, bbox) in zip(
                             chunk, masks_np

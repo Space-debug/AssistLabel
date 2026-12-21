@@ -165,6 +165,17 @@ def _effective_depth_batch_size(
     return 2
 
 
+def _depth_preprocess_callable(engine: BaseEngine) -> Callable[[np.ndarray], Any] | None:
+    """The engine's CPU preprocessing hook when the preprocessed path is usable."""
+    if (
+        callable(getattr(engine, "preprocess_image", None))
+        and hasattr(engine, "infer_batch_preprocessed")
+        and getattr(engine, "_inline_ready", True)
+    ):
+        return getattr(engine, "preprocess_image")
+    return None
+
+
 def _effective_depth_prefetch(depth_cfg: Any, preprocess_mode: bool) -> tuple[int, int]:
     """Effective (prefetch, prefetch_workers) for the depth phase.
 
@@ -450,6 +461,150 @@ class _DecodeProducer:
             self._put(self.sentinel)
 
 
+class _ProducerConsumer:
+    """Phase-facing view of a shared decode producer (queue + sentinel + stop)."""
+
+    def __init__(self, owner: "_SharedDecodeProducer", q: queue.Queue, sentinel: object):
+        self._owner = owner
+        self.q = q
+        self.sentinel = sentinel
+
+    def stop(self) -> None:
+        self._owner.consumer_done()
+
+
+class _SharedDecodeProducer:
+    """Decode each image once and fan out to depth + detect consumers.
+
+    Used by ``--parallel-tasks`` when both phases process the exact same image
+    list: saves duplicate disk reads, image decoding and content hashing.
+    Depth preprocessing (when available) runs in the decode workers; detect
+    still receives the raw RGB array. Fanout stops after both consumers finish
+    (or via ``force_stop`` on error/cancel).
+    """
+
+    def __init__(
+        self,
+        images: list[Path],
+        depth_maxsize: int,
+        depth_workers: int,
+        detect_maxsize: int,
+        detect_workers: int,
+        preprocess: Callable[[np.ndarray], Any] | None = None,
+    ):
+        self.depth_q: queue.Queue = queue.Queue(maxsize=max(2, int(depth_maxsize)))
+        self.detect_q: queue.Queue = queue.Queue(maxsize=max(2, int(detect_maxsize)))
+        self.sentinel = object()
+        self._images = list(images)
+        self._workers = max(1, int(depth_workers), int(detect_workers))
+        self._preprocess = preprocess
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._active = 2
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="assistlabel-shared-decode",
+        )
+        self._thread.start()
+
+    def consumer_done(self) -> None:
+        with self._lock:
+            self._active -= 1
+            if self._active <= 0:
+                self._stop.set()
+
+    def force_stop(self) -> None:
+        self._stop.set()
+
+    def _put(self, q: queue.Queue, item: Any) -> bool:
+        while not self._stop.is_set():
+            try:
+                q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _put_pair(self, depth_item: Any, detect_item: Any) -> bool:
+        if not self._put(self.depth_q, depth_item):
+            return False
+        return self._put(self.detect_q, detect_item)
+
+    def _decode(self, path: Path):
+        try:
+            rgb, digest = _read_image_rgb_and_hash(path)
+        except Exception as exc:  # noqa: BLE001 - corrupt / undecodable file
+            return path, None, exc, None, exc, None
+        if self._preprocess is not None:
+            try:
+                depth_payload = self._preprocess(rgb)
+                depth_err = None
+            except Exception as exc:  # noqa: BLE001
+                depth_payload = None
+                depth_err = exc
+        else:
+            depth_payload = rgb
+            depth_err = None
+        return path, depth_payload, depth_err, rgb, None, digest
+
+    def _emit(self, decoded) -> bool:
+        path, depth_payload, depth_err, rgb, detect_err, digest = decoded
+        return self._put_pair(
+            (path, depth_payload, depth_err, digest),
+            (path, rgb, detect_err, digest),
+        )
+
+    def _run(self) -> None:
+        try:
+            if self._workers <= 1:
+                for p in self._images:
+                    if self._stop.is_set():
+                        return
+                    if not self._emit(self._decode(p)):
+                        return
+            else:
+                with ThreadPoolExecutor(max_workers=self._workers) as pool:
+                    it = iter(self._images)
+                    inflight: deque[Future] = deque()
+                    q_span = max(self.depth_q.maxsize, self.detect_q.maxsize)
+                    window = max(self._workers, q_span + self._workers - 1)
+                    exhausted = False
+                    while not self._stop.is_set():
+                        while not exhausted and len(inflight) < window:
+                            try:
+                                p = next(it)
+                            except StopIteration:
+                                exhausted = True
+                                break
+                            inflight.append(pool.submit(self._decode, p))
+                        if not inflight:
+                            break
+                        fut = inflight.popleft()
+                        while True:
+                            try:
+                                item = fut.result(timeout=0.1)
+                                break
+                            except FuturesTimeoutError:
+                                if self._stop.is_set():
+                                    return
+                        if not self._emit(item):
+                            return
+                        if exhausted and not inflight:
+                            break
+            if not self._put(self.depth_q, self.sentinel):
+                return
+            self._put(self.detect_q, self.sentinel)
+        except Exception as exc:  # noqa: BLE001 - defensive: never hang consumers
+            p = self._images[0] if self._images else Path("")
+            try:
+                self._put_pair(
+                    (p, None, exc, None), (p, None, exc, None)
+                )
+                self._put(self.depth_q, self.sentinel)
+                self._put(self.detect_q, self.sentinel)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _start_decode_producer(
     images: list[Path], maxsize: int, workers: int = 1,
     preprocess: Callable[[np.ndarray], Any] | None = None,
@@ -668,6 +823,7 @@ class _DepthPhase:
         progress: Progress,
         pid,
         cancel_event: threading.Event | None = None,
+        producer: Any | None = None,
     ):
         self.cfg = cfg
         self.engine = engine
@@ -681,11 +837,8 @@ class _DepthPhase:
         # DA3 exposes a CPU-only per-image preprocessing stage: run it in the
         # decode workers so resizing/normalization overlaps GPU inference and
         # the prefetch queue holds small processed tensors instead of RGB.
-        self.preprocess_mode = (
-            callable(getattr(engine, "preprocess_image", None))
-            and hasattr(engine, "infer_batch_preprocessed")
-            and getattr(engine, "_inline_ready", True)
-        )
+        self.preprocess_fn = _depth_preprocess_callable(engine)
+        self.preprocess_mode = self.preprocess_fn is not None
         # Prefer the raw-depth variant when available: it keeps process-res
         # depth so the full-resolution upsample happens in the write workers.
         self.raw_depth = (
@@ -695,19 +848,19 @@ class _DepthPhase:
         self.batch_size = _effective_depth_batch_size(
             cfg.depth, engine, self.preprocess_mode
         )
-        self.preprocess_fn = (
-            getattr(engine, "preprocess_image") if self.preprocess_mode else None
-        )
         self.write_workers = _effective_write_workers(cfg.depth)
         self.prefetch, self.prefetch_workers = _effective_depth_prefetch(
             cfg.depth, self.preprocess_mode
         )
         concurrent = self.write_workers > 1 or self.prefetch_workers > 1
         self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
-        self.producer = _DecodeProducer(
-            images, self.prefetch, self.prefetch_workers,
-            preprocess=self.preprocess_fn,
-        )
+        if producer is None:
+            self.producer = _DecodeProducer(
+                images, self.prefetch, self.prefetch_workers,
+                preprocess=self.preprocess_fn,
+            )
+        else:
+            self.producer = producer
         self.q = self.producer.q
         self.sentinel = self.producer.sentinel
         self.write_pool = ThreadPoolExecutor(
@@ -973,10 +1126,11 @@ def _run_depth_phase(
     progress: Progress,
     pid,
     cancel_event: threading.Event | None = None,
+    producer: Any | None = None,
 ) -> int:
     return _DepthPhase(
         cfg, engine, images, manifest, report, progress, pid,
-        cancel_event=cancel_event,
+        cancel_event=cancel_event, producer=producer,
     ).run()
 
 
@@ -1890,6 +2044,7 @@ class _DetectPhase:
         coco_path: Path,
         drop_stale_ontology: bool = False,
         cancel_event: threading.Event | None = None,
+        producer: Any | None = None,
     ):
         self.cfg = cfg
         self.engine = engine
@@ -1956,9 +2111,12 @@ class _DetectPhase:
         self.write_workers = _effective_write_workers(cfg.detect, detect=True)
         concurrent = self.write_workers > 1 or cfg.detect.prefetch_workers > 1
         self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
-        self.producer = _DecodeProducer(
-            images, cfg.detect.prefetch, cfg.detect.prefetch_workers
-        )
+        if producer is None:
+            self.producer = _DecodeProducer(
+                images, cfg.detect.prefetch, cfg.detect.prefetch_workers
+            )
+        else:
+            self.producer = producer
         self.q = self.producer.q
         self.sentinel = self.producer.sentinel
         self.write_pool = ThreadPoolExecutor(
@@ -2402,11 +2560,13 @@ def _run_detect_phase(
     coco_path: Path,
     drop_stale_ontology: bool = False,
     cancel_event: threading.Event | None = None,
+    producer: Any | None = None,
 ) -> int:
     return _DetectPhase(
         cfg, engine, images, manifest, report, progress, pid,
         ontology_hash=ontology_hash, coco_path=coco_path,
         drop_stale_ontology=drop_stale_ontology, cancel_event=cancel_event,
+        producer=producer,
     ).run()
 
 
@@ -2711,8 +2871,31 @@ def run_pipeline(
                 if unload_engines:
                     unload_all_engines()
                 raise
+            shared_producer: _SharedDecodeProducer | None = None
             try:
                 cancel_event = threading.Event()
+                depth_consumer = detect_consumer = None
+                if pending_by_task["depth"] == pending_by_task["detect"]:
+                    # Same images for both phases: decode/hash each file once
+                    # and fan out to depth (preprocessed) + detect (RGB).
+                    depth_pre = _depth_preprocess_callable(depth_engine)
+                    d_prefetch, d_workers = _effective_depth_prefetch(
+                        cfg.depth, depth_pre is not None
+                    )
+                    shared_producer = _SharedDecodeProducer(
+                        pending_by_task["depth"],
+                        d_prefetch, d_workers,
+                        cfg.detect.prefetch, cfg.detect.prefetch_workers,
+                        preprocess=depth_pre,
+                    )
+                    depth_consumer = _ProducerConsumer(
+                        shared_producer, shared_producer.depth_q,
+                        shared_producer.sentinel,
+                    )
+                    detect_consumer = _ProducerConsumer(
+                        shared_producer, shared_producer.detect_q,
+                        shared_producer.sentinel,
+                    )
                 with Progress(*columns, console=console) as progress:
                     pid_depth = progress.add_task(
                         "depth", total=len(pending_by_task["depth"])
@@ -2729,6 +2912,7 @@ def run_pipeline(
                                 cfg, depth_engine, pending_by_task["depth"],
                                 manifest, rep_depth, progress, pid_depth,
                                 cancel_event=cancel_event,
+                                producer=depth_consumer,
                             )
                         except BaseException:
                             cancel_event.set()
@@ -2744,6 +2928,7 @@ def run_pipeline(
                                 / "annotations.json",
                                 drop_stale_ontology=("detect" in redo),
                                 cancel_event=cancel_event,
+                                producer=detect_consumer,
                             )
                         except BaseException:
                             cancel_event.set()
@@ -2799,6 +2984,8 @@ def run_pipeline(
                     if first_exc is not None:
                         raise first_exc
             finally:
+                if shared_producer is not None:
+                    shared_producer.force_stop()
                 if unload_engines:
                     unload_all_engines()
             return report

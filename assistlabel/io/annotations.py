@@ -80,6 +80,58 @@ def _intern_hash(value: Any) -> Any:
     return sys.intern(value) if isinstance(value, str) else value
 
 
+class _FdReader:
+    """Read-only file cache using ``os.pread`` where available (POSIX)."""
+
+    def __init__(self):
+        self._fds: dict[str, int] = {}
+        self._pread = None if os.name == "nt" else getattr(os, "pread", None)
+
+    def read_at(self, path: str | Path, offset: int, length: int) -> bytes:
+        if self._pread is not None:
+            key = str(path)
+            try:
+                fd = self._fds.get(key)
+                if fd is None:
+                    fd = os.open(key, os.O_RDONLY)
+                    self._fds[key] = fd
+                chunks = []
+                pos = int(offset)
+                remaining = int(length)
+                while remaining > 0:
+                    chunk = self._pread(fd, remaining, pos)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    pos += len(chunk)
+                    remaining -= len(chunk)
+                return b"".join(chunks) if len(chunks) != 1 else chunks[0]
+            except OSError:
+                self.close_file(path)
+        with open(path, "rb") as f:
+            f.seek(int(offset))
+            return f.read(int(length))
+
+    def close_file(self, path: str | Path) -> None:
+        fd = self._fds.pop(str(path), None)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        for fd in list(self._fds.values()):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._fds.clear()
+
+    def __del__(self):
+        self.close()
+
+
 # ---------------------------------------------------------------------------
 # COCO store utilities (detect 任务的原生输出格式)
 # ---------------------------------------------------------------------------
@@ -320,10 +372,14 @@ class LazyFragmentStore:
         self.path = Path(path)
         self._entries = entries
         self.stale_names = stale_names
+        self._reader = _FdReader()
         # True when the on-disk journal has duplicate/corrupt/stale lines or
         # an image was overwritten; otherwise the journal is already compact
         # and the end-of-phase rewrite can be skipped.
         self.needs_rewrite = needs_rewrite
+
+    def close(self) -> None:
+        self._reader.close()
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -360,9 +416,7 @@ class LazyFragmentStore:
 
     def __getitem__(self, name: str) -> dict:
         offset, length, *_meta = self._entries[name]
-        with open(self.path, "rb") as f:
-            f.seek(offset)
-            raw = f.read(length)
+        raw = self._reader.read_at(self.path, offset, length)
         frag = json.loads(raw.decode("utf-8"))
         if not isinstance(frag, dict):
             raise KeyError(f"fragment for {name!r} is not a JSON object")
@@ -375,9 +429,7 @@ class LazyFragmentStore:
 
     def _raw_fragment(self, name: str) -> bytes:
         offset, length, *_meta = self._entries[name]
-        with open(self.path, "rb") as f:
-            f.seek(offset)
-            return f.read(length)
+        return self._reader.read_at(self.path, offset, length)
 
     def iter_raw_fragments_sorted(self):
         """Yield ``(file_name, raw_line_bytes)`` for compaction without re-encoding."""
@@ -413,6 +465,10 @@ class MergedFragmentStore:
         #      or ("mem", dict)
         self._entries: dict[str, tuple] = {}
         self.stale_names: set[str] = set()
+        self._reader = _FdReader()
+
+    def close(self) -> None:
+        self._reader.close()
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -463,9 +519,7 @@ class MergedFragmentStore:
         if entry[0] == "mem":
             return entry[1]
         _tag, path, offset, length, _width, _height = entry
-        with open(path, "rb") as f:
-            f.seek(offset)
-            raw = f.read(length)
+        raw = self._reader.read_at(path, offset, length)
         frag = json.loads(raw.decode("utf-8"))
         if not isinstance(frag, dict):
             raise KeyError(f"fragment for {name!r} is not a JSON object")
@@ -482,9 +536,7 @@ class MergedFragmentStore:
                 raw = (_fragment_json(entry[1]) + "\n").encode("utf-8")
             else:
                 _tag, path, offset, length, _width, _height = entry
-                with open(path, "rb") as f:
-                    f.seek(offset)
-                    raw = f.read(length)
+                raw = self._reader.read_at(path, offset, length)
             yield name, raw
 
 

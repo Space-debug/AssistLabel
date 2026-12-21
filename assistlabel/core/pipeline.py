@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 import warnings
@@ -55,6 +56,37 @@ Runner = Callable[[Path], dict[str, Any] | None]
 
 class ManifestLockedError(RuntimeError):
     """Raised when another process holds the manifest lock."""
+
+
+# Strings repeated across every manifest record; interning shares one object
+# per value instead of creating a fresh string from json.loads per line.
+_INTERN_ENTRY_KEYS = (
+    "status",
+    "model",
+    "ontology_hash",
+    "ontology_order_hash",
+    "detect_params_hash",
+    "detect_geometry_hash",
+)
+
+
+def _intern_manifest_record(rec: dict) -> ManifestRecord:
+    out: dict[str, Any] = {}
+    for key, value in rec.items():
+        if key == "tasks" and isinstance(value, dict):
+            tasks: dict[str, Any] = {}
+            for task, entry in value.items():
+                if isinstance(entry, dict):
+                    clean: dict[str, Any] = {}
+                    for ek, ev in entry.items():
+                        if ek in _INTERN_ENTRY_KEYS and isinstance(ev, str):
+                            ev = sys.intern(ev)
+                        clean[sys.intern(ek)] = ev
+                    entry = clean
+                tasks[sys.intern(task)] = entry
+            value = tasks
+        out[sys.intern(key)] = value
+    return out
 
 
 class Manifest:
@@ -152,7 +184,7 @@ class Manifest:
                     pending_bad = True  # tolerate a torn final line from a crash
                     continue
                 if isinstance(rec, dict) and "image" in rec:
-                    self.records[rec["image"]] = rec
+                    self.records[rec["image"]] = _intern_manifest_record(rec)
                 else:
                     pending_bad = True
         if corrupt_middle:
@@ -254,8 +286,18 @@ class Manifest:
     def mark(self, image_path: str, task: str, status: str, **extra: Any) -> TaskEntry:
         with self._mu:
             rec = self.get(image_path)
-            entry: TaskEntry = {"status": status, **extra}
-            rec["tasks"][task] = entry
+            entry: TaskEntry = {
+                "status": sys.intern(status),
+                **{
+                    sys.intern(k): (
+                        sys.intern(v)
+                        if k in _INTERN_ENTRY_KEYS and isinstance(v, str)
+                        else v
+                    )
+                    for k, v in extra.items()
+                },
+            }
+            rec["tasks"][sys.intern(task)] = entry
             return entry
 
     def task_status(self, image_path: str, task: str) -> str | None:

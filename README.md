@@ -206,7 +206,9 @@ assistlabel run -c run.yaml [选项]
 `--parallel-tasks`（或 run.yaml `parallel_tasks: true`）在 `tasks` 同时包含
 depth/detect 且 `fuse_depth=false` 时并发执行两阶段：depth 的 CPU 解码/预处理/写盘
 与 detect 的 GPU 推理重叠；两个模型会同时驻留显存（建议显存 ≥16GB，或分别配置在
-不同 CUDA 设备上）。任一阶段异常或 Ctrl+C 会触发另一阶段优雅停止。
+不同 CUDA 设备上）。两阶段待处理图像列表相同时共享一次解码与内容哈希（每张源图
+只读/解码一次，depth 预处理仍在解码线程完成并 fanout 给 detect 原始 RGB）；
+任一阶段异常或 Ctrl+C 会触发另一阶段优雅停止。
 关键元数据（manifest / COCO / journal）默认执行 fsync 落盘；journal 按写入批次合并
 为一次 append+fsync，避免单图同步开销。若使用慢速网络盘等可设环境变量
 `ASSISTLABEL_FSYNC=0` 关闭以获得更高吞吐（进程崩溃仍可续跑/`verify` 修复，但不保证掉电瞬间的持久性）。
@@ -383,9 +385,9 @@ mask 批量 D2H 按 64MB 字节预算分块，并复制为独立数组（避免�
 缓冲区）；`unload` 会清理 transformers SAM3 的全局位置编码 LRU 缓存并 GC，
 释放引擎卸载后残留的数百 MB 显存。
 后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例上采样掩码；预处理完成
-后预取队列只保留 `(h, w)` 与预处理张量，立即释放整张 RGB 解码缓冲；SAM3 后处理支持直接返回紧致 ROI 掩码（`crop_masks`，流水线默认开启，在 pinned
-传输后按掩码 bbox 裁剪、不再复制整张全分辨率 bool 图；直接调用引擎默认仍返回
-全图掩码契约）；写盘队列只持有目标像素（`Detection.mask_bbox`，4K 单实例由
+后预取队列只保留 `(h, w)` 与预处理张量，立即释放整张 RGB 解码缓冲；SAM3 后处理支持直接返回紧致 ROI 掩码（`crop_masks`，流水线默认开启；CUDA 下由
+低分辨率阈值框推导全分辨率 ROI 余量范围，仅 D2H 传输目标区域像素，再在 pinned
+缓冲中裁剪，避免复制整张全分辨率 bool 图；直接调用引擎默认仍返回全图掩码契约）；写盘队列只持有目标像素（`Detection.mask_bbox`，4K 单实例由
 8.3MB 降到通常几十~几百 KB），写盘/RLE/深度融合按偏移还原到全图坐标，输出与
 全图掩码完全一致；`viz` 的 detect 渲染对 polygon 直接栅格化到 ROI 画布（不再为
 每个对象分配整图 mask），深度伪彩用 `pseudocolor_u16` 直接读 uint16，不再转整张
@@ -409,7 +411,10 @@ annotations），旧布局回退兼容；journal 每行将 annotations 置于最
 元数据前缀（2000 图/18MB 实测索引 264→22ms），压缩重写直接按字节复制原始行
 （约 4× 加速）；ontology hash 字符串 intern 减少大索引的内存占用；
 `run-batch` 切换配置时会重置上一配置的自动
-`prompt_batch` / `decode_batch` / `stream_overlap` 参数，避免缓存引擎参数串用。
+`prompt_batch` / `decode_batch` / `stream_overlap` 参数，避免缓存引擎参数串用；
+POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment open（Windows
+保持安全 open/read 回退）；manifest 加载/mark 对重复的任务名、状态、哈希/模型字符串
+做 intern，降低十万~百万图级 manifest 常驻内存。
 
 > 注：`detect.half: true`（bf16 权重）可省约 1.7GB 显存，速度与 fp32 权重接近，
 > 但会带来轻微分数差异（约 0.01~0.03），需要严格复现时保持 `false`。
@@ -480,7 +485,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 239 passed, 7 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 242 passed, 7 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
