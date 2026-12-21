@@ -139,7 +139,7 @@ detect:
 
 ```
 out_dir/
-├── manifest.jsonl      # 每图一行：路径、任务状态、耗时（断点续跑 + 溯源依据）
+├── manifest.jsonl      # 每图一行：路径、任务状态、耗时（运行中增量追加，阶段结束压缩；断点续跑 + 溯源依据）
 ├── annotations.json    # 标准 COCO：polygon/RLE 实例掩码 + bbox + score
 ├── annotations.jsonl   # detect 增量日志：每图一行，崩溃后据此重建 annotations.json
 ├── classes.txt         # 类别索引 -> 类别名（0=background）
@@ -383,7 +383,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 177 passed, 4-5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 179 passed, 4-5 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
