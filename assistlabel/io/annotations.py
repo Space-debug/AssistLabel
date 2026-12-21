@@ -213,14 +213,144 @@ def fragment_store_append(
     fragment_store_append_many(path, [fragment], durable=durable)
 
 
+class LazyFragmentStore:
+    """Journal-backed fragment mapping that keeps only small metadata in RAM.
+
+    Every fragment's payload (polygon coordinates / RLE strings) stays on
+    disk; the store indexes ``file_name -> (offset, length, width, height)``
+    by scanning the journal once. Reading a fragment seeks and parses just
+    that line. This keeps detect-phase memory proportional to the number of
+    images rather than the total annotation volume while preserving the
+    mapping interface used by the COCO writer / compaction helpers.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        entries: dict[str, tuple[int, int, int, int]],
+        stale_names: set[str],
+    ):
+        self.path = Path(path)
+        self._entries = entries
+        self.stale_names = stale_names
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._entries
+
+    def keys(self):
+        return self._entries.keys()
+
+    def get(self, name: str, default=None):
+        if name not in self._entries:
+            return default
+        return self[name]
+
+    def image_info(self, name: str) -> dict[str, Any]:
+        _offset, _length, width, height = self._entries[name]
+        return {"file_name": name, "width": width, "height": height}
+
+    def __getitem__(self, name: str) -> dict:
+        offset, length, _width, _height = self._entries[name]
+        with open(self.path, "rb") as f:
+            f.seek(offset)
+            raw = f.read(length)
+        frag = json.loads(raw.decode("utf-8"))
+        if not isinstance(frag, dict):
+            raise KeyError(f"fragment for {name!r} is not a JSON object")
+        return frag
+
+    def iter_fragments_sorted(self):
+        """Yield ``(file_name, fragment)`` in sorted name order, one at a time."""
+        for name in sorted(self._entries):
+            yield name, self[name]
+
+    def record_written(
+        self, name: str, offset: int, length: int, fragment: dict
+    ) -> None:
+        image = fragment.get("image") or {}
+        self._entries[name] = (
+            int(offset),
+            int(length),
+            int(image.get("width", 0) or 0),
+            int(image.get("height", 0) or 0),
+        )
+        self.stale_names.discard(name)
+
+
+def fragment_store_lazy(
+    path: str | Path,
+    *,
+    ontology_hash: str | None = None,
+    ontology_order_hash: str | None = None,
+    drop_stale: bool = False,
+) -> LazyFragmentStore:
+    """Index a journal into a :class:`LazyFragmentStore` with optional
+    ontology filtering (same last-line-wins semantics as
+    :func:`fragment_store_load` + ``_load_ontology_fragments``)."""
+    p = Path(path)
+    entries: dict[str, tuple[int, int, int, int]] = {}
+    stale_names: set[str] = set()
+    if not p.exists():
+        return LazyFragmentStore(p, entries, stale_names)
+    with open(p, "rb") as f:
+        while True:
+            offset = f.tell()
+            raw = f.readline()
+            if not raw:
+                break
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                frag = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(frag, dict):
+                continue
+            image = frag.get("image") or {}
+            name = image.get("file_name")
+            if not name:
+                continue
+            if drop_stale:
+                same_ont = frag.get("ontology_hash") == ontology_hash
+                stored_order = frag.get("ontology_order_hash")
+                same_order = (
+                    ontology_order_hash is None
+                    or stored_order is None
+                    or stored_order == ontology_order_hash
+                )
+                if not (same_ont and same_order):
+                    entries.pop(name, None)
+                    stale_names.add(name)
+                    continue
+                stale_names.discard(name)
+            entries[name] = (
+                offset,
+                len(raw),
+                int(image.get("width", 0) or 0),
+                int(image.get("height", 0) or 0),
+            )
+    return LazyFragmentStore(p, entries, stale_names)
+
+
 def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None:
     """Atomically compact the journal to one line per image."""
+    if hasattr(fragments, "iter_fragments_sorted"):
+        items = fragments.iter_fragments_sorted()
+    else:
+        items = ((name, fragments[name]) for name in sorted(fragments))
     with atomic_write(
         path, prefix=".coco_", suffix=".jsonl",
         durable=durable_writes_enabled(),
     ) as f:
-        for name in sorted(fragments):
-            f.write(json.dumps(fragments[name], ensure_ascii=False) + "\n")
+        for _name, frag in items:
+            f.write(json.dumps(frag, ensure_ascii=False) + "\n")
 
 
 class _JsonStream:
@@ -466,6 +596,8 @@ def coco_write_from_fragments(
     """
     names = sorted(fragments)
     image_ids = {name: i + 1 for i, name in enumerate(names)}
+    lazy_images = hasattr(fragments, "image_info")
+    lazy_frags = hasattr(fragments, "iter_fragments_sorted")
     with atomic_write(
         path, prefix=".coco_", suffix=".json",
         durable=durable_writes_enabled(),
@@ -474,7 +606,10 @@ def coco_write_from_fragments(
         json.dump(categories, f, ensure_ascii=False)
         f.write(', "images": [')
         for i, name in enumerate(names):
-            image = fragments[name].get("image") or {}
+            if lazy_images:
+                image = fragments.image_info(name)
+            else:
+                image = fragments[name].get("image") or {}
             entry = {
                 "id": image_ids[name],
                 "file_name": name,
@@ -488,9 +623,13 @@ def coco_write_from_fragments(
         f.write('], "annotations": [')
         ann_id = 1
         first = True
-        for name in names:
+        if lazy_frags:
+            frag_items = fragments.iter_fragments_sorted()
+        else:
+            frag_items = ((name, fragments[name]) for name in names)
+        for name, frag in frag_items:
             iid = image_ids[name]
-            for ann in fragments[name].get("annotations", []):
+            for ann in frag.get("annotations", []):
                 item = dict(ann)
                 item["image_id"] = iid
                 item["id"] = ann_id

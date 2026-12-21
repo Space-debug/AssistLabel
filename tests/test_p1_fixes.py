@@ -1460,17 +1460,18 @@ def test_auto_detect_batching_prompt_and_decode_defaults(tmp_path):
 
     e80 = engine(80, {"prompt_batch": 8})
     _auto_detect_batching(cfg, e80, 22)
-    assert e80.params["prompt_batch"] == 22 and e80.params["decode_batch"] == 64
+    # decode batch is capped at the memory-safe 16 even on 80GB cards
+    assert e80.params["prompt_batch"] == 22 and e80.params["decode_batch"] == 16
 
     e24 = engine(24, {"prompt_batch": 8})
     _auto_detect_batching(cfg, e24, 22)
-    assert e24.params["prompt_batch"] == 16 and e24.params["decode_batch"] == 32
+    assert e24.params["prompt_batch"] == 16 and e24.params["decode_batch"] == 16
 
     # explicit prompt_batch wins; decode_batch still auto-set when absent
     cfg.detect.prompt_batch = 6
     e_exp = engine(80, {"prompt_batch": 6})
     _auto_detect_batching(cfg, e_exp, 22)
-    assert e_exp.params["prompt_batch"] == 6 and e_exp.params["decode_batch"] == 64
+    assert e_exp.params["prompt_batch"] == 6 and e_exp.params["decode_batch"] == 16
 
 
 def test_run_pipeline_preloads_detect_in_background_on_high_vram(tmp_path, monkeypatch):

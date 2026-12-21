@@ -61,6 +61,7 @@ from .io.annotations import (
     coco_write_from_fragments,
     fragment_store_append,
     fragment_store_append_many,
+    fragment_store_lazy,
     fragment_store_load,
     fragment_store_path,
     fragment_store_rewrite,
@@ -162,6 +163,10 @@ def unload_all_engines() -> None:
         _unload_engine(cached)
 
 
+def _engine_kind(provider: str) -> str:
+    return "detect" if provider in ("sam3", "mock_detect") else "depth"
+
+
 def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device: str,
                  half: bool, source: str, extra_params: dict | None = None,
                  announce: bool = True) -> BaseEngine:
@@ -184,6 +189,13 @@ def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device
         return engine
     if _engine_loaded(engine):
         _unload_engine(engine)
+    # run-batch may switch models of the same kind between configs; unload the
+    # old checkpoint first so two models of the same kind never share VRAM.
+    for (c_provider, _hf, _ms), cached in list(_ENGINE_CACHE.items()):
+        if cached is engine:
+            continue
+        if _engine_kind(c_provider) == _engine_kind(spec.provider) and _engine_loaded(cached):
+            _unload_engine(cached)
     if announce:
         console.print(f"Loading model [cyan]{model_key}[/] ({spec.hf_id})...")
     t0 = time.perf_counter()
@@ -1109,6 +1121,25 @@ def _detect_write_worker(
         return str(image_path), False, str(exc), None
 
 
+def _coco_images_covered(
+    coco_path: Path, fragments: Any, stale_names: set[str]
+) -> bool:
+    """True when the journal can regenerate every image in an existing
+    annotations.json (so streaming from fragments is lossless and avoids a
+    full in-memory COCO load + merge on resume)."""
+    header = coco_header_streamable(coco_path)
+    if header is None:
+        return False
+    _categories, images = header
+    for image in images:
+        if not isinstance(image, dict):
+            continue
+        name = image.get("file_name")
+        if name and name not in fragments and name not in stale_names:
+            return False
+    return True
+
+
 def _load_coco_or_recover(coco_path: Path) -> dict[str, Any]:
     """Load annotations.json; back up an unreadable file and start empty.
 
@@ -1142,6 +1173,26 @@ def _device_memory_gb(engine: BaseEngine) -> float | None:
         return None
 
 
+def _can_preload_detect(engine: BaseEngine, min_free_gb: float = 8.0) -> bool:
+    """Whether loading SAM3 in the background during depth is safe.
+
+    Uses the live free-VRAM figure (not just total capacity): a 20GB card
+    running a large depth batch/process_res could otherwise OOM when the
+    preload thread allocates ~3.4GB of SAM3 weights concurrently.
+    """
+    total_gb = _device_memory_gb(engine)
+    if total_gb is None or total_gb < 20.0:
+        return False
+    torch = getattr(engine, "_torch", None)
+    if torch is None:
+        return True  # unit tests / mock engines without a torch handle
+    try:
+        free, _total = torch.cuda.mem_get_info(engine.device)
+        return float(free) / (1024 ** 3) >= min_free_gb
+    except Exception:  # noqa: BLE001
+        return total_gb >= 20.0
+
+
 def _auto_image_batch(cfg: RunConfig, engine: BaseEngine) -> int:
     """Explicit ``detect.image_batch`` or a conservative VRAM-based default."""
     if cfg.detect.image_batch is not None:
@@ -1163,9 +1214,13 @@ def _auto_detect_batching(
 ) -> None:
     """Apply VRAM-aware prompt/decode batch defaults when not configured.
 
-    Larger batches reduce SAM3 decoder launch/under-utilization overhead on
-    high-VRAM GPUs; explicit ``detect.prompt_batch`` always wins. The fast
-    mask decoder keeps peak memory moderate (~20-28GB at 80GB-class settings).
+    Larger prompt batches reduce SAM3 decoder launch/under-utilization
+    overhead on high-VRAM GPUs; explicit ``detect.prompt_batch`` always wins.
+    The combined decode batch is deliberately capped at the engine's
+    memory-safe bound (``MAX_DECODE_BATCH`` = 16): measurements showed
+    decode_batch 64 vs 16 gives identical throughput while roughly doubling
+    reserved VRAM (22.7GB vs 8.9GB for 8 images x 8 prompts), because each
+    batch item carries a 42MB (256x288x288 bf16) instance feature map.
     """
     if not isinstance(getattr(engine, "params", None), dict):
         return
@@ -1176,10 +1231,9 @@ def _auto_detect_batching(
         cap = 22 if mem_gb >= 40 else 16
         engine.params["prompt_batch"] = max(1, min(n_prompts, cap))
     if engine.params.get("decode_batch") is None:
-        if mem_gb >= 40:
-            engine.params["decode_batch"] = 64
-        elif mem_gb >= 24:
-            engine.params["decode_batch"] = 32
+        # Keep the memory bound from engines/sam3.py MAX_DECODE_BATCH;
+        # values above it only inflate peak VRAM without improving speed.
+        engine.params["decode_batch"] = 16
 
 
 class _DetectInference:
@@ -1407,10 +1461,12 @@ class _DetectPhase:
         # rebuilt once at the end (full rewrites here were O(N^2) on big datasets).
         self.durable = durable_writes_enabled()
         self.journal_path = fragment_store_path(coco_path)
-        self.fragments, self.stale_fragment_names = _load_ontology_fragments(
-            self.journal_path, ontology_hash, drop_stale_ontology,
+        self.fragments = fragment_store_lazy(
+            self.journal_path, ontology_hash=ontology_hash,
             ontology_order_hash=self.order_hash,
+            drop_stale=drop_stale_ontology,
         )
+        self.stale_fragment_names = self.fragments.stale_names
         self.inference = _DetectInference(cfg, engine, prompt_texts, self.conf_floor)
 
     def _ingest(self, done: list) -> None:
@@ -1463,8 +1519,11 @@ class _DetectPhase:
                     self.phase_failed += 1
                     _add_failure(self.report, "detect", path, error)
                     continue
-                next(pos_iter)  # byte offset (used by lazy journal stores)
-                self.fragments[name] = stored
+                start, length = next(pos_iter)
+                if hasattr(self.fragments, "record_written"):
+                    self.fragments.record_written(name, start, length, stored)
+                else:
+                    self.fragments[name] = stored
             self.report.processed += 1
             # done only after the fragment is on disk
             extra = {
@@ -1501,17 +1560,21 @@ class _DetectPhase:
     def _persist_coco(self) -> None:
         """Merge the journal once and write annotations.json atomically."""
         if not self.drop_stale_ontology and self.coco_path.exists():
-            old = _load_coco_or_recover(self.coco_path)
-            if old.get("images") or old.get("annotations"):
-                old["categories"] = self.coco["categories"]
-                apply_fragments_to_coco(
-                    old, self.fragments, drop_names=self.stale_fragment_names
-                )
-                coco_save(old, self.coco_path)
-                fragment_store_rewrite(self.journal_path, self.fragments)
-                return
-        # fresh run / redo / recovered from corrupt file: stream straight from
-        # journal fragments without building a second in-memory annotation list
+            if not _coco_images_covered(
+                self.coco_path, self.fragments, self.stale_fragment_names
+            ):
+                old = _load_coco_or_recover(self.coco_path)
+                if old.get("images") or old.get("annotations"):
+                    old["categories"] = self.coco["categories"]
+                    apply_fragments_to_coco(
+                        old, self.fragments, drop_names=self.stale_fragment_names
+                    )
+                    coco_save(old, self.coco_path)
+                    fragment_store_rewrite(self.journal_path, self.fragments)
+                    return
+        # fresh run / redo / recovered from corrupt file / journal already
+        # covers every image in the old aggregate: stream straight from journal
+        # fragments without loading the (potentially huge) old COCO file.
         coco_write_from_fragments(
             self.coco_path, self.fragments, self.coco["categories"]
         )
@@ -1723,19 +1786,28 @@ def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> No
     _write_classes_txt(cfg)
     coco_path = Path(cfg.dataset.out_dir) / "annotations.json"
     journal_path = fragment_store_path(coco_path)
-    fragments, stale_names = _load_ontology_fragments(
-        journal_path, _ontology_hash(cfg), drop_stale_ontology,
+    fragments = fragment_store_lazy(
+        journal_path, ontology_hash=_ontology_hash(cfg),
         ontology_order_hash=_ontology_order_hash(cfg),
+        drop_stale=drop_stale_ontology,
     )
+    stale_names = fragments.stale_names
     if not fragments and not stale_names:
         return
-    coco = _load_coco_or_recover(coco_path)
-    coco["categories"] = _detect_categories(cfg)
-    if not coco.get("images") and not coco.get("annotations"):
-        coco_write_from_fragments(coco_path, fragments, coco["categories"])
+    if coco_path.exists() and not _coco_images_covered(
+        coco_path, fragments, stale_names
+    ):
+        coco = _load_coco_or_recover(coco_path)
+        coco["categories"] = _detect_categories(cfg)
+        if not coco.get("images") and not coco.get("annotations"):
+            coco_write_from_fragments(coco_path, fragments, coco["categories"])
+        else:
+            apply_fragments_to_coco(coco, fragments, drop_names=stale_names)
+            coco_save(coco, coco_path)
     else:
-        apply_fragments_to_coco(coco, fragments, drop_names=stale_names)
-        coco_save(coco, coco_path)
+        coco_write_from_fragments(
+            coco_path, fragments, _detect_categories(cfg)
+        )
     fragment_store_rewrite(journal_path, fragments)
 
 
@@ -1973,7 +2045,7 @@ def run_pipeline(
                 if (
                     preload_ok
                     and preload_thread is None
-                    and (_device_memory_gb(engine) or 0.0) >= 20.0
+                    and _can_preload_detect(engine)
                 ):
                     if cfg.detect.seg_format == "rle":
                         _check_rle_dependency()
