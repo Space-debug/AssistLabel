@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "AssistLabel" }]
 dependencies = [
-    "numpy>=1.26,<2",
+    "numpy>=1.26,<3",
     "opencv-python-headless>=4.9",
     "pydantic>=2.5",
     "pyyaml>=6.0",
@@ -36,7 +36,7 @@ da3 = [
     "addict",
     "matplotlib",
     "evo",
-    "scipy<1.14",
+    "scipy>=1.11",
 ]
 dev = ["pytest>=8.0"]
 

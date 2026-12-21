@@ -8,6 +8,7 @@ reprocesses exactly those images.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,9 @@ import numpy as np
 from .core.config import RunConfig
 from .core.pipeline import STATUS_DONE, Manifest
 from .io.annotations import fragment_store_iter, fragment_store_path, iter_coco
-from .io.dataset import file_hash, out_paths, relative_image_name
+from .io.dataset import (
+    file_hash, image_dimensions, out_paths, relative_image_name,
+)
 from .io.depth_io import imread_unchanged
 
 
@@ -64,14 +67,67 @@ def verify_outputs(
             validate_annotations=not quick,
         ))
         if deep:
-            issues.extend(_verify_journal(cfg, detect_done))
+            issues.extend(_verify_journal(cfg, detect_done, workers=workers))
     return issues
 
 
-def _verify_journal(cfg: RunConfig, records: list[tuple[str, dict]]) -> list[Issue]:
-    """Stream the append-only journal and cross-check done detect records.
+_SIG_MASK = (1 << 128) - 1
 
-    Streaming keeps memory flat even when annotations.jsonl is hundreds of MB.
+
+def _annotation_signature(ann: dict) -> tuple[int, int]:
+    """Order-insensitive per-annotation digest (ignores COCO id/image_id)."""
+    if not isinstance(ann, dict):
+        return 0, 0
+    norm = {
+        k: v for k, v in ann.items() if k not in ("id", "image_id")
+    }
+    raw = json.dumps(
+        norm, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    digest = int.from_bytes(hashlib.sha256(raw).digest()[:16], "big")
+    return 1, digest
+
+
+def _collect_coco_deep(coco_path: Path):
+    """Read per-image annotation count/signature + image sizes from COCO."""
+    images_by_id: dict = {}
+    counts: Counter = Counter()
+    sigs: dict = {}
+    try:
+        for event, key, value in iter_coco(coco_path):
+            if key == "images" and event == "item" and isinstance(value, dict):
+                iid = value.get("id")
+                if iid is not None:
+                    images_by_id[iid] = value
+            elif key == "annotations" and event == "item":
+                if not isinstance(value, dict):
+                    continue
+                iid = value.get("image_id")
+                counts[iid] += 1
+                one, digest = _annotation_signature(value)
+                if one:
+                    prev = sigs.get(iid, 0)
+                    sigs[iid] = (prev + digest) & _SIG_MASK
+    except (ValueError, OSError):
+        return None
+    by_rel = {}
+    for iid, image in images_by_id.items():
+        rel = image.get("file_name")
+        if isinstance(rel, str):
+            by_rel[rel] = (counts.get(iid, 0), sigs.get(iid, 0), image)
+    return by_rel
+
+
+def _verify_journal(
+    cfg: RunConfig, records: list[tuple[str, dict]], workers: int = 1
+) -> list[Issue]:
+    """Deep cross-check journal fragments, COCO annotations and source sizes.
+
+    Streams both the append-only journal and COCO file so memory stays flat
+    even when annotations.jsonl is hundreds of MB. The journal fragment's
+    annotation count, multiset signature and image dimensions must agree with
+    the generated COCO entry; COCO image width/height must agree with the
+    actual source image header.
     """
     out_dir = Path(cfg.dataset.out_dir)
     journal = fragment_store_path(out_dir / "annotations.json")
@@ -86,23 +142,102 @@ def _verify_journal(cfg: RunConfig, records: list[tuple[str, dict]]) -> list[Iss
         expected[rel] = (
             key, rec.get("tasks", {}).get("detect", {}).get("n_objects"),
         )
-    last_counts: dict[str, int] = {}
+    coco_path = out_dir / "annotations.json"
+    coco = _collect_coco_deep(coco_path) if coco_path.exists() else None
+    last_state: dict[str, tuple[int, int, int, int]] = {}
     for frag in fragment_store_iter(journal):
-        name = (frag.get("image") or {}).get("file_name")
-        if name in expected:
-            last_counts[name] = len(frag.get("annotations", []))
+        if not isinstance(frag, dict):
+            continue
+        image = frag.get("image") or {}
+        name = image.get("file_name")
+        if name not in expected:
+            continue
+        anns = frag.get("annotations", [])
+        count = 0
+        sig = 0
+        if isinstance(anns, list):
+            for ann in anns:
+                one, digest = _annotation_signature(ann)
+                if one:
+                    count += 1
+                    sig = (sig + digest) & _SIG_MASK
+        try:
+            fw = int(image.get("width", 0) or 0)
+            fh = int(image.get("height", 0) or 0)
+        except (TypeError, ValueError):
+            fw = fh = 0
+        last_state[name] = (count, sig, fw, fh)
+
     issues: list[Issue] = []
+    dims_tasks: list[tuple[str, Path, int, int]] = []
     for rel, (key, exp) in expected.items():
-        if rel not in last_counts:
+        state = last_state.get(rel)
+        if state is None:
             issues.append(Issue(
                 key, "detect", "journal", f"journal missing fragment for {rel}",
             ))
             continue
-        if isinstance(exp, int) and last_counts[rel] != exp:
+        jcount, jsig, jw, jh = state
+        if isinstance(exp, int) and jcount != exp:
             issues.append(Issue(
                 key, "detect", "journal",
-                f"journal has {last_counts[rel]} annotations, manifest expects {exp}",
+                f"journal has {jcount} annotations, manifest expects {exp}",
             ))
+        if coco is None:
+            continue
+        entry = coco.get(rel)
+        if entry is None:
+            continue
+        ccount, csig, image = entry
+        if ccount != jcount:
+            issues.append(Issue(
+                key, "detect", "journal",
+                f"journal has {jcount} annotations, COCO has {ccount}",
+            ))
+        elif csig != jsig:
+            issues.append(Issue(
+                key, "detect", "journal",
+                f"journal annotations differ from COCO for {rel}",
+            ))
+        try:
+            cw = int(image.get("width", 0) or 0)
+            ch = int(image.get("height", 0) or 0)
+        except (TypeError, ValueError):
+            cw = ch = 0
+        if jw > 0 and jh > 0 and cw > 0 and ch > 0 and (jw, jh) != (cw, ch):
+            issues.append(Issue(
+                key, "detect", "journal",
+                f"journal image size {jw}x{jh} differs from COCO {cw}x{ch}",
+            ))
+        if cw > 0 and ch > 0:
+            source = Path(key)
+            if source.exists():
+                dims_tasks.append((key, source, cw, ch))
+
+    if dims_tasks:
+        def _check_dims(task: tuple[str, Path, int, int]) -> Issue | None:
+            key, source, cw, ch = task
+            dims = image_dimensions(source)
+            if dims is None:
+                return None
+            sw, sh = dims
+            if (sw, sh) != (cw, ch):
+                return Issue(
+                    key, "detect", "mismatch",
+                    f"COCO image size {cw}x{ch} differs from source {sw}x{sh}",
+                )
+            return None
+
+        if workers > 1 and len(dims_tasks) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for issue in pool.map(_check_dims, dims_tasks):
+                    if issue is not None:
+                        issues.append(issue)
+        else:
+            for task in dims_tasks:
+                issue = _check_dims(task)
+                if issue is not None:
+                    issues.append(issue)
     return issues
 
 

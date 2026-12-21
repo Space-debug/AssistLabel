@@ -11,9 +11,9 @@
 # 本文件刻意不含 torch：必须用第 1 步的 cu128 专用源安装，
 # 直接从 PyPI 装到的是 CPU 版，GPU 不可用。
 
-# DA3 钉住 numpy<2（原生 sam3 同样要求）；opencv 5.0 的元数据虽然声明
-# numpy>=2，但 numpy 1.26 实测正常工作。
-numpy>=1.26,<2
+# numpy 1.26 与 2.x 均支持（真实 DA3/SAM3 推理与全量测试已在 numpy 2.4 验证；
+# depth-anything-3 包元数据仍写 numpy<2，但它以 --no-deps 安装且实测兼容）。
+numpy>=1.26,<3
 opencv-python-headless>=4.9
 pillow>=10.0
 pydantic>=2.5
@@ -39,7 +39,7 @@ plyfile
 addict
 matplotlib
 evo
-scipy<1.14                # 兼容 numpy 1.26（新版 scipy 需要 numpy>=2）
+scipy>=1.11               # 兼容 numpy 1.26 与 2.x
 
 # 开发/测试
 pytest>=8.0

@@ -15,9 +15,14 @@ names on both hubs — verified 2026-09).
 from __future__ import annotations
 
 import os
+import shutil
+import threading
 import time
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
+from pathlib import Path
 
 SOURCE_AUTO = "auto"
 SOURCE_MODELSCOPE = "modelscope"
@@ -67,10 +72,15 @@ def has_huggingface_hub() -> bool:
         return False
 
 
-def _latest_cached_snapshot(repo_dir, required: list[str]) -> str | None:
-    """Return the newest snapshot directory containing all ``required`` files."""
-    from pathlib import Path
+def _latest_cached_snapshot(
+    repo_dir, required: list[str], revision: str | None = None
+) -> str | None:
+    """Return a snapshot directory containing all ``required`` files.
 
+    An explicitly requested ``revision`` is matched by snapshot name first
+    (so switching revisions reuses the right cached snapshot even when another
+    snapshot is newer); otherwise the newest complete snapshot wins.
+    """
     repo_dir = Path(repo_dir)
     snaps_root = repo_dir / "snapshots"
     candidates = []
@@ -80,6 +90,13 @@ def _latest_cached_snapshot(repo_dir, required: list[str]) -> str | None:
         candidates = [repo_dir]
     if not candidates:
         return None
+    if revision:
+        safe_rev = str(revision).replace("/", "--")
+        preferred = [p for p in candidates if p.name in (revision, safe_rev)]
+        preferred.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for snap in preferred:
+            if all(_file_looks_complete(snap / name) for name in required):
+                return str(snap)
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     for snap in candidates:
         if all(_file_looks_complete(snap / name) for name in required):
@@ -113,10 +130,10 @@ def _file_looks_complete(path) -> bool:
         return False
 
 
-def _find_cached_files(kind: str, repo_id: str, filenames: list[str]) -> str | None:
+def _find_cached_files(
+    kind: str, repo_id: str, filenames: list[str], revision: str | None = None
+) -> str | None:
     """Offline lookup in the ModelScope / HuggingFace local caches."""
-    from pathlib import Path
-
     if not repo_id or not filenames:
         return None
     if kind == SOURCE_MODELSCOPE:
@@ -142,7 +159,7 @@ def _find_cached_files(kind: str, repo_id: str, filenames: list[str]) -> str | N
                     base / owner / name,
                 ])
             for candidate in candidates:
-                hit = _latest_cached_snapshot(candidate, filenames)
+                hit = _latest_cached_snapshot(candidate, filenames, revision)
                 if hit:
                     return hit
         return None
@@ -157,7 +174,7 @@ def _find_cached_files(kind: str, repo_id: str, filenames: list[str]) -> str | N
         bases.append(Path(hf_home) / "hub")
     bases.append(Path.home() / ".cache" / "huggingface" / "hub")
     for base in bases:
-        hit = _latest_cached_snapshot(base / folder, filenames)
+        hit = _latest_cached_snapshot(base / folder, filenames, revision)
         if hit:
             return hit
     return None
@@ -174,7 +191,387 @@ def _ms_snapshot(repo_id: str, revision: str | None = None) -> str:
         return snapshot_download(model_id=repo_id, **kwargs)
 
 
-def _ms_file(repo_id: str, filename: str, revision: str | None = None) -> str:
+# -- direct chunked HTTP downloader ----------------------------------------
+# Optional fast path used by the default file downloaders. It resolves the
+# public ModelScope/HF URL, then downloads large files with multiple HTTP
+# Range connections into a snapshot directory compatible with our cache
+# scanner. Any failure falls back to the official SDK downloader, so auth,
+# private repos and unusual mirrors keep working unchanged.
+ByteProgressFn = Callable[[str, int, int], None] | None
+_DOWNLOAD_CHUNK = 4 * 1024 * 1024
+_RANGE_MIN_BYTES = 8 * 1024 * 1024
+
+
+def _download_connections() -> int:
+    raw = os.environ.get("ASSISTLABEL_DOWNLOAD_CONNECTIONS", "4").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 4
+    return max(0, min(16, value))
+
+
+def _download_headers(source: str) -> dict[str, str]:
+    headers = {"User-Agent": "assistlabel"}
+    if source == SOURCE_HF:
+        token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _source_file_url(
+    source: str, repo_id: str, filename: str, revision: str | None = None
+) -> str:
+    if source == SOURCE_MODELSCOPE:
+        endpoint = (
+            os.environ.get("MODELSCOPE_ENDPOINT") or "https://www.modelscope.cn"
+        ).rstrip("/")
+        rev = revision or "master"
+        return (
+            f"{endpoint}/api/v1/models/{repo_id}/repo"
+            f"?Revision={urllib.parse.quote_plus(rev)}"
+            f"&FilePath={urllib.parse.quote_plus(filename)}"
+        )
+    endpoint = (
+        os.environ.get("HF_ENDPOINT") or "https://huggingface.co"
+    ).rstrip("/")
+    rev = urllib.parse.quote(revision or "main", safe="")
+    path = urllib.parse.quote(filename, safe="/")
+    return f"{endpoint}/{repo_id}/resolve/{rev}/{path}"
+
+
+def _direct_snapshot_target(
+    source: str, repo_id: str, revision: str | None = None
+) -> tuple[Path, Path]:
+    if source == SOURCE_MODELSCOPE:
+        folder = repo_id.replace("/", "--")
+        env = os.environ.get("MODELSCOPE_CACHE")
+        base = Path(env) if env else Path.home() / ".cache" / "modelscope"
+        repo_dir = base / "models" / folder
+        snap_name = str(revision or "master").replace("/", "--")
+    else:
+        folder = "models--" + repo_id.replace("/", "--")
+        cache = os.environ.get("HF_HUB_CACHE") or os.environ.get(
+            "HUGGINGFACE_HUB_CACHE"
+        )
+        if cache:
+            base = Path(cache)
+        elif os.environ.get("HF_HOME"):
+            base = Path(os.environ["HF_HOME"]) / "hub"
+        else:
+            base = Path.home() / ".cache" / "huggingface" / "hub"
+        repo_dir = base / folder
+        snap_name = str(revision or "main").replace("/", "--")
+    return repo_dir, repo_dir / "snapshots" / snap_name
+
+
+def _find_reusable_cached_file(repo_dir: Path, filename: str) -> Path | None:
+    """Find a complete copy of ``filename`` in any snapshot of this repo."""
+    snaps_root = repo_dir / "snapshots"
+    if not snaps_root.is_dir():
+        return None
+    candidates = sorted(
+        snaps_root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True
+    )
+    for snap in candidates:
+        if not snap.is_dir():
+            continue
+        cand = snap / filename
+        if _file_looks_complete(cand):
+            return cand
+    return None
+
+
+def _link_or_copy(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".reuse.tmp")
+    try:
+        if tmp.exists():
+            tmp.unlink()
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _open_url(url: str, headers: dict[str, str], range_header: str | None, timeout: float):
+    req_headers = dict(headers)
+    if range_header:
+        req_headers["Range"] = range_header
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _parse_content_range(value: str | None) -> int | None:
+    if not value or "/" not in value:
+        return None
+    tail = value.rsplit("/", 1)[1].strip()
+    try:
+        total = int(tail)
+    except ValueError:
+        return None
+    return total if total >= 0 else None
+
+
+def download_file_parallel(
+    url: str,
+    dest: str | Path,
+    *,
+    connections: int = 4,
+    headers: dict[str, str] | None = None,
+    progress: Callable[[int, int], None] | None = None,
+    retries: int = 3,
+    timeout: float = 30.0,
+    chunk_size: int = _DOWNLOAD_CHUNK,
+    min_range_bytes: int = _RANGE_MIN_BYTES,
+) -> str:
+    """Download ``url`` to ``dest`` atomically, using HTTP Range chunks.
+
+    Large files are split across up to ``connections`` concurrent Range
+    requests (each resuming from its current offset on retry); servers that
+    ignore Range or fail the probe transparently use one streaming request.
+    ``progress(done, total)`` is called with cumulative bytes.
+    """
+    destination = Path(dest)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destination.with_name(destination.name + ".part")
+    headers = dict(headers or {})
+    connections = max(1, int(connections))
+    lock = threading.Lock()
+    state = {"done": 0, "total": 0}
+
+    def report(inc: int = 0, total: int | None = None, reset: bool = False) -> None:
+        with lock:
+            if reset:
+                state["done"] = 0
+            if total is not None:
+                state["total"] = total
+            state["done"] += max(0, int(inc))
+            done = state["done"]
+            total_val = state["total"]
+            if progress is not None:
+                try:
+                    progress(done, total_val)
+                except Exception:  # noqa: BLE001 - UI callback must not fail download
+                    pass
+
+    def validate_and_commit(expected_size: int = 0) -> str:
+        if expected_size and tmp.exists() and tmp.stat().st_size != expected_size:
+            raise HubError(
+                f"downloaded size mismatch for {destination.name}: "
+                f"{tmp.stat().st_size} != {expected_size}"
+            )
+        os.replace(tmp, destination)
+        if not _file_looks_complete(destination):
+            try:
+                destination.unlink()
+            except OSError:
+                pass
+            raise HubError(f"downloaded file looks incomplete/truncated: {destination}")
+        return str(destination)
+
+    # Probe Range support with a 1-byte request when concurrency is possible.
+    total = 0
+    range_ok = False
+    probe_done = False
+    if connections > 1:
+        try:
+            with _open_url(url, headers, "bytes=0-0", timeout) as resp:
+                status = getattr(resp, "status", None) or resp.getcode()
+                content_range = resp.headers.get("Content-Range")
+                parsed = _parse_content_range(content_range)
+                if parsed is not None:
+                    total = parsed
+                    range_ok = True
+                    try:
+                        resp.read(1)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    probe_done = True
+                elif status == 206:
+                    length = resp.headers.get("Content-Length")
+                    try:
+                        parsed_len = int(length or 0)
+                    except ValueError:
+                        parsed_len = 0
+                    if parsed_len > 0:
+                        total = parsed_len
+                        range_ok = True
+                        probe_done = True
+                        try:
+                            resp.read(1)
+                        except Exception:  # noqa: BLE001
+                            pass
+        except Exception:  # noqa: BLE001 - probe failure -> single stream
+            range_ok = False
+
+    try:
+        if range_ok and total >= max(1, int(min_range_bytes)):
+            parts = min(
+                connections,
+                max(1, (total + max(1, int(chunk_size)) - 1) // max(1, int(chunk_size))),
+            )
+            with open(tmp, "wb") as f:
+                f.truncate(total)
+            report(0, total=total)
+            last_error: list[BaseException] = []
+
+            def fetch_part(index: int) -> None:
+                start = total * index // parts
+                end = total * (index + 1) // parts  # exclusive
+                pos = start
+                if pos >= end:
+                    return
+                last: BaseException | None = None
+                for attempt in range(max(1, int(retries))):
+                    try:
+                        with _open_url(
+                            url, headers, f"bytes={pos}-{end - 1}", timeout
+                        ) as resp:
+                            status = getattr(resp, "status", None) or resp.getcode()
+                            if status == 200 and not resp.headers.get("Content-Range"):
+                                raise IOError("server ignored Range on chunk request")
+                            with open(tmp, "r+b") as f:
+                                f.seek(pos)
+                                while pos < end:
+                                    data = resp.read(
+                                        min(int(chunk_size), end - pos)
+                                    )
+                                    if not data:
+                                        break
+                                    f.write(data)
+                                    n = len(data)
+                                    pos += n
+                                    report(n)
+                                if pos < end:
+                                    raise IOError(
+                                        f"short read at {pos} (expected {end})"
+                                    )
+                        return
+                    except Exception as exc:  # noqa: BLE001
+                        last = exc
+                        if attempt + 1 < max(1, int(retries)):
+                            time.sleep(min(2.0, 0.2 * (2 ** attempt)))
+                assert last is not None
+                last_error.append(last)
+                raise last
+
+            try:
+                with ThreadPoolExecutor(max_workers=parts) as pool:
+                    list(pool.map(fetch_part, range(parts)))
+            except Exception as exc:
+                if last_error:
+                    raise last_error[0] from exc
+                raise
+            return validate_and_commit(total)
+
+        # Single streaming request (with retries).
+        last: BaseException | None = None
+        for attempt in range(max(1, int(retries))):
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+                report(reset=True, total=0)
+                with _open_url(url, headers, None, timeout) as resp:
+                    length = resp.headers.get("Content-Length")
+                    try:
+                        declared = int(length or 0)
+                    except ValueError:
+                        declared = 0
+                    with open(tmp, "wb") as f:
+                        while True:
+                            data = resp.read(int(chunk_size))
+                            if not data:
+                                break
+                            f.write(data)
+                            report(len(data), total=declared or None)
+                expected = declared if declared > 0 else 0
+                return validate_and_commit(expected)
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                if attempt + 1 < max(1, int(retries)):
+                    time.sleep(min(2.0, 0.2 * (2 ** attempt)))
+        assert last is not None
+        raise last
+    finally:
+        # Successful commits moved tmp onto destination; remove partial files
+        # from failed attempts/retries so they cannot be mistaken for fresh
+        # downloads or waste disk space.
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _direct_download_file(
+    source: str,
+    repo_id: str,
+    filename: str,
+    revision: str | None = None,
+    byte_progress: ByteProgressFn = None,
+    connections: int | None = None,
+) -> str | None:
+    conn = _download_connections() if connections is None else max(0, int(connections))
+    if conn <= 0:
+        return None
+    repo_dir, target_dir = _direct_snapshot_target(source, repo_id, revision)
+    dest = target_dir / filename
+    if _file_looks_complete(dest):
+        if byte_progress is not None:
+            size = dest.stat().st_size
+            try:
+                byte_progress(filename, size, size)
+            except Exception:  # noqa: BLE001
+                pass
+        return str(dest)
+    reusable = _find_reusable_cached_file(repo_dir, filename)
+    if reusable is not None:
+        _link_or_copy(reusable, dest)
+        if _file_looks_complete(dest):
+            if byte_progress is not None:
+                size = dest.stat().st_size
+                try:
+                    byte_progress(filename, size, size)
+                except Exception:  # noqa: BLE001
+                    pass
+            return str(dest)
+    url = _source_file_url(source, repo_id, filename, revision)
+    headers = _download_headers(source)
+
+    def _on_bytes(done: int, total: int) -> None:
+        if byte_progress is not None:
+            byte_progress(filename, done, total)
+
+    download_file_parallel(
+        url, dest, connections=conn, headers=headers, progress=_on_bytes
+    )
+    return str(dest)
+
+
+def _ms_file_download(
+    repo_id: str,
+    filename: str,
+    revision: str | None = None,
+    *,
+    byte_progress: ByteProgressFn = None,
+) -> str:
+    try:
+        direct = _direct_download_file(
+            SOURCE_MODELSCOPE, repo_id, filename, revision, byte_progress
+        )
+        if direct:
+            return direct
+    except Exception:  # noqa: BLE001 - fall back to official SDK
+        pass
     from modelscope.hub.file_download import model_file_download
 
     kwargs = {"revision": revision} if revision else {}
@@ -186,6 +583,31 @@ def _ms_file(repo_id: str, filename: str, revision: str | None = None) -> str:
         )
 
 
+def _hf_file_download(
+    repo_id: str,
+    filename: str,
+    revision: str | None = None,
+    *,
+    byte_progress: ByteProgressFn = None,
+) -> str:
+    try:
+        direct = _direct_download_file(
+            SOURCE_HF, repo_id, filename, revision, byte_progress
+        )
+        if direct:
+            return direct
+    except Exception:  # noqa: BLE001 - fall back to official SDK
+        pass
+    from huggingface_hub import hf_hub_download
+
+    kwargs = {"revision": revision} if revision else {}
+    return hf_hub_download(repo_id=repo_id, filename=filename, **kwargs)
+
+
+def _ms_file(repo_id: str, filename: str, revision: str | None = None) -> str:
+    return _ms_file_download(repo_id, filename, revision)
+
+
 def _hf_snapshot(repo_id: str, revision: str | None = None) -> str:
     from huggingface_hub import snapshot_download
 
@@ -194,11 +616,11 @@ def _hf_snapshot(repo_id: str, revision: str | None = None) -> str:
 
 
 def _hf_file(repo_id: str, filename: str, revision: str | None = None) -> str:
-    from huggingface_hub import hf_hub_download
+    return _hf_file_download(repo_id, filename, revision)
 
-    kwargs = {"revision": revision} if revision else {}
-    return hf_hub_download(repo_id=repo_id, filename=filename, **kwargs)
 
+_DEFAULT_MS_FILE = _ms_file
+_DEFAULT_HF_FILE = _hf_file
 
 ProgressFn = Callable[[str], None] | None
 
@@ -210,6 +632,7 @@ def _download_files(
     revision: str | None = None,
     progress: ProgressFn = None,
     retries: int = 3,
+    byte_progress: ByteProgressFn = None,
 ) -> list[str]:
     """Fetch multiple files concurrently with per-file retries.
 
@@ -227,6 +650,14 @@ def _download_files(
                 except Exception:  # noqa: BLE001 - UI callback must not fail downloads
                     pass
             try:
+                if byte_progress is not None and fn is _DEFAULT_MS_FILE:
+                    return _ms_file_download(
+                        repo_id, name, revision, byte_progress=byte_progress
+                    )
+                if byte_progress is not None and fn is _DEFAULT_HF_FILE:
+                    return _hf_file_download(
+                        repo_id, name, revision, byte_progress=byte_progress
+                    )
                 if revision:
                     return fn(repo_id, name, revision)
                 return fn(repo_id, name)
@@ -322,7 +753,8 @@ def resolve_model_dir(
     # should be usable offline even when the ModelScope mirror is reachable.
     for src in order:
         cached = _find_cached_files(
-            src, ms_id if src == SOURCE_MODELSCOPE else hf_id, ["config.json"]
+            src, ms_id if src == SOURCE_MODELSCOPE else hf_id,
+            ["config.json"], revision or None,
         )
         if cached:
             return cached
@@ -355,6 +787,7 @@ def resolve_model_dir_files(
     source: str = SOURCE_AUTO,
     revision: str = "",
     progress: ProgressFn = None,
+    byte_progress: ByteProgressFn = None,
 ) -> str | None:
     """Ensure a specific set of files exists locally and return the snapshot
     directory that contains them.
@@ -373,11 +806,21 @@ def resolve_model_dir_files(
     # Fast path: check every source's local cache before any network access
     # (avoids per-file ModelScope API/SSL checks that cost ~10s per load, and
     # allows an HF-cached snapshot to work offline when MS is reachable).
+    rev_key = revision or None
     for src in order:
         cached = _find_cached_files(
-            src, ms_id if src == SOURCE_MODELSCOPE else hf_id, filenames
+            src, ms_id if src == SOURCE_MODELSCOPE else hf_id, filenames,
+            rev_key,
         )
         if cached:
+            if byte_progress is not None:
+                for name in filenames:
+                    try:
+                        target = Path(cached) / name
+                        size = target.stat().st_size if target.is_file() else 0
+                        byte_progress(name, size, size)
+                    except Exception:  # noqa: BLE001
+                        pass
             return cached
     errors: list[str] = []
     rev = revision or None
@@ -387,13 +830,15 @@ def resolve_model_dir_files(
                 if not has_modelscope():
                     raise HubError("package 'modelscope' not installed (pip install modelscope)")
                 paths = _download_files(
-                    _ms_file, ms_id, filenames, rev, progress
+                    _ms_file, ms_id, filenames, rev, progress,
+                    byte_progress=byte_progress,
                 )
                 _check_downloaded(paths)
                 return _common_parent(paths)
             if has_huggingface_hub():
                 paths = _download_files(
-                    _hf_file, hf_id, filenames, rev, progress
+                    _hf_file, hf_id, filenames, rev, progress,
+                    byte_progress=byte_progress,
                 )
                 _check_downloaded(paths)
                 return _common_parent(paths)

@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -586,6 +587,34 @@ def merge_shards_cmd(
             f"[yellow]Skipped {stats['skipped_stale_fragments']} fragment(s) from a "
             f"different detect.classes ontology; rerun the affected shards with --redo-detect.[/]"
         )
+
+
+@app.command(help="Run reproducible performance benchmarks and regression gate")
+def bench(
+    quick: bool = typer.Option(False, "--quick", help="Use smaller inputs for a faster run."),
+    json_out: str = typer.Option(None, "--json", help="Write machine-readable results JSON."),
+    baseline: str = typer.Option(None, "--baseline", help="Compare against baseline JSON."),
+    update_baseline: bool = typer.Option(
+        False, "--update-baseline", help="Store current results as --baseline.",
+    ),
+    tolerance: float = typer.Option(
+        0.25, "--tolerance", help="Allowed regression fraction vs baseline.",
+    ),
+):
+    """Run reproducible performance micro-benchmarks (CPU/GPU auto-detected)."""
+    from .bench import main as bench_main
+
+    argv: list[str] = []
+    if quick:
+        argv.append("--quick")
+    if json_out:
+        argv.extend(["--json", json_out])
+    if baseline:
+        argv.extend(["--baseline", baseline])
+    if update_baseline:
+        argv.append("--update-baseline")
+    argv.extend(["--tolerance", str(tolerance)])
+    raise typer.Exit(code=bench_main(argv))
 
 
 @app.command(help="Per-task progress (done/failed/pending/ETA), read-only")
@@ -1170,8 +1199,27 @@ def models_download(
         raise typer.Exit(code=2)
 
     with console.status(f"[bold]Downloading {key} (source={source}) ...") as status:
+        last_update: dict[str, float] = {}
+
         def _progress(name: str) -> None:
             status.update(f"[bold]Downloading {key} (source={source})[/]: {name}")
+
+        def _byte_progress(name: str, done: int, total: int) -> None:
+            now = time.monotonic()
+            if total > 0 and done < total and now - last_update.get(name, 0.0) < 0.15:
+                return
+            last_update[name] = now
+            if total > 0:
+                pct = min(100.0, 100.0 * done / total)
+                status.update(
+                    f"[bold]Downloading {key} (source={source})[/]: {name} "
+                    f"{done / 1e6:.1f}/{total / 1e6:.1f} MB ({pct:.0f}%)"
+                )
+            else:
+                status.update(
+                    f"[bold]Downloading {key} (source={source})[/]: {name} "
+                    f"{done / 1e6:.1f} MB"
+                )
 
         if spec.provider in _FILE_BASED_PROVIDERS:
             import importlib
@@ -1180,6 +1228,7 @@ def models_download(
             path = hub.resolve_model_dir_files(
                 spec.hf_id, spec.ms_id, mod.REQUIRED_FILES,
                 source=source, revision=spec.revision, progress=_progress,
+                byte_progress=_byte_progress,
             )
             if path is None:
                 err_console.print(

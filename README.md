@@ -33,17 +33,25 @@ assistlabel models download da3-metric-L   # DA3 米制深度 ~1.3GB（默认深
 > 依赖约束以 `pyproject.toml` 为单一事实源：`depth` / `detect` / `da3` / `ms` / `dev`
 > extras 与 `requirements.txt` 保持同一组分组。也可以按需安装
 > `pip install -e ".[depth,detect,da3]"`（torch 仍需先用上面的 cu128 源安装）。
+> numpy 约束已放宽为 `>=1.26,<3`：numpy 1.26 与 2.x 均支持（全量测试及真实
+> DA3/SAM3 推理已在 numpy 2.4.6 验证；`depth-anything-3` 元数据仍声明 `numpy<2`，
+> 它按上面的 `--no-deps` 方式安装即可正常工作）。
 
 ### 1.1 权重下载
 
 权重默认从 **ModelScope**（国内直连）自动下载，HuggingFace 兜底，无需手动干预。
 缓存位置：`%USERPROFILE%\.cache\modelscope`（可用 `MODELSCOPE_CACHE` 改）。
+文件下载优先走内置直连 Range 下载器：大文件（默认 ≥8MB）最多 4 路并发分块下载并
+支持每块重试（`ASSISTLABEL_DOWNLOAD_CONNECTIONS=1..16` 可调，`0` 关闭直连回退官方
+SDK）；`models download` 显示文件名与已下载字节/MB/百分比进度；任意网络/鉴权/镜像
+异常自动回退官方 SDK 下载。缓存查找优先匹配请求的 revision 快照，缺少部分文件的
+新快照会从同一仓库其他缓存快照硬链接/复制复用完整文件，避免重复下载。
 
 | 命令 | 说明 |
 |---|---|
 | `assistlabel models list` | 浏览所有可用模型（含中文说明） |
 | `assistlabel models info KEY` | 查看单个模型规格 |
-| `assistlabel models download KEY` | 预下载权重 |
+| `assistlabel models download KEY` | 预下载权重（字节进度、单文件多连接 Range 下载） |
 | `assistlabel models check` | 环境体检（含已注册权重缓存状态、默认模型离线可用性与缓存路径） |
 
 已收录模型：
@@ -333,11 +341,12 @@ assistlabel verify -c run.yaml [--repair] [--json] [--deep] [--quick] [--workers
 suspicious）/尺寸一致、COCO 可解析与逐图标注数量、标注结构/几何（category_id
 是否属于当前类别、bbox 是否越界/尺寸非正、segmentation RLE/polygon 形状、
 RLE 尺寸与图像一致/counts 合法、polygon 坐标数值有限、score/area 类型）、
-源图内容是否变更（stale）。`--deep` 额外交叉
-校验 `annotations.jsonl` 与 manifest 的 fragment 一致性；`--quick` 跳过逐条标注结构/几何
-校验以加速大 COCO；`--workers N` 并行读取深度 PNG / 源图哈希（省略或传 `0` 时按 CPU 核数自动）；
-`--json` 输出机器可读结果。`--repair` 把损坏条目
-重置为待处理，随后 `run --resume` 只重做坏图。
+源图内容是否变更（stale）。`--deep` 额外做全量交叉校验：`annotations.jsonl` 与
+manifest 的 fragment 存在性/标注数量一致、journal 与 COCO 逐图标注计数及内容签名
+（忽略 `id`/`image_id`，无序多重集摘要）一致、journal 图像宽高与 COCO 一致，以及
+COCO 图像宽高与源图实际文件头尺寸一致（`--workers N` 并行读取源图头/哈希）；
+`--quick` 跳过逐条标注结构/几何校验以加速大 COCO；`--json` 输出机器可读结果。
+`--repair` 把损坏条目重置为待处理，随后 `run --resume` 只重做坏图。
 
 ### 3.8 models — 模型注册表
 
@@ -349,7 +358,20 @@ assistlabel models verify [KEY] [--hash]                # 校验本地缓存完�
 assistlabel models check                                # 环境体检
 ```
 
-### 3.9 help — 查询命令用法
+### 3.9 bench — 性能回归基准
+
+```
+assistlabel bench [--quick] [--json PATH] [--baseline PATH] [--update-baseline] [--tolerance 0.25]
+# 等价入口：python -m assistlabel.bench ...
+```
+
+运行可重复的微基准（JPEG/深度 PNG 编解码、RLE ROI 编码、viz 预览渲染、
+ROI 掩码裁剪、manifest 全量保存；有 torch 时另含 ROI 掩码插值对照，并校验输出一致）。
+`--baseline PATH` 与同硬件基线比较（默认回归容忍 +25%，超阈值退出码 1），
+`--update-baseline` 将当前结果写入基线（仓库提供 `benchmarks/baseline.json` 示例，
+跨机器/跨 CPU 对比建议重新采样）。CI 的无 GPU 单元测试会跑 `--quick` 冒烟。
+
+### 3.10 help — 查询命令用法
 
 ```
 assistlabel help                  # 顶层命令列表
@@ -462,10 +484,10 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > 后台预加载 detect 模型，隐藏约 1~2s 的模型加载时间。detect 阶段的图像预处理
 > （processor）在后台预取线程中与上一批 GPU 推理重叠执行（双缓冲流水线），
 > mask 后处理按字节预算批量 D2H 传输（4K 按 96MB 临时显存预算动态缩小上采样
-> chunk；裁剪模式所有 ROI（含覆盖全图的大目标）都直接按 ROI 做双线性插值
-> （大于 1024² 时按 1024² 分块），不再生成整张全分辨率 float/bool 掩码；
-> 阈值 0.5 的掩码与全图插值逐像素一致）；A100 22 类 128 图单卡全流程实测
-> 38.9s → 37.9s。
+> chunk；裁剪模式对当前 chunk 的有效 ROI 做批量 `F.interpolate` 后立即裁剪
+> （仍受 96MB chunk 预算约束，不再逐像素 gather；极端 OOM/8K 回退分块 ROI 插值），
+> 阈值 0.5 的掩码与全图插值逐像素一致；A100 22 类 128 图单卡全流程实测
+> 38.9s → 37.9s）。
 > 可选 `ASSISTLABEL_GPU_JPEG=1`：使用 torchvision/nvJPEG 在 GPU 上解码 JPEG
 > （A100 4K JPEG 解码+D2H 约 25ms vs CPU 约 70ms；首张有 CUDA 初始化开销，
 > nvJPEG 与 libjpeg-turbo 像素可能有少量差异，失败自动回退 CPU）。
@@ -483,11 +505,23 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > 计算 mask）；如需进一步启用内核融合，可在 run.yaml 设 `depth.compile: true` /
 > `detect.compile: true`（或 `ASSISTLABEL_COMPILE=1` 全局开关）使用
 > `torch.compile`，可用 `compile_mode` / `ASSISTLABEL_COMPILE_MODE` 指定
-> `reduce-overhead`/`max-autotune` 等模式，编译缓存默认持久化到 `~/.cache/assistlabel/torchinductor`
-> （可用 `TORCHINDUCTOR_CACHE_DIR` 覆盖）；SAM3 视觉编码器与 decoder、DA3 均只对首个完整 batch shape 做
-> 静态编译，约 30~60s；末尾不足一批或提示分块变化自动走 eager，编译失败自动回退
-> eager，避免反复重编译；实测 SAM3 视觉编码 8 图 410ms→280ms，约 -32%）；
-> 浮点融合会使极少数边界检测分数/数量略有差异，默认关闭。
+> `default` / `reduce-overhead` / `max-autotune` 等模式（建议优先 `default`），
+> 编译缓存默认持久化到 `~/.cache/assistlabel/torchinductor`（可用
+> `TORCHINDUCTOR_CACHE_DIR` 覆盖）；SAM3 视觉编码器与 decoder、DA3 内部网络均只对
+> 首个完整 batch shape 做静态编译，末尾不足一批或提示分块变化自动走 eager，编译或
+> 运行期异常自动回退 eager，避免反复重编译。DA3 编译目标是内部 `model` 网络（绕开
+> 上游 API forward 中 `is_bf16_supported()` 触发的 Dynamo graph-break 导致此前
+> compile 静默失效）；SAM3 `reduce-overhead`/`max-autotune` 会在视觉输出后克隆小
+> FPN 张量并禁用 stream overlap，避免 CUDA Graph 输出缓冲被下一次图调用覆盖
+> （此前会触发 overwritten 错误）。A100 80GB 1080p 真实数据实测：
+> DA3 eager 8.28ms/img、峰值 3.65GB → default 5.88ms/img（吞吐 +41%）/2.86GB、
+> reduce-overhead 5.69ms/img/1.39GB；SAM3（8 提示，crop_masks）eager 114.1ms/img、
+> 峰值 11.7GB → default 79.5ms/img（吞吐 +43%）/7.9GB、reduce-overhead
+> 82.0ms/img/5.16GB；首次编译约 10~85s（按 batch shape 编译，缓存命中后重跑约
+> 10~20s；小数据集需权衡编译成本，SAM3 约数百张、DA3 约数千张以上才摊薄）。浮点融合会使极少数
+> 边界检测分数/数量略有差异（实测 DA3 平均相对误差 0.26%、p99 1.8cm；SAM3 匹配框
+> 平均 IoU 0.992、mask 像素差均值 0.047%、131 个中 1 个边界检出变化），因此默认仍
+> 关闭，建议在目标数据上核对后再开启。
 > detect decoder 分组计算与 postprocess/mask D2H 的双 CUDA stream 重叠
 > （实测多提示词场景约快 2~4%，会额外保留一组 decoder 输出显存约 1~2GB；
 > 小提示词数场景收益接近 0）。`detect.stream_overlap` 省略时为空闲显存 ≥20GB
@@ -498,6 +532,22 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > `.cpu()` 约 2GB/s、pinned 约 20GB/s）；DA3 深度推理在无外参场景跳过上游
 > OutputProcessor 对未使用 sky/conf 的转换并用 pinned 传输 depth（B=32 实测省约
 > 15ms/批），pinned 缓冲均在引擎卸载时释放。
+
+> 本机真机基准补充（A100 80GB，`/data/datasets/grand_tour_dataset` 1920×1080 实图，
+> 只读源数据复制到临时目录，未改动原始数据）：
+> - ROI 掩码裁剪（SAM3 8 提示，crop_masks）：v1.30 的 50% 阈值分块 120.8ms/img、
+>   v1.31 全 ROI 分块 124.8ms/img、本版批量插值+裁剪 113.7ms/img，输出逐像素一致
+>   （全 ROI 分块在 1080p/4K 大目标上因逐像素 gather 变慢，已替换为 chunk 批量插值）。
+> - viz 预览（128 图真实 SAM3 标注，单线程）：`--max-side 640` 12.46→3.26s（3.8×），
+>   `--max-side 1280` 12.87→7.18s（1.8×）。
+> - 并行 CPU 半预算（模拟 32 核：old workers 8/16 vs new 4/8）：64 图 depth+detect
+>   19.6s vs 19.7s（无明显回退）；128 核机上自动 worker 受 16 上限影响本来不变。
+> - `manifest.save()`（50k 记录）：序列化移出锁后并发 `mark()` 最大阻塞 186ms→约 50ms，
+>   顺序保存因浅拷贝 228ms→284ms（每阶段一次，换写线程不卡顿）。
+> - depth-only JPEG 降分辨率解码评估：1080p JPEG full 6.28ms → half 3.91ms
+>   （quarter 3.08ms）/张，但 DA3 深度平均相对误差 0.96%（quarter 1.63%，max ~3.3m），
+>   对深度真值影响不够小，默认保持全分辨率解码（不引入开关）。
+> - `numpy 2.4.6`：全量测试通过，真实 DA3/SAM3 流水线已实跑验证（见安装节说明）。
 
 ---
 
@@ -539,7 +589,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 298 passed, 8 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 305 passed, 8 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

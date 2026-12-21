@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import types
+from typing import Any
 
 import numpy as np
 
@@ -138,8 +139,13 @@ class _ShapeBucketCompiledForward:
         shape = self._shape(args, kwargs)
         if not self._disabled:
             if self._compiled is not None and shape == self._compiled_shape:
-                return self._compiled(*args, **kwargs)
-            if self._compiled is None:
+                try:
+                    return self._compiled(*args, **kwargs)
+                except Exception:  # noqa: BLE001 - runtime failure -> eager fallback
+                    self._disabled = True
+                    self._compiled = None
+                    self._compiled_shape = None
+            if not self._disabled and self._compiled is None:
                 try:
                     compiled = self._compile_fn(
                         self._fn, dynamic=False, mode=self._mode
@@ -151,6 +157,45 @@ class _ShapeBucketCompiledForward:
                 except Exception:  # noqa: BLE001 - optional acceleration
                     self._disabled = True
         return self._fn(*args, **kwargs)
+
+
+class _CompiledDa3Forward:
+    """Compile DA3's inner network while keeping upstream autocast outside.
+
+    Compiling ``DepthAnything3.forward`` directly hits a Dynamo graph-break bug
+    on ``torch.cuda.is_bf16_supported()`` inside its Python wrapper (silently
+    falling back eager). Compiling the inner ``self.model`` network and wrapping
+    the call in the same autocast/no_grad context gives a working compile path.
+    """
+
+    def __init__(self, api_model: Any, compile_fn: Any, mode: str = "default"):
+        self._api_model = api_model
+        self._inner = _ShapeBucketCompiledForward(
+            api_model.model, compile_fn, mode=mode
+        )
+
+    def __call__(
+        self,
+        image,
+        extrinsics=None,
+        intrinsics=None,
+        export_feat_layers=None,
+        infer_gs: bool = False,
+        use_ray_pose: bool = False,
+        ref_view_strategy: str = "saddle_balanced",
+    ):
+        import torch
+
+        autocast_dtype = (
+            torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        )
+        layers = export_feat_layers if export_feat_layers is not None else []
+        with torch.no_grad():
+            with torch.autocast(device_type=image.device.type, dtype=autocast_dtype):
+                return self._inner(
+                    image, extrinsics, intrinsics, layers, infer_gs,
+                    use_ray_pose, ref_view_strategy,
+                )
 
 
 class DepthAnything3Engine(BaseEngine):
@@ -217,8 +262,8 @@ class DepthAnything3Engine(BaseEngine):
             configure_compile_cache()
             compiler = getattr(torch, "compile", None)
             if compiler is not None:
-                self._forward = _ShapeBucketCompiledForward(
-                    self._model.forward, compiler,
+                self._forward = _CompiledDa3Forward(
+                    self._model, compiler,
                     mode=compile_mode_setting(self.params),
                 )
 

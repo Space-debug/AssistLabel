@@ -1,0 +1,18 @@
+{
+  "metrics": {
+    "jpeg_decode_ms": 8.217,
+    "depth_png_smooth_encode_ms": 38.755,
+    "depth_png_noisy_encode_ms": 103.706,
+    "rle_roi_ms": 114.499,
+    "viz_preview_ms": 58.149,
+    "roi_mask_full_interp_ms": 0.386,
+    "roi_mask_crop_ms": 0.371,
+    "manifest_save_ms": 43.76
+  },
+  "env": {
+    "python": "3.11.17",
+    "numpy": "2.4.6",
+    "opencv": "5.0.0",
+    "quick": false
+  }
+}
