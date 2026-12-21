@@ -54,3 +54,27 @@ def test_sam3_repeat_vision_only_repeats_encoder_level():
     engine._fast_vision_repeat = False
     out2 = engine._repeat_vision(vision, 5)
     assert [x.n for x in out2.fpn_hidden_states] == [5, 5, 5, 5]
+
+
+def test_sam3_fast_install_falls_back_on_unexpected_model():
+    import types
+
+    from assistlabel.engines.sam3 import Sam3Engine
+
+    engine = Sam3Engine()
+    engine._model = types.SimpleNamespace()
+    engine._torch = None
+    assert engine._install_fast_mask_decoder() is False
+
+
+def test_compile_env_flag(monkeypatch):
+    from assistlabel.engines.sam3 import _compile_enabled
+
+    monkeypatch.delenv("ASSISTLABEL_COMPILE", raising=False)
+    assert _compile_enabled() is False
+    for value in ("1", "true", "yes", "on"):
+        monkeypatch.setenv("ASSISTLABEL_COMPILE", value)
+        assert _compile_enabled() is True
+    for value in ("0", "false", "off", ""):
+        monkeypatch.setenv("ASSISTLABEL_COMPILE", value)
+        assert _compile_enabled() is False

@@ -12,6 +12,7 @@ if the file is present (full HF cache) ``from_pretrained`` is preferred.
 
 from __future__ import annotations
 
+import os
 import types
 from typing import Any
 
@@ -40,6 +41,28 @@ REQUIRED_FILES = [
     "merges.txt",
     "special_tokens_map.json",
 ]
+
+
+def _compile_enabled() -> bool:
+    """Opt-in torch.compile acceleration (``ASSISTLABEL_COMPILE=1``)."""
+    value = os.environ.get("ASSISTLABEL_COMPILE", "").strip().lower()
+    return value not in ("", "0", "false", "no", "off")
+
+
+class _LazyMaskEmbeddings:
+    """Deferred instance-mask logits: compute only for surviving queries.
+
+    The stock mask decoder materializes ``pred_masks`` for all 200 queries
+    (B*Q*H*W), then post-processing keeps just a handful of NMS survivors.
+    Holding the two small factors lets us dot-product only surviving queries.
+    """
+
+    __slots__ = ("mask_embeddings", "instance_embeds")
+
+    def __init__(self, mask_embeddings: Any, instance_embeds: Any):
+        self.mask_embeddings = mask_embeddings
+        self.instance_embeds = instance_embeds
+
 
 class Sam3Engine(BaseEngine):
     name = "sam3"
@@ -110,6 +133,13 @@ class Sam3Engine(BaseEngine):
             local_files_only=self.resolved_dir is not None,
         ).to(self.device).eval()
         self._fast_vision_repeat = self._install_fast_mask_decoder()
+        if _compile_enabled():
+            compiler = getattr(torch, "compile", None)
+            if compiler is not None:
+                try:
+                    self._model = compiler(self._model, dynamic=False, mode="default")
+                except Exception:  # noqa: BLE001 - optional acceleration must not break runs
+                    pass
 
     def _install_fast_mask_decoder(self) -> bool:
         """Replace ``Sam3MaskDecoder._embed_pixels`` with a broadcast version.
@@ -167,7 +197,156 @@ class Sam3Engine(BaseEngine):
             return prev
 
         mask_decoder._embed_pixels = types.MethodType(_embed_pixels, mask_decoder)
+
+        # Defer mask logits until NMS survivors are known. Skip the unused
+        # semantic head as well. Fall back to the stock forward if helper APIs
+        # differ in another transformers version.
+        import sys
+        module = sys.modules.get(type(mask_decoder).__module__)
+        create_bidirectional_mask = getattr(module, "create_bidirectional_mask", None)
+        if create_bidirectional_mask is not None and hasattr(mask_decoder, "prompt_cross_attn"):
+            def _mask_decoder_forward(
+                self, decoder_queries, backbone_features, encoder_hidden_states,
+                prompt_features=None, prompt_mask=None, **kwargs,
+            ):
+                if prompt_features is not None:
+                    residual = encoder_hidden_states
+                    normed = mask_decoder.prompt_cross_attn_norm(encoder_hidden_states)
+                    cross_mask = None
+                    if prompt_mask is not None:
+                        cross_mask = create_bidirectional_mask(
+                            config=mask_decoder.config,
+                            inputs_embeds=normed,
+                            encoder_hidden_states=prompt_features,
+                            attention_mask=prompt_mask,
+                        )
+                    attn_output, _ = mask_decoder.prompt_cross_attn(
+                        query=normed, key=prompt_features, value=prompt_features,
+                        attention_mask=cross_mask, **kwargs,
+                    )
+                    encoder_hidden_states = (
+                        residual + mask_decoder.prompt_cross_attn_dropout(attn_output)
+                    )
+                pixel_embed = mask_decoder._embed_pixels(
+                    backbone_features, encoder_hidden_states
+                )
+                instance_embeds = mask_decoder.instance_projection(pixel_embed)
+                mask_embeddings = mask_decoder.mask_embedder(decoder_queries)
+                return types.SimpleNamespace(
+                    pred_masks=_LazyMaskEmbeddings(mask_embeddings, instance_embeds),
+                    semantic_seg=None,
+                    attentions=None,
+                )
+
+            mask_decoder.forward = types.MethodType(_mask_decoder_forward, mask_decoder)
+
+        # Share layer-0 DETR encoder vision self-attention across repeated
+        # prompt copies of the same image (it does not depend on the prompt).
+        detr_encoder = getattr(model, "detr_encoder", None)
+        if (
+            create_bidirectional_mask is not None
+            and detr_encoder is not None
+            and hasattr(detr_encoder, "_prepare_multilevel_features")
+            and getattr(detr_encoder, "layers", None)
+        ):
+            def _detr_encoder_forward(
+                self, vision_features, text_features, vision_pos_embeds=None,
+                text_mask=None, spatial_sizes=None, **kwargs,
+            ):
+                batch_size = (
+                    vision_features[0].shape[0]
+                    if vision_features[0].dim() == 4
+                    else vision_features[0].shape[1]
+                )
+                if spatial_sizes is not None:
+                    for i, (height, width) in enumerate(spatial_sizes):
+                        vision_features[i] = vision_features[i].reshape(
+                            height, width, batch_size, -1
+                        ).permute(2, 3, 0, 1)
+                        vision_pos_embeds[i] = vision_pos_embeds[i].reshape(
+                            height, width, batch_size, -1
+                        ).permute(2, 3, 0, 1)
+                features_flat, pos_flat, spatial_shapes = (
+                    self._prepare_multilevel_features(vision_features, vision_pos_embeds)
+                )
+                prompt_mask = None
+                if text_mask is not None:
+                    prompt_mask = create_bidirectional_mask(
+                        config=self.config,
+                        inputs_embeds=features_flat,
+                        attention_mask=text_mask,
+                        encoder_hidden_states=text_features,
+                    )
+                repeat = int(getattr(self, "_prompt_repeat", 1) or 1)
+                layers = self.layers
+                layer0 = layers[0]
+                hidden = features_flat
+                share = (
+                    repeat > 1
+                    and hidden.shape[0] % repeat == 0
+                    and getattr(self, "_share_first_self_attn", True)
+                )
+                if share:
+                    # image-major repeated prompt copies: take one representative
+                    reps = hidden[::repeat]
+                    pos_reps = pos_flat[::repeat]
+                    normed = layer0.layer_norm1(reps)
+                    normed_pos = normed + pos_reps
+                    attn, _ = layer0.self_attn(
+                        query=normed_pos, key=normed_pos, value=normed, **kwargs
+                    )
+                    after_self = layer0.dropout(attn) + reps
+                    after_self = after_self.repeat_interleave(repeat, dim=0)
+                else:
+                    normed = layer0.layer_norm1(hidden)
+                    normed_pos = normed + pos_flat
+                    attn, _ = layer0.self_attn(
+                        query=normed_pos, key=normed_pos, value=normed, **kwargs
+                    )
+                    after_self = layer0.dropout(attn) + hidden
+                residual = after_self
+                hidden2 = layer0.layer_norm2(after_self)
+                hidden2, _ = layer0.cross_attn(
+                    query=hidden2, key=text_features, value=text_features,
+                    attention_mask=prompt_mask, **kwargs,
+                )
+                hidden2 = layer0.dropout(hidden2) + residual
+                residual = hidden2
+                hidden2 = layer0.layer_norm3(hidden2)
+                hidden2 = layer0.mlp(hidden2)
+                hidden = layer0.dropout(hidden2) + residual
+                for layer in layers[1:]:
+                    hidden = layer(
+                        hidden,
+                        prompt_feats=text_features,
+                        vision_pos_encoding=pos_flat,
+                        prompt_cross_attn_mask=prompt_mask,
+                        **kwargs,
+                    )
+                return types.SimpleNamespace(
+                    last_hidden_state=hidden,
+                    pos_embeds_flattened=pos_flat,
+                    text_features=text_features,
+                    spatial_shapes=spatial_shapes,
+                    hidden_states=None,
+                    attentions=None,
+                )
+
+            detr_encoder.forward = types.MethodType(_detr_encoder_forward, detr_encoder)
         return True
+
+    def _call_model(
+        self, vision_embeds: Any, text_embeds: Any, attention_mask: Any,
+        prompt_repeat: int,
+    ) -> Any:
+        encoder = getattr(self._model, "detr_encoder", None)
+        if encoder is not None:
+            encoder._prompt_repeat = int(prompt_repeat)
+        return self._model(
+            vision_embeds=vision_embeds,
+            text_embeds=text_embeds,
+            attention_mask=attention_mask,
+        )
 
     def unload(self) -> None:
         self._model = None
@@ -332,10 +511,10 @@ class Sam3Engine(BaseEngine):
                         (n_group,) + (1,) * (text_mask.dim() - 1)
                     )
                     with torch.inference_mode():
-                        outputs = self._model(
-                            vision_embeds=combined_vision,
-                            text_embeds=types.SimpleNamespace(pooler_output=pooled),
-                            attention_mask=mask_rep,
+                        outputs = self._call_model(
+                            combined_vision,
+                            types.SimpleNamespace(pooler_output=pooled),
+                            mask_rep, m_prompt,
                         )
                     target_sizes = [
                         targets[idx] for idx in group for _ in range(m_prompt)
@@ -434,10 +613,9 @@ class Sam3Engine(BaseEngine):
                 for p in chunk
             ]
         with self._torch.inference_mode():
-            outputs = self._model(
-                vision_embeds=self._repeat_vision(vision, len(chunk)),
-                text_embeds=text_embeds,
-                attention_mask=text_mask,
+            outputs = self._call_model(
+                self._repeat_vision(vision, len(chunk)),
+                text_embeds, text_mask, len(chunk),
             )
         return self._postprocess(
             outputs, [target] * len(chunk), conf_thres, max_objects, nms_iou,
@@ -551,11 +729,7 @@ class Sam3Engine(BaseEngine):
     ) -> list[Detection]:
         text_embeds, text_mask = self._text_embedding(prompt)
         with self._torch.inference_mode():
-            outputs = self._model(
-                vision_embeds=vision,
-                text_embeds=text_embeds,
-                attention_mask=text_mask,
-            )
+            outputs = self._call_model(vision, text_embeds, text_mask, 1)
         return self._postprocess(outputs, [target], conf_thres, max_objects, nms_iou)[0]
 
     def _postprocess(
@@ -580,6 +754,9 @@ class Sam3Engine(BaseEngine):
             scores_all = scores_all * outputs.presence_logits.sigmoid()
         boxes_all = outputs.pred_boxes
         masks_all = outputs.pred_masks
+        lazy_masks = masks_all if isinstance(masks_all, _LazyMaskEmbeddings) else None
+        if lazy_masks is not None:
+            masks_all = None
 
         # One batch-wide sync for scores/boxes instead of several per prompt.
         scores_cpu = scores_all.detach().float().cpu().numpy()
@@ -614,11 +791,36 @@ class Sam3Engine(BaseEngine):
                     box=tuple(float(v) for v in box),
                     mask=None,
                 ))
-                if masks_all is not None:
+                if masks_all is not None or lazy_masks is not None:
                     groups.setdefault((h, w), []).append((idx, pos, int(query)))
             results[idx] = dets
 
-        if masks_all is not None and groups:
+        if lazy_masks is not None and groups:
+            for (h, w), entries in groups.items():
+                # Group survivors by batch item so the instance feature map is
+                # read once per (image, prompt) instead of once per survivor.
+                by_batch: dict[int, list[tuple[int, int]]] = {}
+                for idx, pos, query in entries:
+                    by_batch.setdefault(idx, []).append((pos, query))
+                for idx, items in by_batch.items():
+                    device = lazy_masks.mask_embeddings.device
+                    queries = torch.tensor(
+                        [q for _pos, q in items], dtype=torch.long, device=device
+                    )
+                    embeddings = lazy_masks.mask_embeddings[idx, queries]
+                    instance = lazy_masks.instance_embeds[idx]
+                    logits = torch.einsum("mc,chw->mhw", embeddings, instance)
+                    for start in range(0, len(items), MASK_CHUNK):
+                        chunk_items = items[start:start + MASK_CHUNK]
+                        chunk_logits = logits[start:start + MASK_CHUNK].float()
+                        probs = torch.sigmoid(chunk_logits)[:, None]
+                        ups = torch.nn.functional.interpolate(
+                            probs, size=(h, w), mode="bilinear", align_corners=False,
+                        )[:, 0]
+                        masks_np = (ups > 0.5).cpu().numpy()
+                        for (pos, _query), mask in zip(chunk_items, masks_np):
+                            results[idx][pos].mask = mask
+        elif masks_all is not None and groups:
             for (h, w), entries in groups.items():
                 for start in range(0, len(entries), MASK_CHUNK):
                     chunk = entries[start:start + MASK_CHUNK]

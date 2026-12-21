@@ -342,6 +342,10 @@ RLE 计算，单图写盘 CPU 开销约降 8 倍。`detect.conf_thres` 调高可
 > 显式配置的 `prompt_batch` / `image_batch` 始终优先。
 > depth 与 detect 同时启用且显存 ≥20GB 时，depth 阶段会在后台预加载 detect 模型，
 > 隐藏约 1~2s 的模型加载时间。
+> SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
+> 计算 mask）；如需进一步启用内核融合，可设 `ASSISTLABEL_COMPILE=1` 使用
+> `torch.compile`（首次调用会编译约 20~30s，动态 batch shape 可能重编译，且浮点融合
+> 会使极少数边界检测分数/数量略有差异，默认关闭）。
 
 ---
 
