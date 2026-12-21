@@ -237,8 +237,8 @@ assistlabel run -c run.yaml [选项]
 | `--redo-depth` | 清除全部 depth 状态后重跑（分桶/精度策略修复后使用） |
 | `--force` | 跳过磁盘剩余空间预检 |
 | `--wait-lock SEC` | 等待其他进程释放 manifest 锁的最长秒数（默认 0 立即失败） |
-| `--shard-index I --shard-count N` | 多 GPU 分片：按像素数/格式代价估算贪心均衡地处理第 I/N 份图像（各 shard 独立计算一致划分，保持原顺序），写入 `out_dir/shards/shard_I`（完成后用 `merge-shards` 合并） |
-| `--gpus N` | 自动拉起 N 个 GPU shard 子进程并等待，全部成功后自动 `merge-shards`；日志写入 `out_dir/shards/logs/`（使用 `CUDA_VISIBLE_DEVICES` 中前 N 个设备）；自动在子进程间按 N 分摊 CPU 线程预算（`ASSISTLABEL_CPU_SHARDS`），并转发 `--parallel-tasks` |
+| `--gpus N` | v3 动态多 GPU 池：拉起 N 个 GPU worker 共享根目录 `state.sqlite3` 动态任务队列（原子 claim + 心跳租约 + 故障接管），直接写根目录输出、无需 merge；空闲显存足够时运行 image-centric 融合流水线（每图只解码一次，depth/detect 同批处理，`fuse_depth` 直接传内存深度图），否则自动回退为逐阶段动态调度；日志写入 `out_dir/workers/logs/worker_i.log`；`--gpus 1` 即单卡 image-centric 融合流水线；按 N 分摊 CPU 线程预算（`ASSISTLABEL_CPU_SHARDS`） |
+| `--shard-index I --shard-count N` | 手动分片（兼容/大批量离线）：按像素数/格式代价估算贪心均衡处理第 I/N 份图像，写入 `out_dir/shards/shard_I`，完成后用 `merge-shards` 合并；`--gpus` 已不再使用静态分片 |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
 `parallel_tasks: auto`（默认）在 CUDA 显存充足时自动并发（同卡需总显存 ≥24GB
@@ -268,34 +268,46 @@ assistlabel run-batch cfg1.yaml cfg2.yaml [...] [--limit N] [--wait-lock SEC] [-
 已加载权重（省去每个目录 ~15-40s 的加载时间）；选项与 `run` 基本一致。
 小显存机器可加 `--unload-between`，每个配置结束后释放模型（不复用）。
 
-### 3.2.2 多 GPU 分片：run --shard-* + merge-shards
+### 3.2.2 多 GPU：动态调度（v3 `--gpus`）与手动分片
 
 ```bash
-# 一条命令自动拉起 8 个 shard 进程、等待并在全部成功后合并
+# v3 推荐：一条命令拉起 8 个 GPU worker，共享根目录 SQLite 动态队列，无 merge 阶段
 assistlabel run -c run.yaml --gpus 8
+# 单卡也使用 image-centric 融合流水线（每图只解码一次）
+assistlabel run -c run.yaml --gpus 1
 
-# 或者手动分片（各 shard 独立 manifest/锁，互不冲突）
+# 手动分片（兼容/需要固定 shard 输出时）
 for i in $(seq 0 7); do
   CUDA_VISIBLE_DEVICES=$i assistlabel run -c run.yaml \
     --shard-index $i --shard-count 8 &
 done
 wait
-# 合并 manifest / annotations / depth 到根目录，之后 verify/viz/validate/export 照常使用
 assistlabel merge-shards -c run.yaml
-assistlabel verify -c run.yaml
 ```
 
-每个 shard 写到 `<out_dir>/shards/shard_<i>/`，`merge-shards` 幂等合并（depth PNG
-优先硬链接，不额外占空间；detect journal 惰性索引后流式合并，不把全部标注载入内存；
-合并会拒绝仍在运行/持有锁的 shard，默认还会预检合并输出所需空间（不足时拒绝，可加
-`--force` 跳过）；加 `--cleanup`
-可在合并成功后自动删除 `shards/` 目录；`--gpus` 合并后默认保留 shard 元数据并提示，
-可用 `merge-shards --cleanup` 回收空间）。支持断点续跑：中断后对未完成 shard
-用同样的 `--shard-index/--shard-count` 重跑即可；`--limit` 在分片前全局截断。
-手动分片时若多个 shard 共享一台机器，可设 `ASSISTLABEL_CPU_SHARDS=N` 让各进程
-按份分摊解码/写盘线程预算（`--gpus N` 会自动设置）；分片模式下配置里的
-`cuda:N` 会自动归一化为该 shard 可见的 `cuda`（避免 `CUDA_VISIBLE_DEVICES`
-单卡重映射后指向不存在的逻辑设备）。
+**v3 动态池**（`--gpus N`，要求 `storage: sqlite`）：
+- 父进程先做统一预检（扫描/`--limit`/输出冲突/`resume` 参数一致性/磁盘空间），把待处理的
+  `(image, task)` 写入根 `state.sqlite3` 的 `work_items` 表，再拉起 N 个单卡子进程。
+- worker 通过 `BEGIN IMMEDIATE` 原子 claim：`task=None` 一次领取整张图的待办任务
+  （image-centric 融合模式，保持批次大小）；低显存/单任务时按任务阶段领取（phased
+  dynamic fallback），同一队列在 GPU 间动态均衡，慢卡/快卡自动多劳。
+- 每个 worker 定期续租（`ASSISTLABEL_DYNAMIC_LEASE` 默认 300s）；worker 异常退出时父进程
+  立即 `requeue` 它的未完成任务，由存活 worker 接管；进程崩溃后下轮 `--resume` 直接从
+  SQLite 重建未完成任务，不需要处理半成品 shard。
+- 空闲显存满足双模型驻留策略（同卡 ≥24GB 且空闲 ≥16GB；mock/CPU 直接启用）时，worker 使用
+  **image-centric 融合流水线**：同批图像只解码+哈希一次，SAM3 CPU 预处理与 DA3 GPU 推理重叠，
+  depth PNG 异步写盘与 detect GPU 推理重叠；`fuse_depth` 直接使用内存中的深度图（不再回读
+  16-bit PNG）；否则自动回退为逐任务阶段动态调度，每卡一次只驻留一个模型。
+- 输出直接写到根目录（`depth/`、`state.sqlite3`、按需兼容导出），每个 worker 日志在
+  `out_dir/workers/logs/worker_<i>.log`；`--limit`/`--redo-*` 由父进程统一作用于队列。
+- 可用 `ASSISTLABEL_DYNAMIC_BATCH` 调整单次 claim 的图像批大小（默认取
+  depth/detect 自动批大小的较小上限 16）。
+
+**手动分片/`merge-shards`**（兼容模式）：每个 shard 写
+`<out_dir>/shards/shard_<i>/`，`merge-shards` 幂等合并（depth PNG 优先硬链接；detect
+journal 惰性索引后流式合并；拒绝仍在运行/持锁的 shard；默认预检合并空间，可加 `--force`；
+`--cleanup` 删除 `shards/`）。`--shard-*` 下配置里的 `cuda:N` 自动归一化为该 shard 可见的
+`cuda`；手动并行时可设 `ASSISTLABEL_CPU_SHARDS=N` 分摊线程预算。
 
 ### 3.3 status — 查看进度（只读，不执行处理）
 
@@ -417,11 +429,13 @@ assistlabel help models download  # 多级子命令
     `annotations`（每图 COCO fragment，按 `file_name` 唯一；`payload` 使用 zlib level 1 压缩并带
     `encoding` 标记，压缩率不高时保留原始字节，读取兼容旧未压缩行；同时维护
     `n_annotations`/`min_score`/`category_counts`/`score_hist` 轻量统计列）、`phase_stats`、
-    `meta`（schema/类别/stamp）。
+    `work_items`（v3 动态调度队列：`(image_key, task)` 主键、权重、状态、owner、心跳租约/
+    attempts，供多进程原子 claim/requeue）、`meta`（schema/类别/stamp）。
   - 每个 detect 结果与 `detect=done` 状态在同一事务提交；depth 写盘批次通过
     `mark_many` 合并为单事务（legacy manifest 仍逐条 mark）；崩溃后由 SQLite 恢复，
     `--resume` 不再扫描/压缩 JSONL 日志。WAL 配置 `journal_size_limit`、`wal_autocheckpoint`，
-    `save()` 执行 `wal_checkpoint(TRUNCATE)` 回收 WAL。
+    `save()` 执行 `wal_checkpoint(TRUNCATE)` 回收 WAL。多 GPU 动态 worker 各自持连接写入
+    同一 WAL 数据库（`busy_timeout=30s`），不再需要 shard 独立 DB 与合并。
   - 大库扩展性：`records` 迭代按 256 图像分块读取（不再 `fetchall()` 全表），
     `merge_shards` 流式分块合并并直接复制已压缩 payload（无需解压/重压）；
     `verify --deep` 单遍流式遍历 annotations 而非逐图点查；detect payload 的
@@ -663,6 +677,12 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 >   逐位一致（score/box/mask 最大差异 0）；共享 GPU 环境多轮中位延迟约
 >   1230→1105ms（约 -10%，最佳 1096→1073ms），profile 中每批同步阻塞约 0.39s
 >   降至 0；`torch.compile` 路径已验证正常编译运行。
+> - v3 动态调度/image-centric 融合流水线（真实 A100 验证）：4 张 1080p 实图 × 8 提示，
+>   单卡 `--gpus 1` 融合模式与单进程阶段式输出一致（63 个标注的类别/score/bbox/depth 中位数
+>   逐项相同；depth PNG 最大差 ≤26mm，仅浮点批处理微小差异），且每张源图只解码/哈希一次
+>   （阶段式为两次）；`fuse_depth` 直接复用内存深度图。2 卡 `--gpus 2` 共享根
+>   `state.sqlite3` 动态队列实测（4 图）同样产出 63 标注/4 深度图，无 shard 目录与 merge 步骤；
+>   40 图 mock 4-worker 动态并发压力测试通过，`verify`/`verify --deep` 无问题。
 > - depth-only JPEG 降分辨率解码评估：1080p JPEG full 6.28ms → half 3.91ms
 >   （quarter 3.08ms）/张，但 DA3 深度平均相对误差 0.96%（quarter 1.63%，max ~3.3m），
 >   对深度真值影响不够小，默认保持全分辨率解码，可通过 `depth.jpeg_decode_scale`
@@ -686,8 +706,9 @@ assistlabel/
 │   ├── engine.py     # BaseEngine：懒加载 / unload 显存共享；Detection 数据类
 │   ├── ontology.py   # 类别名 <-> SAM3 提示词（兼容层，已合并到 run.yaml）
 │   ├── config.py     # pydantic 运行配置
-│   ├── store.py      # v2 SQLite/WAL 状态+标注存储（迁移/导出兼容 JSON/COCO）
+│   ├── store.py      # v2/v3 SQLite/WAL 状态+标注+work_items 动态队列（迁移/导出兼容 JSON/COCO）
 │   ├── scheduler.py  # v2 统一调度：pending 计划、并行判定、共享预算、取消传播
+│   │                 # v3 动态池 worker/claim/fused pipeline 在 runner.py 中复用阶段组件
 │   └── pipeline.py   # 旧版 manifest.jsonl 断点续跑 + 单图任务执行（兼容保留）
 ├── engines/
 │   ├── depth_anything.py   # DA2（transformers AutoModelForDepthEstimation）
@@ -711,7 +732,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 336 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 346 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

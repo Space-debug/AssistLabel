@@ -1524,9 +1524,17 @@ def test_sam3_overlap_streams_cached_per_device():
 
 
 def test_cli_multi_gpu_forwards_parallel_tasks_and_cpu_budget(tmp_path, monkeypatch):
+    """v3 coordinator pins devices, splits CPU budget, and uses worker mode."""
+    from pathlib import Path
+
     from assistlabel import cli
     import assistlabel.runner as R
+    from assistlabel.core.config import load_run_config
+    from assistlabel.core.pipeline import RunReport
 
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    cv2.imwrite(str(raw / "a.png"), np.zeros((20, 24, 3), np.uint8))
     cfg_path = tmp_path / "run.yaml"
     cfg_path.write_text(yaml.safe_dump({
         "dataset": {"image_dir": "raw", "out_dir": "out"},
@@ -1538,33 +1546,73 @@ def test_cli_multi_gpu_forwards_parallel_tasks_and_cpu_budget(tmp_path, monkeypa
     envs = []
 
     class _Proc:
-        def wait(self):
+        def __init__(self, cmd, env):
+            self.cmd = cmd
+            self.env = env
+            self._polled = False
+
+        def poll(self):
+            if not self._polled:
+                self._polled = True
+                return None
             return 0
 
     class _Log:
+        def __init__(self):
+            self.closed = False
+
         def close(self):
+            self.closed = True
+
+    class _FakeStore:
+        def work_status(self):
+            return {"total": 1, "pending": 1, "claimed": 0, "done": 0}
+
+        def requeue_owner(self, owner):
+            return 0
+
+        def release(self):
             pass
 
     def fake_popen(cmd, **kwargs):
         cmds.append(cmd)
         envs.append(kwargs.get("env", {}))
-        return _Proc()
+        return _Proc(cmd, kwargs.get("env", {}))
+
+    real_open = open
+
+    def fake_open(path, *a, **k):
+        if "workers" in Path(path).parts and str(path).endswith(".log"):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            return _Log()
+        return real_open(path, *a, **k)
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr("builtins.open", lambda *a, **k: _Log())
-    monkeypatch.setattr(R, "merge_shards", lambda cfg, **kw: {
-        "shards": 2, "manifest_images": 0, "detect_images": 0,
-        "depth_pngs": 0, "skipped_stale_fragments": 0, "cleaned": 0,
-    })
+    monkeypatch.setattr("builtins.open", fake_open)
+    monkeypatch.setattr(
+        R, "initialize_dynamic_run",
+        lambda *a, **k: {
+            "store": _FakeStore(), "total_items": 1, "skipped": 0,
+            "pending_by_task": {"depth": [raw / "a.png"]},
+            "redo": set(),
+        },
+    )
+    monkeypatch.setattr(
+        R, "finalize_dynamic_run",
+        lambda *a, **k: RunReport(total=1, processed=1, failed=0),
+    )
     cli._run_multi_gpu(
         cfg_path, cfg, gpus=2, tasks=None, resume=True, limit=None,
         redo_detect=False, redo_depth=False, force=False, wait_lock=0.0,
         parallel_tasks=True,
     )
     assert len(cmds) == 2
-    assert all("--parallel-tasks" in cmd for cmd in cmds)
+    assert all("--worker-id" in cmd for cmd in cmds)
+    assert all("--shard-count" not in cmd for cmd in cmds)
     assert all(env.get("ASSISTLABEL_CPU_SHARDS") == "2" for env in envs)
+    assert envs[0].get("CUDA_VISIBLE_DEVICES") == "0"
+    assert envs[1].get("CUDA_VISIBLE_DEVICES") == "1"
 
 
 def test_cpu_shards_divides_auto_worker_budget(tmp_path, monkeypatch):

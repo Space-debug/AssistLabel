@@ -59,7 +59,8 @@ dataset:
 # storage: sqlite             # v2 default WAL state.sqlite3 (sole store; exports on demand); or jsonl (v1)
 # compat_exports: false       # true = also write manifest.jsonl/annotations.jsonl/annotations.json after run
 tasks: [depth, detect]          # any of: depth / detect
-# parallel_tasks: auto         # depth/detect concurrency; auto = when CUDA has enough free VRAM
+# parallel_tasks: auto         # 单进程 depth/detect 并发；auto = CUDA 空闲显存充足时开启
+#                              # 多卡动态池用 CLI --gpus N（自动选择 image-centric 融合/阶段回退）
 # png_backend: auto            # PNG backend: auto (imagecodecs if installed, else opencv) / opencv / imagecodecs
 
 download:
@@ -225,7 +226,7 @@ def _select_gpu_devices(count: int) -> list[str]:
 
 
 def _prefetch_weights(cfg: "RunConfig", task_list: list[str]) -> None:
-    """Resolve/download model weights once in the parent before GPU shards.
+    """Resolve/download model weights once in the parent before dynamic GPU workers.
 
     Without this, N shard subprocesses race to download the same large repo on
     a cold cache (duplicate API calls / lock contention). Failures are only
@@ -264,7 +265,7 @@ def _prefetch_weights(cfg: "RunConfig", task_list: list[str]) -> None:
                     spec.hf_id, spec.ms_id,
                     source=cfg.download.source, revision=spec.revision,
                 )
-        except Exception as exc:  # noqa: BLE001 - shards will surface the error
+        except Exception as exc:  # noqa: BLE001 - workers will surface the error
             console.print(
                 f"[yellow]Weight prefetch skipped for {model_key}: {exc}[/]"
             )
@@ -276,112 +277,198 @@ def _run_multi_gpu(
     redo_depth: bool, force: bool, wait_lock: float,
     parallel_tasks: bool = False,
 ) -> None:
+    """v3 dynamic multi-GPU pool: shared SQLite queue, no shard merge.
+
+    All GPU workers open the root ``state.sqlite3`` and atomically claim
+    pending ``(image, task)`` rows with leases. Each worker runs the
+    image-centric fused pipeline when both engines fit in VRAM, otherwise a
+    phased dynamic fallback. Outputs are written directly to the root out_dir.
+    """
+    from .runner import (
+        finalize_dynamic_run, initialize_dynamic_run,
+    )
+
     devices = _select_gpu_devices(gpus)
-    task_list = [t.strip() for t in tasks.split(",") if t.strip()] if tasks else list(cfg.tasks)
+    task_list = _parse_task_list(tasks, cfg.tasks)
     _prefetch_weights(cfg, task_list)
     root_out = Path(cfg.dataset.out_dir)
-    logs_dir = root_out / "shards" / "logs"
+    logs_dir = root_out / "workers" / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
+    redo: list[str] = []
+    if redo_detect:
+        redo.append("detect")
+    if redo_depth:
+        redo.append("depth")
+    started = time.perf_counter()
+    try:
+        info = initialize_dynamic_run(
+            cfg, task_list, resume=resume, limit=limit,
+            redo_tasks=redo, force=force, lock_timeout=wait_lock,
+        )
+    except ManifestLockedError as exc:
+        err_console.print(str(exc))
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:  # noqa: BLE001
+        err_console.print(f"Pipeline error: {exc}")
+        raise typer.Exit(code=1) from exc
+    store = info["store"]
+    total_items = int(info["total_items"])
+    skipped = int(info["skipped"])
+    if total_items == 0:
+        report = finalize_dynamic_run(
+            cfg, store, tasks=task_list, total_items=0, skipped=skipped,
+            elapsed=time.perf_counter() - started, redo_tasks=redo,
+        )
+        _report(report)
+        return
+
     cmd_base = [
         sys.executable, "-m", "assistlabel", "run",
-        "-c", str(config.resolve()), "--shard-count", str(gpus),
+        "-c", str(config.resolve()), "--tasks", ",".join(task_list),
     ]
-    if tasks:
-        cmd_base += ["--tasks", tasks]
-    if parallel_tasks is True:
-        cmd_base.append("--parallel-tasks")
-    if not resume:
-        cmd_base.append("--no-resume")
-    if limit is not None:
-        cmd_base += ["--limit", str(limit)]
-    if redo_detect:
-        cmd_base.append("--redo-detect")
-    if redo_depth:
-        cmd_base.append("--redo-depth")
-    if force:
-        cmd_base.append("--force")
-    if wait_lock:
-        cmd_base += ["--wait-lock", str(wait_lock)]
-
     console.print(
-        f"Launching [cyan]{gpus}[/] GPU workers "
-        f"(devices: {', '.join(devices)}) -> {root_out / 'shards'}"
+        f"Launching [cyan]{gpus}[/] dynamic GPU workers "
+        f"(devices: {', '.join(devices)}) -> {root_out}\n"
+        f"[dim]shared store: {store_path(root_out)} | "
+        f"pending work items: {total_items}[/]"
     )
-    procs: list[tuple[int, subprocess.Popen, Path, object]] = []
+    procs: list[dict] = []
+    for i, dev in enumerate(devices):
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = dev
+        env.setdefault("ASSISTLABEL_CPU_SHARDS", str(gpus))
+        log_path = logs_dir / f"worker_{i}.log"
+        log_fh = open(log_path, "w", encoding="utf-8")
+        worker_id = f"worker-{i}"
+        cmd = [*cmd_base, "--worker-id", worker_id]
+        proc = subprocess.Popen(
+            cmd, stdout=log_fh, stderr=subprocess.STDOUT,
+            cwd=str(Path.cwd()), env=env,
+        )
+        procs.append({
+            "index": i, "proc": proc, "log": log_fh,
+            "log_path": log_path, "worker_id": worker_id,
+            "done": False, "rc": None, "requeued": 0,
+        })
+
+    worker_failed: list[dict] = []
+    from rich.progress import (
+        BarColumn, MofNCompleteColumn, Progress, TextColumn,
+        TimeElapsedColumn,
+    )
+    columns = (
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(), MofNCompleteColumn(), TimeElapsedColumn(),
+    )
     try:
-        for i, dev in enumerate(devices):
-            env = os.environ.copy()
-            env["CUDA_VISIBLE_DEVICES"] = dev
-            # Divide the host CPU worker budget across shard processes instead
-            # of each shard spawning its own full-core pool.
-            env.setdefault("ASSISTLABEL_CPU_SHARDS", str(gpus))
-            log_path = logs_dir / f"shard_{i}.log"
-            log_fh = open(log_path, "w", encoding="utf-8")
-            cmd = [*cmd_base, "--shard-index", str(i)]
-            proc = subprocess.Popen(
-                cmd, stdout=log_fh, stderr=subprocess.STDOUT,
-                cwd=str(Path.cwd()), env=env,
-            )
-            procs.append((i, proc, log_path, log_fh))
-        rcs: list[tuple[int, int, Path]] = []
-        for i, proc, log_path, log_fh in procs:
-            rc = proc.wait()
-            log_fh.close()
-            rcs.append((i, rc, log_path))
+        with Progress(*columns, console=console) as progress:
+            pid = progress.add_task(f"dynamic ×{gpus}", total=total_items)
+            while True:
+                alive = False
+                for rec in procs:
+                    if rec["done"]:
+                        continue
+                    rc = rec["proc"].poll()
+                    if rc is None:
+                        alive = True
+                        continue
+                    rec["done"] = True
+                    rec["rc"] = int(rc)
+                    try:
+                        rec["log"].close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if rc != 0:
+                        try:
+                            rec["requeued"] = int(
+                                store.requeue_owner(rec["worker_id"])
+                            )
+                        except Exception:  # noqa: BLE001
+                            rec["requeued"] = 0
+                        worker_failed.append(rec)
+                try:
+                    st = store.work_status()
+                except Exception:  # noqa: BLE001
+                    st = {"done": 0, "pending": 0, "claimed": 0}
+                completed = int(st.get("done", 0))
+                progress.update(
+                    pid,
+                    completed=min(completed, total_items),
+                    description=(
+                        f"dynamic ×{gpus} pending={st.get('pending', 0)} "
+                        f"running={st.get('claimed', 0)}"
+                    ),
+                )
+                if not alive:
+                    break
+                time.sleep(0.15)
     except KeyboardInterrupt:
-        for _i, proc, _lp, log_fh in procs:
+        for rec in procs:
+            proc = rec["proc"]
             if proc.poll() is None:
                 proc.terminate()
-        for _i, proc, _lp, log_fh in procs:
+        for rec in procs:
+            proc = rec["proc"]
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=10)
+                except Exception:  # noqa: BLE001
+                    proc.kill()
             try:
-                proc.wait(timeout=10)
+                if not rec["log"].closed:
+                    rec["log"].close()
             except Exception:  # noqa: BLE001
-                proc.kill()
-            if not log_fh.closed:
-                log_fh.close()
+                pass
+            try:
+                store.requeue_owner(rec["worker_id"])
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            store.save()
+            store.release()
+        except Exception:  # noqa: BLE001
+            pass
         err_console.print(
-            "Interrupted - GPU workers stopped; manifests saved for --resume."
+            "Interrupted - GPU workers stopped; state saved, rerun with --resume."
         )
         raise typer.Exit(code=130) from None
 
-    failed = [(i, rc, lp) for i, rc, lp in rcs if rc != 0]
-    if failed:
-        for i, rc, lp in failed:
-            err_console.print(f"Shard {i} failed (exit {rc}); see {lp}")
+    for rec in procs:
+        try:
+            if not rec["log"].closed:
+                rec["log"].close()
+        except Exception:  # noqa: BLE001
+            pass
+    if worker_failed:
+        for rec in worker_failed:
+            console.print(
+                f"[yellow]Worker {rec['index']} exited ({rec['rc']}); "
+                f"requeued {rec['requeued']} item(s). Log: {rec['log_path']}[/]"
+            )
+    try:
+        report = finalize_dynamic_run(
+            cfg, store, tasks=task_list, total_items=total_items,
+            skipped=skipped, elapsed=time.perf_counter() - started,
+            redo_tasks=redo,
+        )
+    except Exception as exc:  # noqa: BLE001
+        err_console.print(f"Finalize failed: {exc}")
+        raise typer.Exit(code=1) from exc
+    if worker_failed and report.failed:
+        for rec in worker_failed:
+            err_console.print(f"Worker {rec['index']} log tail ({rec['log_path']}):")
             try:
-                tail = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+                tail = rec["log_path"].read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()[-20:]
                 for line in tail:
                     err_console.print(f"  {line}")
             except OSError:
                 pass
-        err_console.print(
-            "Fix the failure or rerun the failed shard(s), then run "
-            f"'assistlabel merge-shards -c {config}'."
-        )
+    console.print(f"Worker logs: {logs_dir}")
+    _report(report)
+    if report.failed:
         raise typer.Exit(code=1)
-
-    from .runner import merge_shards
-
-    try:
-        stats = merge_shards(cfg, lock_timeout=wait_lock, force=force)
-    except Exception as exc:  # noqa: BLE001
-        err_console.print(f"Merge failed: {exc}")
-        raise typer.Exit(code=1) from exc
-    console.print(
-        f"Merged [cyan]{stats['shards']}[/] shard(s) -> {root_out}\n"
-        f"  manifest records: {stats['manifest_images']} | detect images: "
-        f"{stats['detect_images']} | depth PNGs: {stats['depth_pngs']}"
-    )
-    if stats["skipped_stale_fragments"]:
-        console.print(
-            f"[yellow]Skipped {stats['skipped_stale_fragments']} fragment(s) from a "
-            "different detect.classes ontology.[/]"
-        )
-    console.print(f"Shard logs: {logs_dir}")
-    console.print(
-        f"[dim]Shard metadata kept under {root_out / 'shards'}; "
-        "run 'assistlabel merge-shards -c ... --cleanup' to reclaim it.[/]"
-    )
 
 
 @app.command(help="Batch labeling pipeline: resumable, crash-safe; depth+detect in sequence")
@@ -411,13 +498,19 @@ def run(
     ),
     gpus: int = typer.Option(
         0, "--gpus",
-        help="Launch N GPU shard workers automatically and merge shards when all finish.",
+        help="Launch N dynamic GPU workers sharing the root SQLite store "
+        "(1 = single-GPU image-centric fused pipeline; automatic failover/requeue).",
+    ),
+    worker_id: str = typer.Option(
+        None, "--worker-id", hidden=True,
+        help="Internal: run as one dynamic GPU worker.",
     ),
 ):
     """Run the batch labeling pipeline (resumable, crash-safe)."""
     from .runner import run_pipeline
 
-    console.clear()  # 上次中断残留的进度条帧会让新运行看起来“提前出条”，启动即清屏
+    if worker_id is None:
+        console.clear()  # 上次中断残留的进度条帧会让新运行看起来“提前出条”，启动即清屏
     if shard_count < 1 or not (0 <= shard_index < shard_count):
         err_console.print(
             f"Invalid shard {shard_index}/{shard_count}: need shard_count >= 1 "
@@ -427,14 +520,31 @@ def run(
     if gpus < 0:
         err_console.print(f"--gpus must be >= 1, got {gpus}")
         raise typer.Exit(code=2)
-    if gpus > 1 and (shard_count != 1 or shard_index != 0):
+    if gpus >= 1 and (shard_count != 1 or shard_index != 0):
         err_console.print("--gpus cannot be combined with --shard-index/--shard-count.")
         raise typer.Exit(code=2)
     cfg = _load_cfg(config)
     task_list = _parse_task_list(tasks, cfg.tasks)
+    if worker_id is not None:
+        from .runner import run_dynamic_worker
+
+        try:
+            summary = run_dynamic_worker(cfg, task_list, worker_id)
+        except KeyboardInterrupt:
+            raise typer.Exit(code=130) from None
+        except Exception:  # noqa: BLE001 - full traceback goes to worker log
+            import traceback
+
+            traceback.print_exc()
+            raise typer.Exit(code=1) from None
+        console.print(
+            f"worker {worker_id}: processed={summary.get('processed', 0)} "
+            f"failed={summary.get('failed', 0)}"
+        )
+        return
     if parallel_tasks:
         cfg.parallel_tasks = True
-    if gpus > 1:
+    if gpus >= 1:
         _run_multi_gpu(
             config, cfg, gpus=gpus, tasks=tasks, resume=resume, limit=limit,
             redo_detect=redo_detect, redo_depth=redo_depth,

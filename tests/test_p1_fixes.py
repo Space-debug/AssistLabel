@@ -1518,7 +1518,7 @@ def test_qa_manifest_errors_use_last_record_per_image(tmp_path):
     assert collect_stats(out)["errors"] == []
 
 
-def test_cli_run_gpus_launches_shards_and_merges(tmp_path):
+def test_cli_run_gpus_dynamic_workers_share_root_store(tmp_path):
     cfg, cfg_path = _viz_project(tmp_path)
     res = CliRunner().invoke(app, [
         "run", "-c", str(cfg_path), "--gpus", "2", "--no-resume",
@@ -1528,8 +1528,11 @@ def test_cli_run_gpus_launches_shards_and_merges(tmp_path):
     coco = json.loads((out / "annotations.json").read_text(encoding="utf-8"))
     assert len(coco["images"]) == 2 and len(coco["annotations"]) == 2
     assert len(list((out / "depth").glob("*.png"))) == 2
-    assert (out / "shards" / "logs" / "shard_0.log").exists()
-    assert (out / "shards" / "logs" / "shard_1.log").exists()
+    assert (out / "state.sqlite3").is_file()
+    # v3 dynamic pool writes directly to the root out_dir (no shard merge).
+    assert not (out / "shards").exists()
+    assert (out / "workers" / "logs" / "worker_0.log").exists()
+    assert (out / "workers" / "logs" / "worker_1.log").exists()
 
 
 def test_cli_run_gpus_conflicts_with_manual_shards(tmp_path):
