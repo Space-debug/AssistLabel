@@ -252,6 +252,164 @@ class _LazyMaskEmbeddings:
         self.instance_embeds = instance_embeds
 
 
+def _install_fast_cross_mask(torch: Any, module: Any) -> Any:
+    """Install a sync-free ``create_bidirectional_mask`` fast path on SAM3.
+
+    The transformers helper calls ``padding_mask.all()`` on the GPU just to
+    decide whether it can return ``None`` for an unpadded bidirectional mask.
+    That host-visible check synchronizes CUDA on every DETR encoder, decoder
+    and mask-decoder call. For 2D SDPA padding masks the resulting 4D mask is
+    simply the key mask broadcast across queries, so build that view directly
+    without any device-to-host read. All other configurations fall back to the
+    original function unchanged.
+    """
+    orig = getattr(module, "create_bidirectional_mask", None)
+    if orig is None or getattr(orig, "_assistlabel_fast_cross_mask", False):
+        return orig
+
+    def _fast_create_bidirectional_mask(
+        config, inputs_embeds, attention_mask,
+        encoder_hidden_states=None, past_key_values=None,
+        or_mask_function=None, and_mask_function=None, **kwargs,
+    ):
+        if (
+            attention_mask is not None
+            and isinstance(attention_mask, torch.Tensor)
+            and attention_mask.ndim == 2
+            and past_key_values is None
+            and or_mask_function is None
+            and and_mask_function is None
+            and not kwargs
+            and getattr(config, "_attn_implementation", None) == "sdpa"
+        ):
+            batch_size = (
+                encoder_hidden_states.shape[0]
+                if encoder_hidden_states is not None
+                else inputs_embeds.shape[0]
+            )
+            q_length = int(inputs_embeds.shape[1])
+            if attention_mask.shape[0] == batch_size and (
+                encoder_hidden_states is None
+                or attention_mask.shape[-1] == encoder_hidden_states.shape[1]
+            ):
+                # On CPU the original helper's ``.all()`` check is free; keep
+                # its exact ``None`` result for fully valid masks. On CUDA
+                # masks carry tokenizer padding, and the expanded all-True
+                # mask (if ever passed) is numerically equivalent.
+                if (
+                    attention_mask.device.type == "cpu"
+                    and bool(attention_mask.all())
+                ):
+                    return orig(
+                        config, inputs_embeds, attention_mask,
+                        encoder_hidden_states=encoder_hidden_states,
+                        past_key_values=past_key_values,
+                        or_mask_function=or_mask_function,
+                        and_mask_function=and_mask_function, **kwargs,
+                    )
+                mask = attention_mask.to(
+                    device=inputs_embeds.device, dtype=torch.bool
+                )
+                return mask[:, None, None, :].expand(
+                    batch_size, 1, q_length, mask.shape[-1]
+                )
+        return orig(
+            config, inputs_embeds, attention_mask,
+            encoder_hidden_states=encoder_hidden_states,
+            past_key_values=past_key_values,
+            or_mask_function=or_mask_function,
+            and_mask_function=and_mask_function, **kwargs,
+        )
+
+    _fast_create_bidirectional_mask._assistlabel_fast_cross_mask = True
+    module.create_bidirectional_mask = _fast_create_bidirectional_mask
+    return _fast_create_bidirectional_mask
+
+
+def _flatten_detr_features(
+    torch: Any, encoder: Any, vision_features: list, vision_pos_embeds: list,
+) -> tuple[Any, Any, Any]:
+    """Flatten multi-level vision features and cache ``spatial_shapes``.
+
+    ``Sam3DetrEncoder._prepare_multilevel_features`` builds the tiny
+    ``spatial_shapes`` tensor with ``torch.tensor(..., device='cuda')`` on
+    every forward; that pageable H2D copy synchronizes the stream and stalls
+    the decode pipeline. Shapes are constant for a given input size, so cache
+    the device tensor on the encoder instance. With a single level the
+    upstream ``torch.cat([x])`` copy is skipped as well.
+    """
+    feat_parts = []
+    pos_parts = []
+    shape_key = []
+    for feat, pos_embed in zip(vision_features, vision_pos_embeds):
+        feat_parts.append(feat.flatten(2).transpose(1, 2))
+        pos_parts.append(pos_embed.flatten(2).transpose(1, 2))
+        shape_key.append((int(feat.shape[-2]), int(feat.shape[-1])))
+    features_flat = (
+        feat_parts[0] if len(feat_parts) == 1
+        else torch.cat(feat_parts, dim=1)
+    )
+    pos_flat = (
+        pos_parts[0] if len(pos_parts) == 1
+        else torch.cat(pos_parts, dim=1)
+    )
+    cache = encoder.__dict__.setdefault("_assistlabel_spatial_shapes", {})
+    cache_key = (tuple(shape_key), str(features_flat.device))
+    spatial_shapes = cache.get(cache_key)
+    if spatial_shapes is None:
+        spatial_shapes = torch.tensor(
+            shape_key, dtype=torch.long, device=features_flat.device
+        )
+        cache[cache_key] = spatial_shapes
+    return features_flat, pos_flat, spatial_shapes
+
+
+def _install_cached_coords(torch: Any, detr_decoder: Any) -> bool:
+    """Cache ``Sam3DetrDecoder._get_coords`` across layers/groups.
+
+    The stock lru_cache is keyed by the 0-d tensor views passed in; every
+    decoder forward indexes fresh views out of ``spatial_shapes`` so the
+    cache misses on all 6 layers and re-creates arange/division tensors on
+    the GPU each time. Key by data_ptr instead: coordinates are constant for
+    a spatial shape and are reused across layers and decode groups.
+    """
+    if (
+        detr_decoder is None
+        or not hasattr(detr_decoder, "_get_coords")
+        or not hasattr(detr_decoder, "_get_rpb_matrix")
+        or getattr(detr_decoder, "_assistlabel_coords_cached", False)
+    ):
+        return False
+    orig = detr_decoder._get_coords
+
+    def _cached_get_coords(self, height, width, dtype, device):
+        try:
+            key = (
+                int(height.data_ptr()), int(width.data_ptr()),
+                dtype, str(device),
+            )
+        except Exception:  # noqa: BLE001 - ints or unusual callers
+            return orig(height, width, dtype, device)
+        cache = self.__dict__.setdefault("_assistlabel_coords_cache", {})
+        coords = cache.get(key)
+        if coords is None:
+            coords_h = (
+                torch.arange(0, height, device=device, dtype=dtype) / height
+            )
+            coords_w = (
+                torch.arange(0, width, device=device, dtype=dtype) / width
+            )
+            coords = (coords_h, coords_w)
+            cache[key] = coords
+        return coords
+
+    detr_decoder._get_coords = types.MethodType(
+        _cached_get_coords, detr_decoder
+    )
+    detr_decoder._assistlabel_coords_cached = True
+    return True
+
+
 class Sam3Engine(BaseEngine):
     name = "sam3"
 
@@ -428,7 +586,8 @@ class Sam3Engine(BaseEngine):
         # differ in another transformers version.
         import sys
         module = sys.modules.get(type(mask_decoder).__module__)
-        create_bidirectional_mask = getattr(module, "create_bidirectional_mask", None)
+        create_bidirectional_mask = _install_fast_cross_mask(torch, module)
+
         if create_bidirectional_mask is not None and hasattr(mask_decoder, "prompt_cross_attn"):
             def _mask_decoder_forward(
                 self, decoder_queries, backbone_features, encoder_hidden_states,
@@ -492,7 +651,9 @@ class Sam3Engine(BaseEngine):
                             height, width, batch_size, -1
                         ).permute(2, 3, 0, 1)
                 features_flat, pos_flat, spatial_shapes = (
-                    self._prepare_multilevel_features(vision_features, vision_pos_embeds)
+                    _flatten_detr_features(
+                        torch, self, vision_features, vision_pos_embeds
+                    )
                 )
                 prompt_mask = None
                 if text_mask is not None:
@@ -558,6 +719,8 @@ class Sam3Engine(BaseEngine):
                 )
 
             detr_encoder.forward = types.MethodType(_detr_encoder_forward, detr_encoder)
+
+        _install_cached_coords(torch, getattr(model, "detr_decoder", None))
         return True
 
     def _call_model(

@@ -652,9 +652,21 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 >   需要时 `assistlabel export --format coco` 生成。
 > - `manifest.save()`（50k 记录）：序列化移出锁后并发 `mark()` 最大阻塞 186ms→约 50ms，
 >   顺序保存因浅拷贝 228ms→284ms（每阶段一次，换写线程不卡顿）。
+> - SAM3 隐式 CUDA 同步消除（v2.5）：transformers `create_bidirectional_mask`
+>   在 2D padding mask 上执行 `padding_mask.all()` 判断能否跳过掩码，每次调用都会
+>   强制同步（DETR encoder / decoder / mask decoder 每批各 4 次，共 12 次）；现改为
+>   直接构造等价的广播 4D key mask 视图（非 SDPA/4D mask 等自动回退原函数）。
+>   DETR encoder 原来的 `torch.tensor(spatial_shapes, device="cuda")` 是 pageable
+>   H2D 同步复制（每批 4 次），改为按 shape 缓存设备张量；DETR decoder 的
+>   `_get_coords` lru_cache 因每次索引生成新的 0-d view 永远 miss（每批 24 次重算），
+>   改为按 data_ptr 缓存坐标。8 张 1080p 真实图片 × 8 提示 A/B：输出 131 个检测
+>   逐位一致（score/box/mask 最大差异 0）；共享 GPU 环境多轮中位延迟约
+>   1230→1105ms（约 -10%，最佳 1096→1073ms），profile 中每批同步阻塞约 0.39s
+>   降至 0；`torch.compile` 路径已验证正常编译运行。
 > - depth-only JPEG 降分辨率解码评估：1080p JPEG full 6.28ms → half 3.91ms
 >   （quarter 3.08ms）/张，但 DA3 深度平均相对误差 0.96%（quarter 1.63%，max ~3.3m），
->   对深度真值影响不够小，默认保持全分辨率解码（不引入开关）。
+>   对深度真值影响不够小，默认保持全分辨率解码，可通过 `depth.jpeg_decode_scale`
+>   显式选用（见上方说明）。
 > - `numpy 2.4.6`：全量测试通过，真实 DA3/SAM3 流水线已实跑验证（见安装节说明）。
 
 ---
@@ -699,7 +711,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 333 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 336 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
