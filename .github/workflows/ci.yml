@@ -29,4 +29,16 @@ jobs:
         run: python -m compileall -q assistlabel
 
       - name: Test
-        run: python -m pytest tests/ -q
+        run: |
+          set +e
+          python -m pytest tests/ -q --tb=short > pytest.log 2>&1
+          rc=$?
+          cat pytest.log
+          if [ $rc -ne 0 ]; then
+            grep -E "^(FAILED|ERROR)" pytest.log | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            summary=$(tail -n 25 pytest.log | tr '\n' ' ' | cut -c1-3000)
+            echo "::error::${summary}"
+          fi
+          exit $rc
