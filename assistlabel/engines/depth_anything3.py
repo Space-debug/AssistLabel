@@ -17,6 +17,8 @@ resolved ModelScope-first like every other engine.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from ..core.engine import BaseEngine, DepthResult, EngineError
@@ -36,6 +38,70 @@ PROCESS_RES = 504
 PATCH_SIZE = 14
 
 
+def _compile_enabled() -> bool:
+    """Opt-in torch.compile acceleration (``ASSISTLABEL_COMPILE=1``)."""
+    value = os.environ.get("ASSISTLABEL_COMPILE", "").strip().lower()
+    return value not in ("", "0", "false", "no", "off")
+
+
+class _ShapeBucketCompiledForward:
+    """Compile only the first-seen DA3 forward batch shape (opt-in).
+
+    Mirrors ``sam3._ShapeBucketCompiledModel``: compiling only the dominant
+    full-batch shape avoids 20-30s recompiles on partial tail batches while
+    keeping the speedup for almost all work; any failure stays eager.
+    """
+
+    def __init__(self, fn, compile_fn):
+        self._fn = fn
+        self._compile_fn = compile_fn
+        self._compiled = None
+        self._compiled_shape = None
+        self._disabled = False
+
+    @staticmethod
+    def _shape(args, kwargs):
+        parts = []
+        for value in args:
+            if hasattr(value, "shape"):
+                parts.append(tuple(value.shape))
+            elif isinstance(value, (list, tuple)):
+                parts.append(tuple(
+                    tuple(x.shape) if hasattr(x, "shape") else x for x in value
+                ))
+            elif isinstance(value, (bool, int, float, str, type(None))):
+                parts.append(value)
+            else:
+                parts.append(repr(value))
+        for key in sorted(kwargs):
+            value = kwargs[key]
+            if hasattr(value, "shape"):
+                parts.append((key, tuple(value.shape)))
+            elif isinstance(value, (bool, int, float, str, type(None))):
+                parts.append((key, value))
+            else:
+                parts.append((key, repr(value)))
+        return tuple(parts)
+
+    def __call__(self, *args, **kwargs):
+        shape = self._shape(args, kwargs)
+        if not self._disabled:
+            if self._compiled is not None and shape == self._compiled_shape:
+                return self._compiled(*args, **kwargs)
+            if self._compiled is None:
+                try:
+                    compiled = self._compile_fn(
+                        self._fn, dynamic=False, mode="default"
+                    )
+                    result = compiled(*args, **kwargs)
+                    self._compiled = compiled
+                    self._compiled_shape = shape
+                    return result
+                except Exception:  # noqa: BLE001 - optional acceleration
+                    self._disabled = True
+        return self._fn(*args, **kwargs)
+
+
 class DepthAnything3Engine(BaseEngine):
     name = "depth_anything3"
 
@@ -45,6 +111,7 @@ class DepthAnything3Engine(BaseEngine):
         self.device = "cpu"
         self.resolved_dir: str | None = None
         self._model = None
+        self._forward = None
         self._torch = None
 
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
@@ -81,6 +148,13 @@ class DepthAnything3Engine(BaseEngine):
         self._model = self._model.to(self.device)
         self._model.eval()
         self._use_inline_preprocess()
+        self._forward = self._model.forward
+        if _compile_enabled():
+            compiler = getattr(torch, "compile", None)
+            if compiler is not None:
+                self._forward = _ShapeBucketCompiledForward(
+                    self._model.forward, compiler
+                )
 
     def _use_inline_preprocess(self) -> None:
         """Preprocess batches inline instead of DA3's per-batch thread pool,
@@ -230,7 +304,8 @@ class DepthAnything3Engine(BaseEngine):
             ex_t_norm = model._normalize_extrinsics(
                 ex_t.clone() if ex_t is not None else None
             )
-            raw = model.forward(
+            forward = self._forward or model.forward
+            raw = forward(
                 imgs, ex_t_norm, in_t, [], False, False, "saddle_balanced"
             )
             del imgs
@@ -264,5 +339,6 @@ class DepthAnything3Engine(BaseEngine):
 
     def unload(self) -> None:
         self._model = None
+        self._forward = None
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()

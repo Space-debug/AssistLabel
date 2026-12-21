@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,18 +36,30 @@ def _manifest(cfg: RunConfig) -> Manifest:
     return Manifest(out_paths(cfg.dataset.out_dir, "x")["manifest"])
 
 
-def verify_outputs(cfg: RunConfig, deep: bool = False) -> list[Issue]:
+def verify_outputs(
+    cfg: RunConfig, deep: bool = False, workers: int = 1
+) -> list[Issue]:
     manifest = _manifest(cfg)
     issues: list[Issue] = []
     detect_done: list[tuple[str, dict]] = []
+    depth_done: list[tuple[str, dict]] = []
     for key, rec in manifest.records.items():
         tasks = rec.get("tasks", {})
         if tasks.get("depth", {}).get("status") == STATUS_DONE:
-            issues.extend(_verify_depth(cfg, key, rec))
+            depth_done.append((key, rec))
         if tasks.get("detect", {}).get("status") == STATUS_DONE:
             detect_done.append((key, rec))
+    workers = max(1, int(workers))
+    if depth_done:
+        if workers > 1 and len(depth_done) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for res in pool.map(lambda item: _verify_depth(cfg, *item), depth_done):
+                    issues.extend(res)
+        else:
+            for key, rec in depth_done:
+                issues.extend(_verify_depth(cfg, key, rec))
     if detect_done:
-        issues.extend(_verify_detect_all(cfg, detect_done))
+        issues.extend(_verify_detect_all(cfg, detect_done, workers=workers))
         if deep:
             issues.extend(_verify_journal(cfg, detect_done))
     return issues
@@ -124,13 +137,14 @@ def _verify_depth(cfg: RunConfig, key: str, rec: dict) -> list[Issue]:
 
 
 def _verify_detect_all(
-    cfg: RunConfig, records: list[tuple[str, dict]]
+    cfg: RunConfig, records: list[tuple[str, dict]], workers: int = 1
 ) -> list[Issue]:
     """Validate every done detect record against one in-memory COCO load.
 
     Loading annotations.json once (instead of once per image) keeps verify
     O(N) on large datasets; each record is also checked for presence and
-    annotation count, which the old global-only check missed.
+    annotation count, which the old global-only check missed. Source-image
+    hashes are re-read in parallel when ``workers > 1`` (order preserved).
     """
     out_dir = Path(cfg.dataset.out_dir)
     cj = out_dir / "annotations.json"
@@ -164,18 +178,50 @@ def _verify_detect_all(
     if not annotations_is_list or not has_categories:
         return [Issue(key, "detect", "corrupt", "COCO missing annotations or categories")
                 for key, _rec in records]
-    issues: list[Issue] = []
-    for key, rec in records:
+
+    prepared = []
+    hash_tasks: list[tuple[int, str, str]] = []
+    for i, (key, rec) in enumerate(records):
         rel = relative_image_name(key, cfg.dataset.image_dir)
         image = images_by_name.get(rel)
+        entry = rec.get("tasks", {}).get("detect", {})
+        expected = entry.get("n_objects")
+        stored_hash = entry.get("source_image_hash")
+        prepared.append((key, rel, image, expected, stored_hash))
+        if image is not None and stored_hash:
+            source = Path(key)
+            if source.exists():
+                hash_tasks.append((i, key, stored_hash))
+
+    stale_by_idx: dict[int, Issue] = {}
+
+    def _check_stale(task: tuple[int, str, str]) -> None:
+        idx, key, stored_hash = task
+        try:
+            changed = file_hash(key) != stored_hash
+        except OSError:
+            changed = False
+        if changed:
+            stale_by_idx[idx] = Issue(
+                key, "detect", "stale", "source image changed since labeling",
+            )
+
+    if hash_tasks:
+        if workers > 1 and len(hash_tasks) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_check_stale, hash_tasks))
+        else:
+            for task in hash_tasks:
+                _check_stale(task)
+
+    issues: list[Issue] = []
+    for i, (key, rel, image, expected, _stored_hash) in enumerate(prepared):
         if image is None:
             issues.append(Issue(
                 key, "detect", "missing",
                 f"image {rel} not found in {cj.name}",
             ))
             continue
-        entry = rec.get("tasks", {}).get("detect", {})
-        expected = entry.get("n_objects")
         if isinstance(expected, int):
             actual = ann_counts.get(image.get("id"), 0)
             if actual != expected:
@@ -183,13 +229,9 @@ def _verify_detect_all(
                     key, "detect", "mismatch",
                     f"manifest n_objects={expected} but COCO has {actual}",
                 ))
-        stored_hash = entry.get("source_image_hash")
-        source = Path(key)
-        if stored_hash and source.exists() and file_hash(source) != stored_hash:
-            issues.append(Issue(
-                key, "detect", "stale",
-                "source image changed since labeling",
-            ))
+        stale_issue = stale_by_idx.get(i)
+        if stale_issue is not None:
+            issues.append(stale_issue)
     return issues
 
 

@@ -534,6 +534,19 @@ class Sam3Engine(BaseEngine):
         with self._processor_lock:
             return self._processor(images=list(images_rgb), return_tensors="pt")
 
+    def prewarm_prompts(self, prompts: list[str]) -> None:
+        """Encode all prompts once before the prefetch thread starts.
+
+        Avoids holding the processor lock and paying the text-encoder cost on
+        the first inference batch (the caches are then reused for every image).
+        """
+        if self._model is None or not prompts:
+            return
+        chunk_size = max(1, self._prompt_batch)
+        with self._torch.inference_mode():
+            for start in range(0, len(prompts), chunk_size):
+                self._text_batch(prompts[start:start + chunk_size])
+
     def infer_many(
         self,
         images_rgb: list[np.ndarray],

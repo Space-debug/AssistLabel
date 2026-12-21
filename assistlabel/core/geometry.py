@@ -146,6 +146,54 @@ def mask_to_ultralytics_polygons(mask: np.ndarray) -> list[np.ndarray]:
     return [c.reshape(-1, 2).astype(float) for c in contours if len(c) >= 3]
 
 
+def mask_to_coco_segmentation_with_bbox(
+    mask: np.ndarray, epsilon_ratio: float = 0.0
+) -> tuple[list[list[float]], float, list[float] | None]:
+    """One contour pass returning COCO polygon segmentation, area and bbox.
+
+    The bbox is computed from the external contours already extracted for the
+    polygon conversion, so callers avoid the two extra full-resolution
+    row/column projection scans (``mask.any(axis=...)``) per object.
+    """
+    contours, _ = cv2.findContours(
+        _mask_to_u8(mask),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    segmentation: list[list[float]] = []
+    total_area = 0.0
+    x_min = y_min = x_max = y_max = None
+    for contour in contours:
+        pts = contour.reshape(-1, 2)
+        if pts.size:
+            cx_min, cy_min = pts.min(axis=0)
+            cx_max, cy_max = pts.max(axis=0)
+            x_min = int(cx_min) if x_min is None else min(x_min, int(cx_min))
+            y_min = int(cy_min) if y_min is None else min(y_min, int(cy_min))
+            x_max = int(cx_max) if x_max is None else max(x_max, int(cx_max))
+            y_max = int(cy_max) if y_max is None else max(y_max, int(cy_max))
+        if len(contour) < 3:
+            continue
+        poly = pts.astype(float)
+        pts_f = poly
+        if epsilon_ratio > 0 and len(pts_f) >= 3:
+            c = pts_f.reshape(-1, 1, 2).astype(np.float32)
+            eps = float(epsilon_ratio) * cv2.arcLength(c, True)
+            approx = cv2.approxPolyDP(c, eps, True)
+            if len(approx) >= 3:
+                pts_f = approx.reshape(-1, 2).astype(np.float64)
+        segmentation.append([round(float(c), 2) for pt in pts_f for c in pt])
+        x, y = pts_f[:, 0], pts_f[:, 1]
+        total_area += abs(0.5 * (np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1))))
+    bbox = None
+    if x_min is not None:
+        bbox = [
+            float(x_min), float(y_min),
+            float(x_max - x_min + 1), float(y_max - y_min + 1),
+        ]
+    return segmentation, total_area, bbox
+
+
 def mask_to_coco_segmentation(
     mask: np.ndarray, epsilon_ratio: float = 0.0
 ) -> tuple[list[list[float]], float]:
@@ -161,20 +209,9 @@ def mask_to_coco_segmentation(
     coordinate lists ``[[x1,y1,...,xn,yn], ...]`` and ``area`` is the sum of
     individual polygon areas (shoelace).
     """
-    polys = mask_to_ultralytics_polygons(mask)
-    segmentation = []
-    total_area = 0.0
-    for poly in polys:
-        pts = poly
-        if epsilon_ratio > 0 and len(pts) >= 3:
-            contour = pts.reshape(-1, 1, 2).astype(np.float32)
-            eps = float(epsilon_ratio) * cv2.arcLength(contour, True)
-            approx = cv2.approxPolyDP(contour, eps, True)
-            if len(approx) >= 3:
-                pts = approx.reshape(-1, 2).astype(np.float64)
-        segmentation.append([round(float(c), 2) for pt in pts for c in pt])
-        x, y = pts[:, 0], pts[:, 1]
-        total_area += abs(0.5 * (np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1))))
+    segmentation, total_area, _bbox = mask_to_coco_segmentation_with_bbox(
+        mask, epsilon_ratio
+    )
     return segmentation, total_area
 
 

@@ -66,7 +66,7 @@ depth:
   # process_res: 504           # DA3 processing resolution (longest edge)
   prefetch: 4                  # decoded images kept ready ahead of the GPU
   prefetch_workers: 2          # parallel decode threads (raise for 4K JPEG-heavy data)
-  write_workers: 4             # PNG write threads overlapping inference (2 for low-core CPUs)
+  # write_workers: 4           # PNG write threads; omitted = auto min(8, max(2, cpu//2))
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
 
 detect:
@@ -83,7 +83,7 @@ detect:
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   prefetch: 2                  # decoded images kept ready ahead of the GPU
   prefetch_workers: 2          # parallel decode threads feeding the prefetch queue
-  write_workers: 2             # COCO fragment/RLE write threads overlapping inference
+  # write_workers: 2           # COCO fragment/RLE write threads; omitted = auto by CPU cores
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
     car: "car"
     pedestrian: "pedestrian walking on the road"
@@ -811,11 +811,15 @@ def verify(
     repair: bool = typer.Option(False, "--repair", help="Reset broken manifest entries for reprocessing."),
     as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
     deep: bool = typer.Option(False, "--deep", help="Also cross-check annotations.jsonl journal fragments."),
+    workers: int = typer.Option(1, "--workers", help="Parallel worker threads for PNG/source checks."),
 ):
     """Check every 'done' record's files are intact (crash / torn-write detection)."""
     from .verify import Issue, repair as do_repair, verify_outputs
 
     cfg = _load_cfg(config)
+    if workers < 1:
+        err_console.print(f"--workers must be >= 1, got {workers}")
+        raise typer.Exit(code=2)
     shard_dirs = _unmerged_shard_dirs(cfg)
     warning = None
     if shard_dirs:
@@ -826,7 +830,7 @@ def verify(
         )
         if not as_json:
             console.print(f"[yellow]Note: {warning}[/]")
-    issues = verify_outputs(cfg, deep=deep)
+    issues = verify_outputs(cfg, deep=deep, workers=workers)
     if as_json:
         payload = {
             "issues": [

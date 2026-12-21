@@ -112,8 +112,7 @@ depth:
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
   prefetch: 4                    # 解码预取队列深度（GPU 前保持的就绪图像数）
   prefetch_workers: 2            # 并行解码线程数（4K JPEG 居多时可调高）
-  write_workers: 4               # PNG 写盘线程（与推理重叠；低核数 CPU 可设 2；省略时按 CPU 核数自动）
-
+  # write_workers: 4             # PNG 写盘线程（省略时按 CPU 核数自动：min(8, max(2, cpu//2))）
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
 
 detect:
@@ -126,11 +125,11 @@ detect:
   # prompt_batch: 8              # 每次 forward 解码的提示词数（默认按显存自动：≥40GB 最多 22，≥24GB 最多 16，否则 8）
   # image_batch: 8               # 每批视觉编码的图像数（默认按显存自动：≥40GB→8, ≥20GB→4, ≥12GB→2）
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
-  # polygon_simplify: 0.0        # polygon Douglas-Peucker 比例（0=精确；0.002 可显著减小 JSON）
+  # polygon_simplify: 0.002      # 大标注量/大目标场景推荐 0.002，可显著减小 JSON/fragment 体积（默认 0 保持精确）
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   prefetch: 2                    # 解码预取队列深度
   prefetch_workers: 2            # 并行解码线程数
-  write_workers: 2               # COCO 片段编码/RLE 线程（与推理重叠；省略时按 CPU 核数自动）
+  # write_workers: 2             # COCO 片段编码/RLE 线程（省略时按 CPU 核数自动）
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
     car: "car"                   # 字符串写法：用全局 conf_thres
     pedestrian:                  # 对象写法：可对该类单独设 conf_thres
@@ -286,13 +285,14 @@ assistlabel validate -c run.yaml [--sample 50] [--report PATH] [--seed 0]
 ### 3.7 verify — 产物完整性校验
 
 ```
-assistlabel verify -c run.yaml [--repair] [--json] [--deep]
+assistlabel verify -c run.yaml [--repair] [--json] [--deep] [--workers N]
 ```
 
 逐项检查 "done" 产物的完整性：深度 PNG 可读/uint16/有效率/尺寸一致、
 COCO 可解析与逐图标注数量、源图内容是否变更（stale）。`--deep` 额外交叉
-校验 `annotations.jsonl` 与 manifest 的 fragment 一致性；`--json` 输出
-机器可读结果。`--repair` 把损坏条目重置为待处理，随后 `run --resume` 只重做坏图。
+校验 `annotations.jsonl` 与 manifest 的 fragment 一致性；`--workers N` 并行
+读取深度 PNG / 源图哈希；`--json` 输出机器可读结果。`--repair` 把损坏条目
+重置为待处理，随后 `run --resume` 只重做坏图。
 
 ### 3.8 models — 模型注册表
 
@@ -339,7 +339,8 @@ cuDNN benchmark、TF32、按处理分辨率精确分桶批处理（横竖图/不
 解码阶段由 `prefetch_workers` 个线程并行按序解码；同一份文件字节同时用于
 内容哈希，后续写盘/ingest 不再重复读源文件。
 
-SAM3 检测阶段：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用；
+SAM3 检测阶段：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用
+（阶段开始、预取线程启动前一次性预编码全部 prompt，避免首批推理持锁阻塞预取）；
 多个提示词在 decoder 侧合批（`detect.prompt_batch`，默认 8；<16GB 卡可降到 4，
 OOM 会自动减半重试）；
 可用 `detect.image_batch`（默认按显存自动：≥40GB→8, ≥20GB→4, ≥12GB→2, 否则 1）把多张图的视觉+解码合批，
@@ -374,9 +375,9 @@ journal（全新运行唯一行时跳过末尾重写）。`detect.conf_thres` �
 > 38.9s → 37.9s。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
 > 计算 mask）；如需进一步启用内核融合，可设 `ASSISTLABEL_COMPILE=1` 使用
-> `torch.compile`：只对首个完整 batch shape 做静态编译（约 20~30s），末尾不足一批或
-> 提示分块变化自动走 eager，避免反复重编译；浮点融合会使极少数边界检测分数/数量略有
-> 差异，默认关闭。
+> `torch.compile`（SAM3 与 DA3 均只对首个完整 batch shape 做静态编译，约 20~30s；
+> 末尾不足一批或提示分块变化自动走 eager，编译失败自动回退 eager，避免反复重编译）；
+> 浮点融合会使极少数边界检测分数/数量略有差异，默认关闭。
 
 ---
 
@@ -418,7 +419,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 200 passed, 4 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 205 passed, 4 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

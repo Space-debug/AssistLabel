@@ -427,6 +427,178 @@ def test_semantic_viz_fills_polygons_without_mask_buffer(tmp_path):
     assert int(jpg[0, 0].max()) <= 5
 
 
+def test_coco_bbox_from_contours_and_rle_matches_projection():
+    from assistlabel.core.geometry import (
+        mask_to_coco_segmentation,
+        mask_to_coco_segmentation_with_bbox,
+    )
+    from assistlabel.io.annotations import rle_bbox, rle_encode
+
+    rng = np.random.default_rng(4)
+    mask = np.zeros((60, 80), dtype=bool)
+    mask[5:9, 3:10] = True
+    mask[20:45, 30:52] = True
+    mask[25:30, 60:61] = True  # narrow single-column component
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    expected = [float(cols[0]), float(rows[0]),
+                float(cols[-1] - cols[0] + 1), float(rows[-1] - rows[0] + 1)]
+    seg, area = mask_to_coco_segmentation(mask)
+    seg2, area2, bbox = mask_to_coco_segmentation_with_bbox(mask)
+    assert seg2 == seg and area2 == area and bbox == expected
+    rle = rle_encode(mask)
+    assert rle_bbox(rle) == expected
+    empty_seg, _empty_area, empty_bbox = mask_to_coco_segmentation_with_bbox(
+        np.zeros((10, 10), dtype=bool)
+    )
+    assert empty_seg == [] and empty_bbox is None
+    assert rle_bbox(rle_encode(np.zeros((10, 10), dtype=bool))) == [0.0, 0.0, 0.0, 0.0]
+
+
+def test_quantize_reuses_precomputed_valid_mask():
+    from assistlabel.io.depth_io import quantize_m_to_uint16
+
+    depth = np.array([[0.0, np.nan, 5.0], [-1.0, 65.535, 200.0]], dtype=np.float32)
+    valid = np.isfinite(depth) & (depth > 0)
+    a = quantize_m_to_uint16(depth)
+    b = quantize_m_to_uint16(depth, valid=valid)
+    assert np.array_equal(a, b)
+    assert b[0, 0] == 0 and b[0, 1] == 0 and b[1, 0] == 0
+    assert b[1, 1] == 65535
+
+
+def test_detect_phase_prewarms_prompts_before_prefetch(tmp_path):
+    import io
+
+    from rich.console import Console
+    from rich.progress import Progress
+
+    from assistlabel.core.pipeline import Manifest, RunReport
+    from assistlabel.engines.mock import MockDetectEngine
+    from assistlabel.io.dataset import out_paths, scan_images
+    from assistlabel.runner import _run_detect_phase
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(2):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["detect"],
+        "detect": {
+            "model": "mock-detect", "device": "cpu", "image_batch": 2,
+            "classes": {"car": "car"},
+        },
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+
+    class _WarmEngine(MockDetectEngine):
+        def __init__(self):
+            super().__init__()
+            self.events = []
+
+        def prewarm_prompts(self, prompts):
+            self.events.append(("prewarm", list(prompts)))
+
+        def prepare_images(self, rgbs):
+            self.events.append(("prepare", len(rgbs)))
+            return {"pixel_values": np.zeros((len(rgbs), 3, 4, 4), np.float32)}
+
+        def infer_many_prepared(self, prepared, prompts, **kwargs):
+            self.events.append(("infer", len(prompts)))
+            n = int(prepared["pixel_values"].shape[0])
+            return [MockDetectEngine.infer(
+                self, np.zeros((4, 4, 3), np.uint8), prompts=prompts, **kwargs
+            ) for _ in range(n)]
+
+    engine = _WarmEngine()
+    images = scan_images(raw)
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=2)
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("detect", total=2)
+        failed = _run_detect_phase(
+            cfg, engine, images, manifest, report, progress, pid,
+            ontology_hash="h", coco_path=cfg.dataset.out_dir / "annotations.json",
+        )
+    assert failed == 0 and report.processed == 2
+    assert engine.events[0] == ("prewarm", ["car"])
+
+
+def test_verify_parallel_workers_matches_sequential(tmp_path):
+    from assistlabel.runner import run_pipeline
+    from assistlabel.verify import verify_outputs
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(4):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((24, 32, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth", "detect"],
+        "depth": {"model": "mock-depth", "device": "cpu"},
+        "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+    run_pipeline(cfg, ["depth", "detect"], resume=False)
+    seq = verify_outputs(cfg)
+    par = verify_outputs(cfg, workers=3)
+    assert par == seq == []
+    # corrupt one depth PNG and change one source image; both modes agree
+    out = cfg.dataset.out_dir
+    pngs = sorted((out / "depth").glob("*.png"))
+    pngs[0].write_bytes(b"broken")
+    cv2.imwrite(str(raw / "img1.png"), np.full((24, 32, 3), 200, np.uint8))
+    seq = verify_outputs(cfg, workers=1)
+    par = verify_outputs(cfg, workers=3)
+    assert par == seq and seq
+    assert {(i.kind, i.image) for i in seq} >= {
+        ("corrupt", str(raw / "img0.png")),
+        ("stale", str(raw / "img1.png")),
+    }
+
+
+def test_da3_shape_bucket_compile_wrapper():
+    from assistlabel.engines.depth_anything3 import _ShapeBucketCompiledForward
+
+    class _FakeTensor:
+        def __init__(self, shape):
+            self.shape = shape
+
+    calls = []
+    compiled_calls = []
+
+    def compiled_fn(*args, **kwargs):
+        compiled_calls.append(tuple(a.shape for a in args))
+        return "compiled"
+
+    def compile_fn(fn, dynamic=False, mode="default"):
+        assert dynamic is False
+
+        def compiled(*args, **kwargs):
+            return compiled_fn(*args, **kwargs)
+        return compiled
+
+    fn = lambda *args, **kwargs: (calls.append(args), "eager")[1]
+    wrapper = _ShapeBucketCompiledForward(fn, compile_fn)
+    a = (_FakeTensor((2, 3, 504, 504)),)
+    b = (_FakeTensor((1, 3, 504, 504)),)
+    assert wrapper(*a) == "compiled"
+    assert wrapper(*a) == "compiled"
+    assert len(compiled_calls) == 2 and calls == []
+    assert wrapper(*b) == "eager"
+    assert len(compiled_calls) == 2 and len(calls) == 1
+
+    def failing_compile(fn, **kw):
+        raise RuntimeError("compile failed")
+    fallback = _ShapeBucketCompiledForward(fn, failing_compile)
+    assert fallback(*a) == "eager"
+    assert fallback(*a) == "eager"
+
+
 def test_hub_prefers_any_local_cache_before_network(tmp_path, monkeypatch):
     from assistlabel import hub
 

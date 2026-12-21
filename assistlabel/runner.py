@@ -48,7 +48,7 @@ from rich.progress import (
 
 from .core.config import RunConfig
 from .core.engine import BaseEngine, Detection, EngineError
-from .core.geometry import mask_to_coco_segmentation
+from .core.geometry import mask_to_coco_segmentation_with_bbox
 from .core.pipeline import STATUS_DONE, STATUS_FAILED, Manifest, RunReport, run_image_tasks
 from .core.registry import ModelRegistry
 from .engines.mock import MockDepthEngine, MockDetectEngine
@@ -68,6 +68,7 @@ from .io.annotations import (
     fragment_store_rewrite,
     iter_coco_annotation_groups,
     rle_area,
+    rle_bbox,
     rle_decode,
     rle_encode,
 )
@@ -439,6 +440,15 @@ def _read_image_rgb_and_hash(path: Path) -> tuple[np.ndarray, str]:
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB), digest
 
 
+def _read_image_bgr(path: Path) -> np.ndarray:
+    """Decode directly as BGR (visualization overlay path, no RGB round-trip)."""
+    data = np.fromfile(str(path), dtype=np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None:
+        raise IOError(f"Cannot decode image: {path}")
+    return img
+
+
 def _write_image_jpg(path: Path, img_bgr: np.ndarray) -> None:
     imwrite_safe(path, img_bgr)
 
@@ -485,7 +495,10 @@ def make_depth_writer(
             float(np.count_nonzero(sv > 65.5) / sv.size) if sv.size else 0.0
         )
 
-        save_depth_png(depth, paths["depth_png"], compression=cfg.depth.png_compression)
+        save_depth_png(
+            depth, paths["depth_png"], compression=cfg.depth.png_compression,
+            valid=valid,
+        )
         dh, dw = depth.shape[:2]
         source_hash = result.get("_source_hash") or file_hash(image_path)
         return {
@@ -681,11 +694,13 @@ class _DepthPhase:
                 key = self.engine.batch_key(img)
                 bucket = pending.setdefault(key, [])
                 bucket.append((path, img, digest))
+                img = None  # the bucket now owns the decoded array
                 pending_count += 1
                 if len(bucket) >= self.runtime_batch:
                     flushed = pending.pop(key)
                     pending_count -= len(flushed)
                     self._flush(flushed)
+                    flushed = None
                     continue
                 max_buffered = max(2, self.runtime_batch * 2)
                 if pending_count > max_buffered:
@@ -694,11 +709,13 @@ class _DepthPhase:
                     flushed = pending.pop(flush_key)
                     pending_count -= len(flushed)
                     self._flush(flushed)
+                    flushed = None
             while pending:
                 flush_key = max(pending, key=lambda k: len(pending[k]))
                 flushed = pending.pop(flush_key)
                 pending_count -= len(flushed)
                 self._flush(flushed)
+                flushed = None
             self._drain()
         finally:
             # always drain in-flight writes on Ctrl+C / engine errors so their
@@ -884,11 +901,11 @@ def build_viz(
                 return False, f"detect: source image missing {im['file_name']}, skipped"
             try:
                 h, w = im.get("height", 0), im.get("width", 0)
-                rgb = _read_image_rgb(src)
+                image_bgr = _read_image_bgr(src)
                 dets: list[Detection] = []
                 for ann in anns:
                     mask = _seg_to_mask(ann["segmentation"], h, w)
-                    if mask is None:
+                    if mask is None or mask.shape != (h, w):
                         continue
                     bx = ann.get("bbox", [0, 0, 0, 0])
                     cat = cats.get(ann["category_id"], "?")
@@ -899,8 +916,7 @@ def build_viz(
                         mask=mask,
                     ))
                 vis = draw_detections(
-                    cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), dets,
-                    class_ids=class_ids,
+                    image_bgr, dets, class_ids=class_ids,
                 )
                 stem = output_stem(src, image_dir)
                 _write_image_jpg(detect_dir / (stem + ".jpg"), vis)
@@ -1065,25 +1081,25 @@ def make_detect_writer(
             mask = np.asarray(det.mask)
             if mask.dtype != np.bool_:
                 mask = mask > 0
-            # bbox from row/col projections is ~10x faster than np.nonzero on
-            # full-resolution masks (which materializes huge int64 arrays)
-            rows = np.flatnonzero(mask.any(axis=1))
-            if rows.size == 0:
-                continue
             cid = class_ids.get(det.label)
             if cid is None:
                 continue
-            cols = np.flatnonzero(mask.any(axis=0))
-            bbox = [float(cols[0]), float(rows[0]),
-                    float(cols[-1] - cols[0] + 1), float(rows[-1] - rows[0] + 1)]
-
+            # bbox is derived from the contour/RLE conversion itself instead
+            # of two extra full-resolution row/column projection scans.
             if cfg.detect.seg_format == "rle":
                 segmentation = rle_encode(mask)
+                bbox = rle_bbox(segmentation)
+                if bbox[2] <= 0 or bbox[3] <= 0:
+                    continue
                 area: float = rle_area(segmentation)
             else:
-                segmentation, poly_area = mask_to_coco_segmentation(
-                    mask, epsilon_ratio=cfg.detect.polygon_simplify
+                segmentation, poly_area, bbox = (
+                    mask_to_coco_segmentation_with_bbox(
+                        mask, epsilon_ratio=cfg.detect.polygon_simplify
+                    )
                 )
+                if bbox is None:
+                    continue
                 area = round(poly_area, 1)
 
             ann = {
@@ -1495,6 +1511,15 @@ class _DetectPhase:
             {"id": i + 1, "name": name, "supercategory": ""}
             for i, name in enumerate(cfg.detect.classes)
         ]
+        self.inference = _DetectInference(cfg, engine, prompt_texts, self.conf_floor)
+        # Encode prompts once up front (also applies VRAM-aware prompt_batch)
+        # so the first inference batch does not block the prefetch thread on
+        # the shared processor lock.
+        if hasattr(engine, "prewarm_prompts"):
+            try:
+                engine.prewarm_prompts(prompt_texts)
+            except Exception:  # noqa: BLE001 - lazy path will report real errors
+                pass
 
         _write_classes_txt(cfg)
         self.write = make_detect_writer(
@@ -1533,7 +1558,6 @@ class _DetectPhase:
             drop_stale=drop_stale_ontology,
         )
         self.stale_fragment_names = self.fragments.stale_names
-        self.inference = _DetectInference(cfg, engine, prompt_texts, self.conf_floor)
 
     def _ingest(self, done: list) -> None:
         """Persist each fragment, then publish ``done``; advance progress."""
@@ -1743,6 +1767,7 @@ class _DetectPhase:
                     if item is self._prep_sentinel:
                         break
                     batch_items, prepared = item
+                    item = None
                     valid: list[tuple[Path, np.ndarray, str | None]] = []
                     for path, rgb, err, digest in batch_items:
                         if err is not None:
@@ -1754,8 +1779,13 @@ class _DetectPhase:
                             self._drain_finished()
                         else:
                             valid.append((path, rgb, digest))
+                    rgb = None
                     if valid:
                         self._process_batch(valid, prepared=prepared)
+                    # Drop decoded RGB/preprocessed tensors promptly instead of
+                    # keeping them alive while blocked on the next batch.
+                    valid = None
+                    batch_items = None
                     prepared = None
             else:
                 while True:
@@ -1763,7 +1793,9 @@ class _DetectPhase:
                     if item is self.sentinel:
                         break
                     path, rgb, err, digest = item
+                    item = None
                     if err is not None:
+                        rgb = None
                         self.phase_failed += 1
                         _fail_image(
                             self.manifest, self.report, self.progress, self.pid,
@@ -1772,6 +1804,7 @@ class _DetectPhase:
                         self._drain_finished()
                         continue
                     pending_batch.append((path, rgb, digest))
+                    rgb = None
                     if len(pending_batch) >= self.inference.runtime_image_batch:
                         self._process_batch(pending_batch)
                         pending_batch.clear()
@@ -2040,11 +2073,10 @@ def run_pipeline(
         # P2-2: cheap disk-space precheck, counting only images that still have
         # work to do so resuming a nearly-finished huge dataset is not blocked
         if not force:
-            pending_any = [
-                im for im in images
-                if any(not (resume and manifest.is_done(str(im), t)) for t in tasks)
-            ]
-            est = sum(p.stat().st_size for p in pending_any) * 2.2
+            est = sum(
+                p.stat().st_size for p in images
+                if any(not (resume and manifest.is_done(str(p), t)) for t in tasks)
+            ) * 2.2
             free = _disk_free_bytes(cfg.dataset.out_dir)
             if est > free:
                 raise RuntimeError(

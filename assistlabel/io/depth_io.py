@@ -19,12 +19,19 @@ DEPTH_SCALE = 1000.0  # mm per meter
 MAX_UINT16 = 65535  # clip at 65.5 m
 
 
-def quantize_m_to_uint16(depth_m: np.ndarray) -> np.ndarray:
-    """Float meters -> uint16 millimeters, invalid (NaN/negative) -> 0."""
+def quantize_m_to_uint16(
+    depth_m: np.ndarray, valid: np.ndarray | None = None
+) -> np.ndarray:
+    """Float meters -> uint16 millimeters, invalid (NaN/negative) -> 0.
+
+    ``valid`` may supply a precomputed ``np.isfinite(depth_m) & (depth_m > 0)``
+    mask (the depth writer already computes it for its sanity checks).
+    """
     # In-place ops on one copy avoid the 4 full-size temporary arrays of the
     # naive np.where/np.clip/np.rint/astype chain (~2.5x faster).
     d = np.array(depth_m, dtype=np.float32, copy=True)
-    valid = np.isfinite(d) & (d > 0)
+    if valid is None:
+        valid = np.isfinite(d) & (d > 0)
     d *= DEPTH_SCALE
     d[~valid] = 0.0
     np.clip(d, 0.0, MAX_UINT16, out=d)
@@ -61,7 +68,10 @@ def imwrite_safe(path: str | Path, img: np.ndarray, params: list | None = None) 
         buf.tofile(f)
 
 
-def save_depth_png(depth_m: np.ndarray, path: str | Path, compression: int = 1) -> None:
+def save_depth_png(
+    depth_m: np.ndarray, path: str | Path, compression: int = 1,
+    valid: np.ndarray | None = None,
+) -> None:
     """Write depth as 16-bit PNG (uint16 millimeters).
 
     ``compression`` maps to cv2.IMWRITE_PNG_COMPRESSION (0=fastest/largest,
@@ -74,7 +84,7 @@ def save_depth_png(depth_m: np.ndarray, path: str | Path, compression: int = 1) 
             int(cv2.IMWRITE_PNG_STRATEGY),
             int(cv2.IMWRITE_PNG_STRATEGY_RLE),
         ]
-    imwrite_safe(path, quantize_m_to_uint16(depth_m), params)
+    imwrite_safe(path, quantize_m_to_uint16(depth_m, valid=valid), params)
 
 
 def read_depth_png(path: str | Path) -> np.ndarray:

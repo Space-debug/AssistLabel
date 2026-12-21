@@ -847,6 +847,17 @@ def rle_area(rle: dict) -> int:
     return int(_mask.area({"size": rle["size"], "counts": counts}))
 
 
+def rle_bbox(rle: dict) -> list[float]:
+    """Compute ``[x, y, w, h]`` bbox from a COCO RLE without decoding it."""
+    from pycocotools import mask as _mask
+
+    counts = rle["counts"]
+    if isinstance(counts, str):
+        counts = counts.encode("latin-1")
+    box = _mask.toBbox({"size": rle["size"], "counts": counts})
+    return [float(box[0]), float(box[1]), float(box[2]), float(box[3])]
+
+
 def rle_decode(rle: dict) -> np.ndarray:
     """COCO RLE (compressed str counts or uncompressed int list) -> bool (H, W)."""
     from pycocotools import mask as _mask
