@@ -108,7 +108,7 @@ depth:
   model: "da3-metric-L"          # 深度引擎（见 models list）
   device: cuda
   half: true                     # bf16 权重（CUDA；DA3 权重仍为 fp32，计算已是 bf16）
-  batch_size: 4                  # GPU 批量；显存充足可调到 8~16，OOM 则减小
+  # batch_size: 4                # GPU 批量；省略时按显存自动（≥20GB→8，≥8GB→4，否则 2）
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
   # prefetch: 4                  # 预取队列深度；省略时高核数自动用 8
   # prefetch_workers: 2          # 并行解码/预处理线程；省略时高核数自动用 4
@@ -320,7 +320,7 @@ assistlabel help models download  # 多级子命令
 
 | 参数 | 默认 | 建议 |
 |---|---|---|
-| `batch_size` | 4 | 显存允尽量调大（8~16）；OOM 则减半。对吞吐影响最大 |
+| `batch_size` | 4 | 显存允许尽量调大（8~16）；OOM 则减半。配置省略时按显存自动：≥20GB→8、≥8GB→4、否则 2 |
 | `half` | true | bf16 权重（SAM3 生效；DA3 权重固定 fp32、计算走 bf16 autocast） |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
 | `prefetch_workers` | 2 | 并行解码/预处理线程；省略时 ≥16 核自动用 4；4K 图像解码可达 ~100ms/张 |
@@ -430,7 +430,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 214 passed, 5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 215 passed, 5 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

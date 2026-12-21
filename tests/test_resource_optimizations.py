@@ -731,6 +731,35 @@ def test_detect_phase_ingests_on_background_thread(tmp_path):
     assert names and all(name != "MainThread" for name in names)
 
 
+def test_effective_depth_batch_size_auto_by_vram(tmp_path):
+    from assistlabel.runner import _effective_depth_batch_size
+
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "depth": {},
+    }), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+
+    def engine(mem_gb):
+        fake_torch = SimpleNamespace(
+            cuda=SimpleNamespace(get_device_properties=lambda dev: SimpleNamespace(
+                total_memory=int(mem_gb * 1024 ** 3)
+            ))
+        )
+        return SimpleNamespace(_torch=fake_torch, device="cuda")
+
+    assert _effective_depth_batch_size(cfg.depth, engine(80), True) == 8
+    assert _effective_depth_batch_size(cfg.depth, engine(24), True) == 8
+    assert _effective_depth_batch_size(cfg.depth, engine(12), True) == 4
+    assert _effective_depth_batch_size(cfg.depth, engine(4), True) == 2
+    # non-preprocessed engines keep the configured default
+    assert _effective_depth_batch_size(cfg.depth, engine(80), False) == 4
+    # explicit config always wins
+    cfg.depth.batch_size = 3
+    assert _effective_depth_batch_size(cfg.depth, engine(80), True) == 3
+
+
 def test_effective_depth_prefetch_auto_tuning(tmp_path):
     from assistlabel.runner import _effective_depth_prefetch
 

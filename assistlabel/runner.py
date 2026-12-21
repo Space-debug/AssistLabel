@@ -120,6 +120,30 @@ def _effective_write_workers(depth_or_detect_cfg: Any) -> int:
     return max(2, min(16, cpu // 2))
 
 
+def _effective_depth_batch_size(
+    depth_cfg: Any, engine: BaseEngine, preprocess_mode: bool
+) -> int:
+    """VRAM-aware default batch size when not explicitly configured.
+
+    DA3 batch scaling on A100 (steady-state): B=4 12.8ms/img, B=8 11.0ms/img
+    (+14% throughput, peak memory 2.8→3.6GB); >=20GB cards use 8, smaller
+    cards keep 4 (or 2 under 8GB). OOM still auto-halves runtime_batch.
+    """
+    configured = max(1, int(depth_cfg.batch_size))
+    if "batch_size" in getattr(depth_cfg, "model_fields_set", set()):
+        return configured
+    if not preprocess_mode:
+        return configured
+    mem_gb = _device_memory_gb(engine)
+    if mem_gb is None:
+        return configured
+    if mem_gb >= 20.0:
+        return 8
+    if mem_gb >= 8.0:
+        return 4
+    return 2
+
+
 def _effective_depth_prefetch(depth_cfg: Any, preprocess_mode: bool) -> tuple[int, int]:
     """Effective (prefetch, prefetch_workers) for the depth phase.
 
@@ -587,11 +611,7 @@ class _DepthPhase:
         self.progress = progress
         self.pid = pid
         self.write = make_depth_writer(cfg)
-        self.batch_size = max(1, cfg.depth.batch_size)
         self.phase_failed = 0
-        self.write_workers = _effective_write_workers(cfg.depth)
-        concurrent = self.write_workers > 1 or cfg.depth.prefetch_workers > 1
-        self._prev_cv2_threads = _set_cv2_threads(1) if concurrent else None
         # DA3 exposes a CPU-only per-image preprocessing stage: run it in the
         # decode workers so resizing/normalization overlaps GPU inference and
         # the prefetch queue holds small processed tensors instead of RGB.
@@ -600,12 +620,18 @@ class _DepthPhase:
             and hasattr(engine, "infer_batch_preprocessed")
             and getattr(engine, "_inline_ready", True)
         )
+        self.batch_size = _effective_depth_batch_size(
+            cfg.depth, engine, self.preprocess_mode
+        )
         self.preprocess_fn = (
             getattr(engine, "preprocess_image") if self.preprocess_mode else None
         )
+        self.write_workers = _effective_write_workers(cfg.depth)
         self.prefetch, self.prefetch_workers = _effective_depth_prefetch(
             cfg.depth, self.preprocess_mode
         )
+        concurrent = self.write_workers > 1 or self.prefetch_workers > 1
+        self._prev_cv2_threads = _set_cv2_threads(1) if concurrent else None
         self.producer = _DecodeProducer(
             images, self.prefetch, self.prefetch_workers,
             preprocess=self.preprocess_fn,

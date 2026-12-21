@@ -62,7 +62,7 @@ depth:
   model: "{depth_model}"
   device: cuda
   half: true                   # bf16 weights (CUDA); DA3 keeps fp32 weights, bf16 autocast
-  batch_size: 4                # GPU batch; raise on big VRAM (8-16), lower on OOM
+  # batch_size: 4              # GPU batch; omitted = auto (8 on >=20GB VRAM, else 4/2)
   # process_res: 504           # DA3 processing resolution (longest edge)
   # prefetch: 4                # buffered items ahead of GPU; omitted = auto (8 on >=16 cores)
   # prefetch_workers: 2        # parallel decode+preprocess threads; omitted = auto (4 on >=16 cores)
