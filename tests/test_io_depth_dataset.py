@@ -73,3 +73,15 @@ def test_pseudocolor_shape_and_valid_handling():
     depth[2:8, 2:8] = np.linspace(1.0, 20.0, 36).reshape(6, 6)
     img = pseudocolor(depth)
     assert img.shape == (10, 10, 3) and img.dtype == np.uint8
+
+
+def test_pseudocolor_u16_matches_float_path_closely():
+    from assistlabel.io.depth_io import pseudocolor_u16
+
+    raw = np.zeros((20, 30), dtype=np.uint16)
+    raw[5:15, 5:25] = np.linspace(1000, 20000, 200).reshape(10, 20).astype(np.uint16)
+    img = pseudocolor_u16(raw)
+    assert img.shape == (20, 30, 3) and img.dtype == np.uint8
+    ref = pseudocolor(raw.astype(np.float32) / 1000.0)
+    assert np.array_equal(img[0, 0], ref[0, 0])
+    assert float(np.abs(img.astype(int) - ref.astype(int)).mean()) < 2.0

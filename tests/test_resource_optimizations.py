@@ -1651,3 +1651,54 @@ def test_journal_metadata_prefix_and_raw_rewrite(tmp_path):
     fragment_store_rewrite(journal, store)
     raw_lines = journal.read_bytes().splitlines(keepends=True)
     assert raw_lines == [line, legacy_line]
+
+
+def test_cropped_mask_writer_matches_full_mask_polygon_rle_and_fuse(tmp_path):
+    from assistlabel.core.engine import crop_detection_masks
+    from assistlabel.io.depth_io import save_depth_png
+    from assistlabel.runner import make_detect_writer
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    mask = np.zeros((60, 80), dtype=bool)
+    mask[10:25, 20:50] = True
+    mask[12:20, 24:30] = False
+    depth = np.linspace(1.0, 10.0, 60 * 80, dtype=np.float32).reshape(60, 80)
+    out = tmp_path / "out"
+    save_depth_png(depth, out / "depth" / "a.png")
+
+    def det():
+        return Detection(label="car", score=0.9, box=(20, 10, 50, 25),
+                         mask=mask.copy())
+
+    for fmt, simplify in (("polygon", 0.0), ("polygon", 0.002), ("rle", 0.0)):
+        cfg = RunConfig.model_validate({
+            "dataset": {"image_dir": str(raw), "out_dir": str(out)},
+            "tasks": ["detect"],
+            "detect": {"classes": {"car": "car"}, "seg_format": fmt,
+                       "polygon_simplify": simplify, "fuse_depth": True},
+        })
+        write = make_detect_writer(cfg, [("car", "car")], {"car": 1})
+        full = det()
+        cropped = det()
+        crop_detection_masks([cropped], 60, 80)
+        assert cropped.mask_bbox == (20, 10, 50, 25)
+        assert cropped.mask.shape == (15, 30)
+        frag_full = write(raw / "a.png", (60, 80), [full])
+        frag_crop = write(raw / "a.png", (60, 80), [cropped])
+        assert frag_full["annotations"] == frag_crop["annotations"]
+        assert "depth_median_m" in frag_crop["annotations"][0]
+
+    # all-empty mask is represented as an empty ROI and skipped
+    empty = Detection(label="car", score=0.9, box=(0, 0, 1, 1),
+                      mask=np.zeros((60, 80), dtype=bool))
+    crop_detection_masks([empty], 60, 80)
+    assert empty.mask.shape == (0, 0) and empty.mask_bbox == (0, 0, 0, 0)
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(raw), "out_dir": str(out)},
+        "tasks": ["detect"], "detect": {"classes": {"car": "car"}},
+    })
+    frag = make_detect_writer(cfg, [("car", "car")], {"car": 1})(
+        raw / "a.png", (60, 80), [empty]
+    )
+    assert frag["annotations"] == []

@@ -97,13 +97,36 @@ def annotate_detections_with_depth(
     depth = np.asarray(depth_m, dtype=np.float32)
     valid = _valid_mask(depth)
     for det in detections:
-        region_mask = det.mask if det.mask is not None else None
-        result = mask_depth_stats(
-            depth,
-            mask=region_mask,
-            box=None if det.mask is not None else det.box,
-            valid=valid,
-        )
+        if det.mask is not None:
+            bbox = getattr(det, "mask_bbox", None)
+            if bbox is not None:
+                x0, y0, x1, y1 = bbox
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                # ROI-cropped mask: slice the depth/valid maps to the same ROI
+                # so full-image coordinates stay aligned without rebuilding a
+                # full-resolution mask.
+                result = mask_depth_stats(
+                    depth[y0:y1, x0:x1],
+                    mask=det.mask,
+                    valid=valid[y0:y1, x0:x1],
+                )
+                if not result:
+                    continue
+                if keep is not None:
+                    result = {
+                        k: v for k, v in result.items()
+                        if k in keep or k == "valid_ratio"
+                    }
+                det.extra.update(result)
+                continue
+            result = mask_depth_stats(
+                depth, mask=det.mask, valid=valid
+            )
+        else:
+            result = mask_depth_stats(
+                depth, box=det.box, valid=valid
+            )
         if not result:
             continue
         if keep is not None:

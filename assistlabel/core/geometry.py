@@ -192,7 +192,8 @@ def mask_to_ultralytics_polygons(mask: np.ndarray) -> list[np.ndarray]:
 
 
 def mask_to_coco_segmentation_with_bbox(
-    mask: np.ndarray, epsilon_ratio: float = 0.0
+    mask: np.ndarray, epsilon_ratio: float = 0.0,
+    offset: tuple[int, int] = (0, 0),
 ) -> tuple[list[list[float]], float, list[float] | None]:
     """One contour pass returning COCO polygon segmentation, area and bbox.
 
@@ -200,11 +201,14 @@ def mask_to_coco_segmentation_with_bbox(
     (identical result, 2-10x less scan); the bbox is derived from the external
     contours already extracted for the polygon conversion, so callers avoid
     the two extra full-resolution row/column projection scans per object.
+    ``offset=(ox, oy)`` shifts all output coordinates for a cropped-ROI mask.
     """
     roi, bounds = _contour_roi(mask)
     if roi is None:
         return [], 0.0, None
     x0, y0, _x1, _y1 = bounds
+    ox = x0 + int(offset[0])
+    oy = y0 + int(offset[1])
     contours, _ = cv2.findContours(
         roi,
         cv2.RETR_EXTERNAL,
@@ -213,7 +217,7 @@ def mask_to_coco_segmentation_with_bbox(
     segmentation: list[list[float]] = []
     total_area = 0.0
     x_min = y_min = x_max = y_max = None
-    offset = np.array([x0, y0], dtype=np.float64)
+    shift = np.array([ox, oy], dtype=np.float64)
     for contour in contours:
         pts = contour.reshape(-1, 2)
         if pts.size:
@@ -233,8 +237,8 @@ def mask_to_coco_segmentation_with_bbox(
             approx = cv2.approxPolyDP(c, eps, True)
             if len(approx) >= 3:
                 pts_f = approx.reshape(-1, 2).astype(np.float64)
-        if x0 or y0:
-            pts_out = pts_f + offset
+        if ox or oy:
+            pts_out = pts_f + shift
         else:
             pts_out = pts_f
         segmentation.append([round(float(c), 2) for pt in pts_out for c in pt])
@@ -243,14 +247,15 @@ def mask_to_coco_segmentation_with_bbox(
     bbox = None
     if x_min is not None:
         bbox = [
-            float(x_min + x0), float(y_min + y0),
+            float(x_min + ox), float(y_min + oy),
             float(x_max - x_min + 1), float(y_max - y_min + 1),
         ]
     return segmentation, total_area, bbox
 
 
 def mask_to_coco_segmentation(
-    mask: np.ndarray, epsilon_ratio: float = 0.0
+    mask: np.ndarray, epsilon_ratio: float = 0.0,
+    offset: tuple[int, int] = (0, 0),
 ) -> tuple[list[list[float]], float]:
     """bool (H, W) mask -> COCO polygon segmentation + total area.
 
@@ -265,7 +270,7 @@ def mask_to_coco_segmentation(
     individual polygon areas (shoelace).
     """
     segmentation, total_area, _bbox = mask_to_coco_segmentation_with_bbox(
-        mask, epsilon_ratio
+        mask, epsilon_ratio, offset=offset
     )
     return segmentation, total_area
 

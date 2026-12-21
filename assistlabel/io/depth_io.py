@@ -130,3 +130,37 @@ def pseudocolor(depth_m: np.ndarray, valid_only: bool = True) -> np.ndarray:
     u8 = (norm * 255).astype(np.uint8)
     colormap = getattr(cv2, "COLORMAP_TURBO", cv2.COLORMAP_JET)
     return cv2.applyColorMap(u8, colormap)
+
+
+def pseudocolor_u16(raw: np.ndarray, valid_only: bool = True) -> np.ndarray:
+    """Turbo pseudo-color directly from uint16 mm depth (no float32 copy).
+
+    Used by ``depth_viz`` to avoid dequantizing the full map to float32: the
+    percentile range is sampled and OpenCV scales straight to uint8.
+    """
+    arr = np.asarray(raw)
+    valid = arr > 0
+    lo_i, hi_i = None, None
+    if valid_only and valid.any():
+        flat = arr.ravel()
+        step = max(1, flat.size // 262144)
+        sample = flat[::step]
+        sample = sample[sample > 0]
+        if sample.size:
+            lo_i, hi_i = np.percentile(sample, [1, 99])
+    if lo_i is None:
+        if arr.size:
+            lo_i, hi_i = arr.min(), arr.max()
+        else:
+            lo_i, hi_i = 0, 1
+    lo, hi = float(lo_i), float(hi_i)
+    if hi - lo < 1e-6:
+        hi = lo + 1.0
+    scale = 255.0 / max(hi - lo, 1e-6)
+    u8 = cv2.convertScaleAbs(arr, alpha=scale, beta=-lo * scale)
+    if u8.dtype != np.uint8:
+        u8 = np.clip(u8, 0, 255).astype(np.uint8)
+    if valid_only:
+        u8[~valid] = 0
+    colormap = getattr(cv2, "COLORMAP_TURBO", cv2.COLORMAP_JET)
+    return cv2.applyColorMap(u8, colormap)

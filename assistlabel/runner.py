@@ -47,7 +47,7 @@ from rich.progress import (
 )
 
 from .core.config import RunConfig
-from .core.engine import BaseEngine, Detection, EngineError
+from .core.engine import BaseEngine, Detection, EngineError, crop_detection_masks
 from .core.geometry import mask_to_coco_segmentation_with_bbox
 from .core.pipeline import STATUS_DONE, STATUS_FAILED, Manifest, RunReport, run_image_tasks
 from .core.registry import ModelRegistry
@@ -84,8 +84,10 @@ from .io.dataset import (
     scan_images,
 )
 from .io.depth_io import (
+    imread_unchanged,
     imwrite_safe,
     pseudocolor,
+    pseudocolor_u16,
     read_depth_png,
     save_depth_png,
 )
@@ -1074,8 +1076,16 @@ def _build_viz(
 
         def one_depth(p: Path) -> tuple[bool, str | None]:
             try:
-                d = read_depth_png(p)
-                _write_image_jpg(depth_viz / (p.stem + ".jpg"), pseudocolor(d))
+                raw = imread_unchanged(p)
+                if raw is None:
+                    raise IOError(f"cannot read depth PNG: {p}")
+                if raw.ndim == 3:
+                    raw = raw[:, :, 0]
+                if raw.dtype != np.uint16:
+                    raise ValueError(f"expected uint16 depth PNG, got {raw.dtype}")
+                _write_image_jpg(
+                    depth_viz / (p.stem + ".jpg"), pseudocolor_u16(raw)
+                )
                 return True, None
             except Exception as exc:  # noqa: BLE001 - skip corrupt file, keep going
                 return False, f"depth viz skipped {p.name}: {exc}"
@@ -1166,6 +1176,8 @@ def _build_viz(
                              float(bx[0] + bx[2]), float(bx[1] + bx[3])),
                         mask=mask,
                     ))
+                if dets:
+                    crop_detection_masks(dets, h, w)
                 vis = draw_detections(
                     image_bgr, dets, class_ids=class_ids,
                 )
@@ -1335,6 +1347,24 @@ def make_detect_writer(
             cid = class_ids.get(det.label)
             if cid is None:
                 continue
+            mask_bbox = getattr(det, "mask_bbox", None)
+            if mask_bbox is not None:
+                bx0, by0, bx1, by1 = (int(v) for v in mask_bbox)
+                if bx1 <= bx0 or by1 <= by0:
+                    continue
+                if not (
+                    0 <= bx0 and bx1 <= w and 0 <= by0 and by1 <= h
+                    and mask.shape == (by1 - by0, bx1 - bx0)
+                ):
+                    # Inconsistent ROI metadata: treat mask as full-frame.
+                    mask_bbox = None
+                elif cfg.detect.seg_format == "rle":
+                    # RLE needs the full image grid; rebuild transiently in
+                    # the write worker (queued masks stay cropped).
+                    full = np.zeros((h, w), dtype=bool)
+                    full[by0:by1, bx0:bx1] = mask
+                    mask = full
+                    mask_bbox = None
             # bbox is derived from the contour/RLE conversion itself instead
             # of two extra full-resolution row/column projection scans.
             if cfg.detect.seg_format == "rle":
@@ -1344,9 +1374,14 @@ def make_detect_writer(
                     continue
                 area: float = rle_area(segmentation)
             else:
+                offset = (
+                    (mask_bbox[0], mask_bbox[1])
+                    if mask_bbox is not None else (0, 0)
+                )
                 segmentation, poly_area, bbox = (
                     mask_to_coco_segmentation_with_bbox(
-                        mask, epsilon_ratio=cfg.detect.polygon_simplify
+                        mask, epsilon_ratio=cfg.detect.polygon_simplify,
+                        offset=offset,
                     )
                 )
                 if bbox is None:
@@ -2112,6 +2147,8 @@ class _DetectPhase:
             self.detect_seconds[str(path)] = per
             self.source_hashes[str(path)] = digest
             image_size = _DetectInference._payload_size(payload)
+            if dets:
+                crop_detection_masks(dets, image_size[0], image_size[1])
             self.futs.append(self.write_pool.submit(
                 _detect_write_worker, self.write, self.manifest,
                 self.ontology_hash, path, image_size, dets,

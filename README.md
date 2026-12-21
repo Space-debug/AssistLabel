@@ -381,9 +381,13 @@ mask 批量 D2H 按 64MB 字节预算分块，并复制为独立数组（避免�
 缓冲区）；`unload` 会清理 transformers SAM3 的全局位置编码 LRU 缓存并 GC，
 释放引擎卸载后残留的数百 MB 显存。
 后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例上采样掩码；预处理完成
-后预取队列只保留 `(h, w)` 与预处理张量，立即释放整张 RGB 解码缓冲；写盘阶段
-检测 future 按 `write_workers*2` 背压并整批交给 ingest（慢盘时也保持一次
-append+fsync），只传递 `(h, w)` 而不持有完整 RGB 解码图；
+后预取队列只保留 `(h, w)` 与预处理张量，立即释放整张 RGB 解码缓冲；推理结果
+进入写盘队列前先把实例掩码裁剪为紧致 ROI（`Detection.mask_bbox`），队列只持有
+目标像素（4K 单实例由 8.3MB 降到通常几十~几百 KB），写盘/RLE/深度融合按偏移
+还原到全图坐标，输出与全图掩码完全一致；`viz` 的 detect 渲染与深度伪彩也复用
+ROI 掩码（`pseudocolor_u16` 直接读 uint16，不再转整张 float32）；
+写盘阶段检测 future 按 `write_workers*2` 背压并整批交给 ingest（慢盘时也保持
+一次 append+fsync），只传递 `(h, w)` 而不持有完整 RGB 解码图；
 journal append+fsync 与 manifest 发布由独立 ingest 线程完成，与下一批 GPU 推理重叠；
 bbox 用行列投影（替代 `np.nonzero`）、RLE 直接编码 bool Fortran 数组、面积从
 RLE 计算，单图写盘 CPU 开销约降 8 倍。write 线程按批合并 journal append+fsync
@@ -468,7 +472,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 234 passed, 7 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 236 passed, 7 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

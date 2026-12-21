@@ -28,12 +28,45 @@ class Detection:
     label: str
     score: float
     box: tuple[float, float, float, float]
-    mask: np.ndarray | None = None  # bool (H, W), image-sized
+    mask: np.ndarray | None = None  # bool (H, W), image-sized (or ROI if mask_bbox set)
     extra: dict = field(default_factory=dict)
+    # When set, ``mask`` is a cropped ROI and this is its (x0, y0, x1, y1)
+    # location in the full image. Keeps queued detections compact without
+    # changing the full-mask contract for engines/consumers that don't crop.
+    mask_bbox: tuple[int, int, int, int] | None = None
 
 
 class EngineError(RuntimeError):
     """Raised when an engine's heavy dependencies are missing or fail."""
+
+
+def crop_detection_masks(dets: list[Detection], h: int, w: int) -> None:
+    """Replace full-image bool masks with tight ROI crops, in place.
+
+    Runs after inference and before futures enter write queues, so queued
+    detections keep only the object's pixels instead of a full HxW bool buffer
+    (2MB at 1080p, 8.3MB at 4K per instance). The full-frame coordinate system
+    is preserved via ``Detection.mask_bbox``.
+    """
+    for det in dets:
+        mask = det.mask
+        if mask is None or getattr(det, "mask_bbox", None) is not None:
+            continue
+        arr = np.asarray(mask)
+        if arr.ndim != 2 or arr.shape != (h, w):
+            continue
+        if arr.dtype != np.bool_:
+            arr = arr > 0
+        rows = np.flatnonzero(arr.any(axis=1))
+        if rows.size == 0:
+            det.mask = np.zeros((0, 0), dtype=bool)
+            det.mask_bbox = (0, 0, 0, 0)
+            continue
+        y0, y1 = int(rows[0]), int(rows[-1]) + 1
+        cols = np.flatnonzero(arr[y0:y1].any(axis=0))
+        x0, x1 = int(cols[0]), int(cols[-1]) + 1
+        det.mask = np.array(arr[y0:y1, x0:x1], dtype=bool, copy=True)
+        det.mask_bbox = (x0, y0, x1, y1)
 
 
 class BaseEngine(ABC):
