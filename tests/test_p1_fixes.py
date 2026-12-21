@@ -1506,3 +1506,26 @@ def test_qa_manifest_errors_use_last_record_per_image(tmp_path):
     ]
     (out / "manifest.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
     assert collect_stats(out)["errors"] == []
+
+
+def test_cli_run_gpus_launches_shards_and_merges(tmp_path):
+    cfg, cfg_path = _viz_project(tmp_path)
+    res = CliRunner().invoke(app, [
+        "run", "-c", str(cfg_path), "--gpus", "2", "--no-resume",
+    ])
+    assert res.exit_code == 0, res.output
+    out = cfg.dataset.out_dir
+    coco = json.loads((out / "annotations.json").read_text(encoding="utf-8"))
+    assert len(coco["images"]) == 2 and len(coco["annotations"]) == 2
+    assert len(list((out / "depth").glob("*.png"))) == 2
+    assert (out / "shards" / "logs" / "shard_0.log").exists()
+    assert (out / "shards" / "logs" / "shard_1.log").exists()
+
+
+def test_cli_run_gpus_conflicts_with_manual_shards(tmp_path):
+    _, cfg_path = _viz_project(tmp_path)
+    res = CliRunner().invoke(app, [
+        "run", "-c", str(cfg_path), "--gpus", "2", "--shard-index", "0",
+        "--shard-count", "2",
+    ])
+    assert res.exit_code == 2

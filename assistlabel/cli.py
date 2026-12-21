@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -189,6 +192,122 @@ def init(
                   "  assistlabel run -c run.yaml")
 
 
+def _select_gpu_devices(count: int) -> list[str]:
+    env = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if env:
+        devices = [d.strip() for d in env.split(",") if d.strip()]
+        if len(devices) < count:
+            err_console.print(
+                f"--gpus {count} requires at least {count} devices in "
+                f"CUDA_VISIBLE_DEVICES (found {len(devices)})"
+            )
+            raise typer.Exit(code=2)
+        return devices[:count]
+    return [str(i) for i in range(count)]
+
+
+def _run_multi_gpu(
+    config: Path, cfg: "RunConfig", *, gpus: int, tasks: str | None,
+    resume: bool, limit: int | None, redo_detect: bool,
+    redo_depth: bool, force: bool, wait_lock: float,
+) -> None:
+    devices = _select_gpu_devices(gpus)
+    root_out = Path(cfg.dataset.out_dir)
+    logs_dir = root_out / "shards" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    cmd_base = [
+        sys.executable, "-m", "assistlabel", "run",
+        "-c", str(config.resolve()), "--shard-count", str(gpus),
+    ]
+    if tasks:
+        cmd_base += ["--tasks", tasks]
+    if not resume:
+        cmd_base.append("--no-resume")
+    if limit is not None:
+        cmd_base += ["--limit", str(limit)]
+    if redo_detect:
+        cmd_base.append("--redo-detect")
+    if redo_depth:
+        cmd_base.append("--redo-depth")
+    if force:
+        cmd_base.append("--force")
+    if wait_lock:
+        cmd_base += ["--wait-lock", str(wait_lock)]
+
+    console.print(
+        f"Launching [cyan]{gpus}[/] GPU workers "
+        f"(devices: {', '.join(devices)}) -> {root_out / 'shards'}"
+    )
+    procs: list[tuple[int, subprocess.Popen, Path, object]] = []
+    try:
+        for i, dev in enumerate(devices):
+            env = os.environ.copy()
+            env["CUDA_VISIBLE_DEVICES"] = dev
+            log_path = logs_dir / f"shard_{i}.log"
+            log_fh = open(log_path, "w", encoding="utf-8")
+            cmd = [*cmd_base, "--shard-index", str(i)]
+            proc = subprocess.Popen(
+                cmd, stdout=log_fh, stderr=subprocess.STDOUT,
+                cwd=str(Path.cwd()), env=env,
+            )
+            procs.append((i, proc, log_path, log_fh))
+        rcs: list[tuple[int, int, Path]] = []
+        for i, proc, log_path, log_fh in procs:
+            rc = proc.wait()
+            log_fh.close()
+            rcs.append((i, rc, log_path))
+    except KeyboardInterrupt:
+        for _i, proc, _lp, log_fh in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        for _i, proc, _lp, log_fh in procs:
+            try:
+                proc.wait(timeout=10)
+            except Exception:  # noqa: BLE001
+                proc.kill()
+            if not log_fh.closed:
+                log_fh.close()
+        err_console.print(
+            "Interrupted - GPU workers stopped; manifests saved for --resume."
+        )
+        raise typer.Exit(code=130) from None
+
+    failed = [(i, rc, lp) for i, rc, lp in rcs if rc != 0]
+    if failed:
+        for i, rc, lp in failed:
+            err_console.print(f"Shard {i} failed (exit {rc}); see {lp}")
+            try:
+                tail = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+                for line in tail:
+                    err_console.print(f"  {line}")
+            except OSError:
+                pass
+        err_console.print(
+            "Fix the failure or rerun the failed shard(s), then run "
+            f"'assistlabel merge-shards -c {config}'."
+        )
+        raise typer.Exit(code=1)
+
+    from .runner import merge_shards
+
+    try:
+        stats = merge_shards(cfg, lock_timeout=wait_lock)
+    except Exception as exc:  # noqa: BLE001
+        err_console.print(f"Merge failed: {exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"Merged [cyan]{stats['shards']}[/] shard(s) -> {root_out}\n"
+        f"  manifest records: {stats['manifest_images']} | detect images: "
+        f"{stats['detect_images']} | depth PNGs: {stats['depth_pngs']}"
+    )
+    if stats["skipped_stale_fragments"]:
+        console.print(
+            f"[yellow]Skipped {stats['skipped_stale_fragments']} fragment(s) from a "
+            "different detect.classes ontology.[/]"
+        )
+    console.print(f"Shard logs: {logs_dir}")
+
+
 @app.command(help="Batch labeling pipeline: resumable, crash-safe; depth+detect in sequence")
 def run(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
@@ -210,6 +329,10 @@ def run(
         1, "--shard-count",
         help="Total shards; each shard writes under <out_dir>/shards/shard_<i> for merge-shards.",
     ),
+    gpus: int = typer.Option(
+        0, "--gpus",
+        help="Launch N GPU shard workers automatically and merge shards when all finish.",
+    ),
 ):
     """Run the batch labeling pipeline (resumable, crash-safe)."""
     from .runner import run_pipeline
@@ -221,8 +344,21 @@ def run(
             "and 0 <= shard_index < shard_count."
         )
         raise typer.Exit(code=2)
+    if gpus < 0:
+        err_console.print(f"--gpus must be >= 1, got {gpus}")
+        raise typer.Exit(code=2)
+    if gpus > 1 and (shard_count != 1 or shard_index != 0):
+        err_console.print("--gpus cannot be combined with --shard-index/--shard-count.")
+        raise typer.Exit(code=2)
     cfg = _load_cfg(config)
     task_list = _parse_task_list(tasks, cfg.tasks)
+    if gpus > 1:
+        _run_multi_gpu(
+            config, cfg, gpus=gpus, tasks=tasks, resume=resume, limit=limit,
+            redo_detect=redo_detect, redo_depth=redo_depth,
+            force=force, wait_lock=wait_lock,
+        )
+        return
     redo = []
     if redo_detect:
         redo.append("detect")
