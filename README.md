@@ -121,7 +121,7 @@ detect:
   conf_thres: 0.5                # 置信度阈值
   max_objects_per_prompt: 50     # 每个提示词最多保留的检测数
   nms_iou: 0.7                   # 类内 NMS
-  # prompt_batch: 8              # 每次 forward 解码的提示词数（默认 8；<16GB 卡可设 4）
+  # prompt_batch: 8              # 每次 forward 解码的提示词数（默认按显存自动：≥40GB 最多 22，≥24GB 最多 16，否则 8）
   # image_batch: 8               # 每批视觉编码的图像数（默认按显存自动：≥40GB→8, ≥20GB→4, ≥12GB→2）
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.0        # polygon Douglas-Peucker 比例（0=精确；0.002 可显著减小 JSON）
@@ -337,7 +337,9 @@ RLE 计算，单图写盘 CPU 开销约降 8 倍。`detect.conf_thres` 调高可
 > 但会带来轻微分数差异（约 0.01~0.03），需要严格复现时保持 `false`。
 > 实测 22 类场景：`prompt_batch` 由 8 调到 12 可再快约 10%（峰值约 10.5GB 显存），
 > `image_batch` 由 1 提到多图合批可再提升约 10~20%（A100 80GB 实测 2 类提示 128 图：
-> 默认 1→20.6s，自动 8→约 18s；显存峰值随提示数/图片数增长，可显式设小避免 OOM）。
+> 默认 1→20.6s，自动 8→17.1s；显存峰值随提示数/图片数增长，可显式设小避免 OOM）。
+> 高显存卡还会自动放宽内部 prompt/decode batch（A100 80GB 再快约 5~6%），
+> 显式配置的 `prompt_batch` / `image_batch` 始终优先。
 
 ---
 

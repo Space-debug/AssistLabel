@@ -1437,3 +1437,36 @@ def test_auto_image_batch_uses_config_or_device_memory(tmp_path):
 
     cfg.detect.image_batch = 3
     assert _auto_image_batch(cfg, engine(80)) == 3
+
+
+def test_auto_detect_batching_prompt_and_decode_defaults(tmp_path):
+    from assistlabel.runner import _auto_detect_batching
+    from assistlabel.core.config import RunConfig
+    from types import SimpleNamespace
+
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(tmp_path / "raw"), "out_dir": str(tmp_path / "out")},
+        "detect": {"classes": {"car": "car"}},
+    })
+
+    def engine(mem_gb, params):
+        fake_torch = SimpleNamespace(
+            cuda=SimpleNamespace(get_device_properties=lambda dev: SimpleNamespace(
+                total_memory=int(mem_gb * (1024 ** 3))
+            ))
+        )
+        return SimpleNamespace(_torch=fake_torch, device="cuda", params=params)
+
+    e80 = engine(80, {"prompt_batch": 8})
+    _auto_detect_batching(cfg, e80, 22)
+    assert e80.params["prompt_batch"] == 22 and e80.params["decode_batch"] == 64
+
+    e24 = engine(24, {"prompt_batch": 8})
+    _auto_detect_batching(cfg, e24, 22)
+    assert e24.params["prompt_batch"] == 16 and e24.params["decode_batch"] == 32
+
+    # explicit prompt_batch wins; decode_batch still auto-set when absent
+    cfg.detect.prompt_batch = 6
+    e_exp = engine(80, {"prompt_batch": 6})
+    _auto_detect_batching(cfg, e_exp, 22)
+    assert e_exp.params["prompt_batch"] == 6 and e_exp.params["decode_batch"] == 64

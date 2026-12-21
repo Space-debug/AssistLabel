@@ -100,7 +100,8 @@ class DetectCfg(BaseModel):
     prompt_batch: int | None = Field(
         default=None,
         ge=1,
-        description="Prompts decoded per forward; None = engine default (8). "
+        description="Prompts decoded per forward; None = VRAM-aware default "
+        "(up to 22 on >=40GB, 16 on >=24GB, engine default 8 below). "
         "Lower on <16GB GPUs; OOM automatically falls back to halved batches",
     )
     image_batch: int | None = Field(

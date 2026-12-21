@@ -912,17 +912,23 @@ def _load_coco_or_recover(coco_path: Path) -> dict[str, Any]:
         return {"images": [], "annotations": [], "categories": []}
 
 
+def _device_memory_gb(engine: BaseEngine) -> float | None:
+    torch = getattr(engine, "_torch", None)
+    if getattr(engine, "device", "") != "cuda" or torch is None:
+        return None
+    try:
+        props = torch.cuda.get_device_properties(engine.device)
+        return float(props.total_memory) / (1024 ** 3)
+    except Exception:  # noqa: BLE001 - CPU/mock engines or missing CUDA
+        return None
+
+
 def _auto_image_batch(cfg: RunConfig, engine: BaseEngine) -> int:
     """Explicit ``detect.image_batch`` or a conservative VRAM-based default."""
     if cfg.detect.image_batch is not None:
         return max(1, int(cfg.detect.image_batch))
-    torch = getattr(engine, "_torch", None)
-    if getattr(engine, "device", "") != "cuda" or torch is None:
-        return 1
-    try:
-        props = torch.cuda.get_device_properties(engine.device)
-        mem_gb = float(props.total_memory) / (1024 ** 3)
-    except Exception:  # noqa: BLE001 - CPU/mock engines or missing CUDA
+    mem_gb = _device_memory_gb(engine)
+    if mem_gb is None:
         return 1
     if mem_gb >= 40:
         return 8
@@ -931,6 +937,30 @@ def _auto_image_batch(cfg: RunConfig, engine: BaseEngine) -> int:
     if mem_gb >= 12:
         return 2
     return 1
+
+
+def _auto_detect_batching(
+    cfg: RunConfig, engine: BaseEngine, n_prompts: int
+) -> None:
+    """Apply VRAM-aware prompt/decode batch defaults when not configured.
+
+    Larger batches reduce SAM3 decoder launch/under-utilization overhead on
+    high-VRAM GPUs; explicit ``detect.prompt_batch`` always wins. The fast
+    mask decoder keeps peak memory moderate (~20-28GB at 80GB-class settings).
+    """
+    if not isinstance(getattr(engine, "params", None), dict):
+        return
+    mem_gb = _device_memory_gb(engine)
+    if mem_gb is None:
+        return
+    if cfg.detect.prompt_batch is None and mem_gb >= 24:
+        cap = 22 if mem_gb >= 40 else 16
+        engine.params["prompt_batch"] = max(1, min(n_prompts, cap))
+    if engine.params.get("decode_batch") is None:
+        if mem_gb >= 40:
+            engine.params["decode_batch"] = 64
+        elif mem_gb >= 24:
+            engine.params["decode_batch"] = 32
 
 
 class _DetectInference:
@@ -947,6 +977,7 @@ class _DetectInference:
         self.engine = engine
         self.prompt_texts = prompt_texts
         self.conf_floor = conf_floor
+        _auto_detect_batching(cfg, engine, len(prompt_texts))
         self.runtime_image_batch = _auto_image_batch(cfg, engine)
         self.fallback_warned = False
         self.batch_warned = False
