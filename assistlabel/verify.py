@@ -127,109 +127,44 @@ def _verify_detect_store(
         category_ids = {
             c.get("id") for c in stored_cats if isinstance(c, dict)
         }
-    hash_tasks: list[tuple[int, str, str]] = []
-    dims_tasks: list[tuple[int, str, Path, tuple[int, int]]] = []
-    prepared = []
-    for i, (key, rec) in enumerate(records):
+    expected: dict[str, tuple[str, dict, object, object]] = {}
+    for key, rec in records:
         entry = rec.get("tasks", {}).get("detect", {})
         rel = relative_image_name(key, cfg.dataset.image_dir)
-        frag = None
-        try:
-            frag = store.get_annotation(rel)
-        except Exception as exc:  # noqa: BLE001 - corrupt compressed/JSON payload
+        expected[rel] = (
+            key, entry, entry.get("n_objects"), entry.get("source_image_hash")
+        )
+    seen: set[str] = set()
+    hash_tasks: list[tuple[str, str]] = []
+    dims_tasks: list[tuple[str, Path, int, int]] = []
+
+    # Single streaming pass over SQLite fragments instead of one point query
+    # per image: avoids N queries/repeated index lookups on large datasets.
+    for rel, frag in store.iter_annotations():
+        info = expected.get(rel)
+        if info is None:
+            continue
+        seen.add(rel)
+        key, entry, expected_n, stored_hash = info
+        if not isinstance(frag, dict):
             issues.append(Issue(
                 key, "detect", "corrupt",
-                f"annotation payload unreadable: {exc}",
+                f"annotation fragment {rel} is not an object",
             ))
             continue
-        if frag is None:
-            issues.append(Issue(
-                key, "detect", "missing",
-                f"annotation fragment {rel} not found in state store",
-            ))
-            continue
-        expected = entry.get("n_objects")
-        stored_hash = entry.get("source_image_hash")
-        prepared.append((i, key, rel, frag, entry, expected))
-        source = Path(key)
-        if stored_hash and source.exists():
-            hash_tasks.append((i, key, stored_hash))
-        if deep:
-            dims_tasks.append((i, key, source, (
-                int((frag.get("image") or {}).get("width", 0) or 0),
-                int((frag.get("image") or {}).get("height", 0) or 0),
-            )))
-
-    stale_by_idx: dict[int, Issue] = {}
-
-    def _check_stale(task: tuple[int, str, str]) -> None:
-        idx, key, stored_hash = task
-        try:
-            changed = file_hash(key) != stored_hash
-        except OSError:
-            changed = False
-        if changed:
-            stale_by_idx[idx] = Issue(
-                key, "detect", "stale", "source image changed since labeling",
-            )
-
-    if hash_tasks:
-        if workers > 1 and len(hash_tasks) > 1:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                list(pool.map(_check_stale, hash_tasks))
-        else:
-            for task in hash_tasks:
-                _check_stale(task)
-
-    dims_by_idx: dict[int, Issue] = {}
-
-    def _check_dims(task) -> None:
-        idx, key, source, (w, h) = task
-        if w <= 0 or h <= 0 or not source.exists():
-            return
-        dims = image_dimensions(source)
-        if dims is None:
-            return
-        sw, sh = dims
-        if (sw, sh) != (w, h):
-            dims_by_idx[idx] = Issue(
-                key, "detect", "mismatch",
-                f"annotation image size {w}x{h} differs from source {sw}x{sh}",
-            )
-
-    if dims_tasks:
-        if workers > 1 and len(dims_tasks) > 1:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                list(pool.map(_check_dims, dims_tasks))
-        else:
-            for task in dims_tasks:
-                _check_dims(task)
-
-    if deep:
-        try:
-            problems = store.integrity_check(quick=True)
-        except Exception as exc:  # noqa: BLE001
-            problems = [str(exc)]
-        if problems:
-            issues.append(Issue(
-                records[0][0], "detect", "corrupt",
-                "SQLite integrity check failed: " + "; ".join(problems[:3]),
-            ))
-
-    for i, key, rel, frag, entry, expected in prepared:
         anns = frag.get("annotations")
         if not isinstance(anns, list):
             issues.append(Issue(
                 key, "detect", "invalid", "fragment annotations is not a list"
             ))
             anns = []
-        if isinstance(expected, int) and len(anns) != expected:
+        if isinstance(expected_n, int) and len(anns) != expected_n:
             issues.append(Issue(
                 key, "detect", "mismatch",
-                f"manifest n_objects={expected} but store fragment has {len(anns)}",
+                f"manifest n_objects={expected_n} but store fragment has {len(anns)}",
             ))
+        image = frag.get("image") if isinstance(frag.get("image"), dict) else {}
         if validate_annotations:
-            image = frag.get("image") or {}
             dims = (
                 int(image.get("width", 0) or 0),
                 int(image.get("height", 0) or 0),
@@ -248,12 +183,6 @@ def _verify_detect_store(
                 if extra > 0:
                     detail += f"; ... (+{extra} more)"
                 issues.append(Issue(key, "detect", "invalid", detail))
-        stale = stale_by_idx.get(i)
-        if stale is not None:
-            issues.append(stale)
-        dims_issue = dims_by_idx.get(i)
-        if dims_issue is not None:
-            issues.append(dims_issue)
         if deep:
             for field in ("ontology_hash", "ontology_order_hash"):
                 h_entry = entry.get(field)
@@ -263,6 +192,80 @@ def _verify_detect_store(
                         key, "detect", "mismatch",
                         f"task {field} differs from annotation fragment",
                     ))
+        source = Path(key)
+        if stored_hash and source.exists():
+            hash_tasks.append((key, str(stored_hash)))
+        if deep:
+            w = int(image.get("width", 0) or 0)
+            h = int(image.get("height", 0) or 0)
+            if w > 0 and h > 0 and source.exists():
+                dims_tasks.append((key, source, w, h))
+
+    for rel, (key, _entry, _expected_n, _stored_hash) in expected.items():
+        if rel not in seen:
+            issues.append(Issue(
+                key, "detect", "missing",
+                f"annotation fragment {rel} not found in state store",
+            ))
+
+    stale_by_key: dict[str, Issue] = {}
+
+    def _check_stale(task: tuple[str, str]) -> None:
+        key, stored_hash = task
+        try:
+            changed = file_hash(key) != stored_hash
+        except OSError:
+            changed = False
+        if changed:
+            stale_by_key[key] = Issue(
+                key, "detect", "stale", "source image changed since labeling",
+            )
+
+    if hash_tasks:
+        if workers > 1 and len(hash_tasks) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_check_stale, hash_tasks))
+        else:
+            for task in hash_tasks:
+                _check_stale(task)
+
+    dims_by_key: dict[str, Issue] = {}
+
+    def _check_dims(task) -> None:
+        key, source, w, h = task
+        dims = image_dimensions(source)
+        if dims is None:
+            return
+        sw, sh = dims
+        if (sw, sh) != (w, h):
+            dims_by_key[key] = Issue(
+                key, "detect", "mismatch",
+                f"annotation image size {w}x{h} differs from source {sw}x{sh}",
+            )
+
+    if dims_tasks:
+        if workers > 1 and len(dims_tasks) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_check_dims, dims_tasks))
+        else:
+            for task in dims_tasks:
+                _check_dims(task)
+
+    if stale_by_key:
+        issues.extend(stale_by_key.values())
+    if dims_by_key:
+        issues.extend(dims_by_key.values())
+
+    if deep:
+        try:
+            problems = store.integrity_check(quick=True)
+        except Exception as exc:  # noqa: BLE001
+            problems = [str(exc)]
+        if problems:
+            issues.append(Issue(
+                records[0][0], "detect", "corrupt",
+                "SQLite integrity check failed: " + "; ".join(problems[:3]),
+            ))
     return issues
 
 

@@ -417,6 +417,10 @@ assistlabel help models download  # 多级子命令
     `mark_many` 合并为单事务（legacy manifest 仍逐条 mark）；崩溃后由 SQLite 恢复，
     `--resume` 不再扫描/压缩 JSONL 日志。WAL 配置 `journal_size_limit`、`wal_autocheckpoint`，
     `save()` 执行 `wal_checkpoint(TRUNCATE)` 回收 WAL。
+  - 大库扩展性：`records` 迭代按 256 图像分块读取（不再 `fetchall()` 全表），
+    `merge_shards` 流式分块合并并直接复制已压缩 payload（无需解压/重压）；
+    `verify --deep` 单遍流式遍历 annotations 而非逐图点查；detect payload 的
+    JSON 编码与 zlib 压缩都在写线程池并行完成，ingest 线程只做事务提交。
   - 磁盘占用：128 图真实 SAM3 标注（raw journal 19.3MB）zlib 压缩后约 6.1MB（3.15×）；8 图真实
     v2.0 三文件共 4.5MB → v2.1 单 `state.sqlite3` 约 524KB（约 8.6× 减少）。
   - 按需导出：`status`/`verify`/`validate`/`viz`/`export --format yolo|yolo-seg|labelme` 直接读 SQLite；
@@ -684,7 +688,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 324 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 327 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

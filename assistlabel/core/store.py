@@ -55,6 +55,11 @@ def _encode_payload(raw: bytes) -> tuple[bytes, int]:
     return raw, 0
 
 
+def encode_annotation_payload(raw: bytes) -> tuple[bytes, int]:
+    """Public wrapper used by detect write workers to compress off ingest."""
+    return _encode_payload(raw)
+
+
 def _decode_payload(blob: bytes | memoryview | None, encoding: int | None) -> bytes:
     raw = bytes(blob or b"")
     if int(encoding or 0) == 1:
@@ -110,13 +115,22 @@ class _RecordView:
     def __init__(self, store: "RunStore"):
         self._store = store
 
+    _CHUNK = 256
+
     def __iter__(self) -> Iterator[str]:
-        with self._store._mu:
-            rows = self._store._conn.execute(
-                "SELECT key FROM images ORDER BY key"
-            ).fetchall()
-        for (key,) in rows:
-            yield key
+        last = ""
+        chunk = self._CHUNK
+        while True:
+            with self._store._mu:
+                rows = self._store._conn.execute(
+                    "SELECT key FROM images WHERE key > ? ORDER BY key LIMIT ?",
+                    (last, chunk),
+                ).fetchall()
+            if not rows:
+                return
+            last = rows[-1][0]
+            for (key,) in rows:
+                yield key
 
     def __len__(self) -> int:
         with self._store._mu:
@@ -137,28 +151,39 @@ class _RecordView:
         return list(iter(self))
 
     def _iter_joined(self) -> Iterator[tuple[str, dict[str, Any]]]:
-        with self._store._mu:
-            rows = self._store._conn.execute(
-                "SELECT i.key, i.total_objects, t.task, t.status, t.seconds, "
-                "t.error, t.extras FROM images i LEFT JOIN tasks t "
-                "ON i.key = t.image_key ORDER BY i.key, t.task"
-            ).fetchall()
-        current_key = None
-        current: dict[str, Any] | None = None
-        total_objects = 0
-        for key, total, task, status, seconds, error, extras in rows:
-            if current is None or key != current_key:
-                if current is not None:
-                    yield current_key, current
-                current_key = key
-                total_objects = int(total or 0)
-                current = {"image": key, "tasks": {}, "total_objects": total_objects}
-            if task is not None:
-                current["tasks"][task] = _task_entry_from_row(
+        """Stream image records in bounded chunks (no full-table fetchall)."""
+        last = ""
+        chunk = self._CHUNK
+        while True:
+            with self._store._mu:
+                rows = self._store._conn.execute(
+                    "SELECT key, total_objects FROM images WHERE key > ? "
+                    "ORDER BY key LIMIT ?",
+                    (last, chunk),
+                ).fetchall()
+                if not rows:
+                    return
+                last = rows[-1][0]
+                keys = [row[0] for row in rows]
+                placeholders = ",".join("?" for _ in keys)
+                task_rows = self._store._conn.execute(
+                    "SELECT image_key, task, status, seconds, error, extras "
+                    f"FROM tasks WHERE image_key IN ({placeholders}) "
+                    "ORDER BY image_key, task",
+                    keys,
+                ).fetchall()
+            tasks_by_key: dict[str, dict[str, Any]] = {}
+            for key, task, status, seconds, error, extras in task_rows:
+                bucket = tasks_by_key.setdefault(key, {})
+                bucket[task] = _task_entry_from_row(
                     status, seconds, error, extras
                 )
-        if current is not None:
-            yield current_key, current
+            for key, total in rows:
+                yield key, {
+                    "image": key,
+                    "tasks": tasks_by_key.get(key, {}),
+                    "total_objects": int(total or 0),
+                }
 
     def values(self) -> Iterator[dict[str, Any]]:
         for _key, rec in self._iter_joined():
@@ -825,34 +850,37 @@ class RunStore:
             rec = {"image": str(image_key), "tasks": {}, "total_objects": 0}
         return rec
 
+    def _upsert_record_in_tx(
+        self, key: str, rec: dict[str, Any], now: float
+    ) -> None:
+        tasks = rec.get("tasks") if isinstance(rec.get("tasks"), dict) else {}
+        total_objects = int(rec.get("total_objects", 0) or 0)
+        self._conn.execute(
+            "INSERT INTO images(key, file_name, total_objects, updated) "
+            "VALUES(?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+            "total_objects=excluded.total_objects, updated=excluded.updated",
+            (key, Path(key).name, total_objects, now),
+        )
+        self._conn.execute("DELETE FROM tasks WHERE image_key=?", (key,))
+        for task, entry in tasks.items():
+            if not isinstance(entry, dict):
+                continue
+            extra = dict(entry)
+            status = str(extra.pop("status", STATUS_PENDING))
+            seconds, error, extras_json = self._split_extra(extra)
+            self._conn.execute(
+                "INSERT OR REPLACE INTO tasks(image_key, task, status, "
+                "seconds, error, extras, updated) VALUES(?,?,?,?,?,?,?)",
+                (key, str(task), status, seconds, error, extras_json, now),
+            )
+
     def upsert_record(self, image_key: str, rec: dict[str, Any]) -> None:
         key = str(image_key)
         now = time.time()
-        tasks = rec.get("tasks") if isinstance(rec.get("tasks"), dict) else {}
-        total_objects = int(rec.get("total_objects", 0) or 0)
         with self._mu:
             self._conn.execute("BEGIN")
             try:
-                self._conn.execute(
-                    "INSERT INTO images(key, file_name, total_objects, updated) "
-                    "VALUES(?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
-                    "total_objects=excluded.total_objects, updated=excluded.updated",
-                    (key, Path(key).name, total_objects, now),
-                )
-                self._conn.execute(
-                    "DELETE FROM tasks WHERE image_key=?", (key,)
-                )
-                for task, entry in tasks.items():
-                    if not isinstance(entry, dict):
-                        continue
-                    extra = dict(entry)
-                    status = str(extra.pop("status", STATUS_PENDING))
-                    seconds, error, extras_json = self._split_extra(extra)
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO tasks(image_key, task, status, "
-                        "seconds, error, extras, updated) VALUES(?,?,?,?,?,?,?)",
-                        (key, str(task), status, seconds, error, extras_json, now),
-                    )
+                self._upsert_record_in_tx(key, rec, now)
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
@@ -994,17 +1022,25 @@ class RunStore:
         with self._mu:
             self._conn.execute("BEGIN")
             try:
-                for image_key, fragment, task_extra, raw_line in rows:
+                for row in rows:
+                    if len(row) >= 5:
+                        image_key, fragment, task_extra, raw_line, enc_in = row[:5]
+                    else:
+                        image_key, fragment, task_extra, raw_line = row
+                        enc_in = None
                     key = str(image_key)
                     image = fragment.get("image") or {}
                     name = str(image.get("file_name") or "")
                     width = int(image.get("width", 0) or 0)
                     height = int(image.get("height", 0) or 0)
-                    if raw_line is not None:
-                        raw = bytes(raw_line).rstrip(b"\r\n")
+                    if raw_line is not None and enc_in is not None:
+                        payload, encoding = bytes(raw_line), int(enc_in)
                     else:
-                        raw = _compact_dumps(fragment).encode("utf-8")
-                    payload, encoding = _encode_payload(raw)
+                        if raw_line is not None:
+                            raw = bytes(raw_line).rstrip(b"\r\n")
+                        else:
+                            raw = _compact_dumps(fragment).encode("utf-8")
+                        payload, encoding = _encode_payload(raw)
                     ont = fragment.get("ontology_hash")
                     order = fragment.get("ontology_order_hash")
                     extra = dict(task_extra)
@@ -1268,6 +1304,26 @@ class RunStore:
             for name, width, height in rows
         ]
 
+    def iter_raw_annotation_rows(
+        self, *, chunk_size: int = 256
+    ) -> Iterator[tuple]:
+        """Stream raw annotation rows (compressed payload untouched)."""
+        last = ""
+        while True:
+            with self._mu:
+                rows = self._conn.execute(
+                    "SELECT file_name, image_key, width, height, ontology_hash, "
+                    "ontology_order_hash, payload, encoding, updated "
+                    "FROM annotations WHERE file_name > ? ORDER BY file_name "
+                    "LIMIT ?",
+                    (last, int(chunk_size)),
+                ).fetchall()
+            if not rows:
+                return
+            last = rows[-1][0]
+            for row in rows:
+                yield row
+
     def merge_from_store(
         self,
         other_path: str | Path,
@@ -1278,10 +1334,9 @@ class RunStore:
     ) -> tuple[int, int, int]:
         """Merge another RunStore (e.g. shard DB) into this one.
 
-        Returns ``(records_merged, annotations_merged)``. Task rows/images are
-        upserted (this store's newer rows win for duplicate keys because shard
-        images are disjoint); annotations are filtered by ontology and stored
-        compressed.
+        Streaming/chunked both for records and raw compressed annotation
+        payloads (no decompress/recompress when merging); returns
+        ``(records_merged, annotations_merged, skipped_stale)``.
         """
         other = RunStore(
             other_path, lock=False, migrate_legacy=False,
@@ -1290,54 +1345,85 @@ class RunStore:
         annotations = 0
         skipped = 0
         try:
+            now = time.time()
+            chunk_records: list[tuple[str, dict[str, Any]]] = []
             for key, rec in other.records.items():
-                self.upsert_record(key, rec)
-                records += 1
-            with other._mu:
-                rows = other._conn.execute(
-                    "SELECT file_name, image_key, width, height, ontology_hash, "
-                    "ontology_order_hash, payload, encoding, updated "
-                    "FROM annotations ORDER BY file_name"
-                ).fetchall()
-            with self._mu:
-                self._conn.execute("BEGIN")
-                try:
-                    for (name, image_key, width, height, ont, order, payload,
-                         encoding, updated) in rows:
-                        if drop_stale:
-                            same_ont = ont == ontology_hash
-                            same_order = (
-                                ontology_order_hash is None
-                                or order is None
-                                or order == ontology_order_hash
-                            )
-                            if not (same_ont and same_order):
-                                skipped += 1
-                                continue
-                        raw = _decode_payload(payload, encoding)
-                        comp, enc = _encode_payload(raw)
-                        self._conn.execute(
-                            "INSERT INTO annotations(file_name, image_key, width, "
-                            "height, ontology_hash, ontology_order_hash, payload, "
-                            "encoding, updated) VALUES(?,?,?,?,?,?,?,?,?) "
-                            "ON CONFLICT(file_name) DO UPDATE SET "
-                            "image_key=excluded.image_key, width=excluded.width, "
-                            "height=excluded.height, "
-                            "ontology_hash=excluded.ontology_hash, "
-                            "ontology_order_hash=excluded.ontology_order_hash, "
-                            "payload=excluded.payload, encoding=excluded.encoding, "
-                            "updated=excluded.updated",
-                            (name, image_key, width, height, ont, order,
-                             comp, enc, updated),
-                        )
-                        annotations += 1
-                    self._conn.execute("COMMIT")
-                except BaseException:
-                    self._conn.execute("ROLLBACK")
-                    raise
+                chunk_records.append((key, rec))
+                if len(chunk_records) >= 256:
+                    with self._mu:
+                        self._conn.execute("BEGIN")
+                        try:
+                            for k, r in chunk_records:
+                                self._upsert_record_in_tx(k, r, now)
+                            self._conn.execute("COMMIT")
+                        except BaseException:
+                            self._conn.execute("ROLLBACK")
+                            raise
+                    records += len(chunk_records)
+                    chunk_records.clear()
+            if chunk_records:
+                with self._mu:
+                    self._conn.execute("BEGIN")
+                    try:
+                        for k, r in chunk_records:
+                            self._upsert_record_in_tx(k, r, now)
+                        self._conn.execute("COMMIT")
+                    except BaseException:
+                        self._conn.execute("ROLLBACK")
+                        raise
+                records += len(chunk_records)
+
+            pending_ann: list[tuple] = []
+            for row in other.iter_raw_annotation_rows():
+                name, image_key, width, height, ont, order, payload, enc, updated = row
+                if drop_stale:
+                    same_ont = ont == ontology_hash
+                    same_order = (
+                        ontology_order_hash is None
+                        or order is None
+                        or order == ontology_order_hash
+                    )
+                    if not (same_ont and same_order):
+                        skipped += 1
+                        continue
+                pending_ann.append((
+                    name, image_key, width, height, ont, order,
+                    payload, enc, updated,
+                ))
+                if len(pending_ann) >= 256:
+                    annotations += self._insert_raw_annotations(pending_ann)
+                    pending_ann.clear()
+            if pending_ann:
+                annotations += self._insert_raw_annotations(pending_ann)
         finally:
             other.release()
         return records, annotations, skipped
+
+    def _insert_raw_annotations(self, rows: list[tuple]) -> int:
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                for (name, image_key, width, height, ont, order,
+                     payload, enc, updated) in rows:
+                    self._conn.execute(
+                        "INSERT INTO annotations(file_name, image_key, width, "
+                        "height, ontology_hash, ontology_order_hash, payload, "
+                        "encoding, updated) VALUES(?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(file_name) DO UPDATE SET "
+                        "image_key=excluded.image_key, width=excluded.width, "
+                        "height=excluded.height, "
+                        "ontology_hash=excluded.ontology_hash, "
+                        "ontology_order_hash=excluded.ontology_order_hash, "
+                        "payload=excluded.payload, encoding=excluded.encoding, "
+                        "updated=excluded.updated",
+                        (name, image_key, width, height, ont, order,
+                         payload, enc, updated),
+                    )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+        return len(rows)
 
     def export_manifest(self, path: str | Path | None = None) -> Path:
         target = Path(path) if path is not None else (

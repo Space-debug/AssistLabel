@@ -426,3 +426,96 @@ def test_store_mark_many_batches_and_rolls_back(tmp_path):
         assert not store.is_done("/x/e.png", "depth")
     finally:
         store.release()
+
+
+def test_store_streaming_merge_chunks_and_preserves_compression(tmp_path):
+    src = RunStore(tmp_path / "src.sqlite3")
+    dst = RunStore(tmp_path / "dst.sqlite3")
+    try:
+        for i in range(300):
+            key = f"/x/img_{i:04d}.png"
+            src.mark(key, "depth", "done", seconds=0.1, depth_width=24)
+            frag = {
+                "image": {"file_name": f"img_{i:04d}.png", "width": 24, "height": 20},
+                "ontology_hash": "h", "ontology_order_hash": "o",
+                "annotations": [{
+                    "category_id": 1, "bbox": [1, 1, 10, 10],
+                    "segmentation": [[1.0, 1.0] * 100],
+                    "score": 0.9,
+                }],
+            }
+            src.put_annotation(frag, image_key=key)
+        src.release()
+        src = RunStore(tmp_path / "src.sqlite3")
+        assert dst.merge_from_store(
+            tmp_path / "src.sqlite3", ontology_hash="h",
+            ontology_order_hash="o", drop_stale=True,
+        ) == (300, 300, 0)
+        # streaming records reader covers all pages with tasks intact
+        recs = list(dst.records.values())
+        assert len(recs) == 300
+        assert all(r["tasks"]["depth"]["status"] == "done" for r in recs)
+        assert dst.annotation_count() == 300
+        enc = dst._conn.execute(
+            "SELECT DISTINCT encoding FROM annotations"
+        ).fetchall()
+        assert enc == [(1,)]
+        frag = dst.get_annotation("img_0150.png")
+        assert frag["annotations"][0]["score"] == 0.9
+        # stale ontology filtered on merge
+        other = RunStore(tmp_path / "other.sqlite3")
+        try:
+            other.put_annotation({
+                "image": {"file_name": "stale.png", "width": 1, "height": 1},
+                "ontology_hash": "old", "annotations": [],
+            })
+        finally:
+            other.release()
+        assert dst.merge_from_store(
+            tmp_path / "other.sqlite3", ontology_hash="h",
+            ontology_order_hash="o", drop_stale=True,
+        )[2] == 1
+        assert not dst.has_annotation("stale.png")
+    finally:
+        src.release()
+        dst.release()
+
+
+def test_verify_store_single_pass_no_point_queries(tmp_path, monkeypatch):
+    from assistlabel.core.store import RunStore as Store
+
+    cfg, _ = _project(tmp_path, tasks=["detect"])
+    assert run_pipeline(cfg, ["detect"], resume=False).failed == 0
+
+    def boom(self, file_name):
+        raise AssertionError("verify must stream annotations, not point-query")
+
+    monkeypatch.setattr(Store, "get_annotation", boom)
+    assert verify_outputs(cfg, deep=True) == []
+
+
+def test_detect_write_worker_returns_precompressed_for_store(tmp_path):
+    from assistlabel import runner as R
+    from assistlabel.core.store import RunStore
+
+    store = RunStore(tmp_path / "state.sqlite3")
+    try:
+        def write(_path, _size, _dets):
+            return {
+                "image": {"file_name": "a.png", "width": 24, "height": 20},
+                "annotations": [{
+                    "category_id": 1, "bbox": [1, 1, 10, 10],
+                    "segmentation": [[1.0, 1.0] * 100], "score": 0.9,
+                }],
+            }
+
+        res = R._detect_write_worker(
+            write, store, "h", "o", tmp_path / "a.png", (20, 24), []
+        )
+        assert len(res) == 6
+        _path, ok, err, stored, payload, encoding = res
+        assert ok and err is None and stored is not None
+        assert encoding == 1 and len(payload) > 0
+        assert payload != R.fragment_line_bytes(stored).rstrip(b"\r\n")
+    finally:
+        store.release()

@@ -53,7 +53,9 @@ from .core.geometry import mask_to_coco_segmentation_with_bbox
 from .core.pipeline import STATUS_DONE, STATUS_FAILED, Manifest, RunReport, run_image_tasks
 from .core.resources import available_cpu_count, max_auto_workers
 from .core.scheduler import UnifiedScheduler, build_work_plan
-from .core.store import RunStore, open_read_store, store_path
+from .core.store import (
+    RunStore, encode_annotation_payload, open_read_store, store_path,
+)
 
 from .core.registry import ModelRegistry
 from .engines.mock import MockDepthEngine, MockDetectEngine
@@ -2358,7 +2360,7 @@ def _detect_write_worker(
     write: Callable[..., dict[str, Any]], manifest: Manifest, ontology_hash: str,
     ontology_order_hash: str, image_path: Path, image_size: tuple[int, int],
     dets: list[Detection],
-) -> tuple[str, bool, str | None, dict[str, Any] | None, bytes | None]:
+) -> tuple[str, bool, str | None, dict[str, Any] | None, bytes | None, int | None]:
     """Runs inside the write pool: encodes the COCO fragment + JSON line.
 
     JSON serialization runs here in the write pool (overlapping GPU inference)
@@ -2369,15 +2371,20 @@ def _detect_write_worker(
     try:
         fragment = write(image_path, image_size, dets)
         if not fragment:
-            return str(image_path), True, None, None, None
+            return str(image_path), True, None, None, None, None
         stored = _build_journal_fragment(
             fragment, ontology_hash, ontology_order_hash
         )
         raw = fragment_line_bytes(stored)
-        return str(image_path), True, None, stored, raw
+        if hasattr(manifest, "record_detect_batch"):
+            # SQLite mode: compress in the write pool (parallel workers) so
+            # the single ingest thread only serializes DB transactions.
+            payload, encoding = encode_annotation_payload(raw.rstrip(b"\r\n"))
+            return str(image_path), True, None, stored, payload, encoding
+        return str(image_path), True, None, stored, raw, None
     except Exception as exc:  # noqa: BLE001
         manifest.mark(str(image_path), "detect", STATUS_FAILED, error=str(exc))
-        return str(image_path), False, str(exc), None, None
+        return str(image_path), False, str(exc), None, None, None
 
 
 def _coco_images_covered(
@@ -3042,10 +3049,11 @@ class _DetectPhase:
         """Persist each fragment, then publish ``done``; advance progress."""
         n = 0
         ready: list[
-            tuple[str, float | None, str | None, dict | None, bytes | None, str, int]
+            tuple[str, float | None, str | None, dict | None, bytes | None,
+                  str, int, int | None]
         ] = []
         for f in done:
-            path, ok, err, stored, raw_line = f.result()
+            path, ok, err, stored, raw_line, encoding = f.result()
             sec = self.detect_seconds.pop(path, None)
             digest = self.source_hashes.pop(path, None)
             n += 1
@@ -3059,12 +3067,14 @@ class _DetectPhase:
             if stored:
                 name = stored["image"]["file_name"]
                 n_objects = len(stored.get("annotations", []))
-            ready.append((path, sec, digest, stored, raw_line, name, n_objects))
+            ready.append((
+                path, sec, digest, stored, raw_line, name, n_objects, encoding
+            ))
 
         if self.store is not None:
             batch_rows: list[tuple] = []
             direct_marks: list[tuple[str, dict]] = []
-            for path, sec, digest, stored, raw_line, name, n_objects in ready:
+            for path, sec, digest, stored, raw_line, name, n_objects, encoding in ready:
                 extra = {
                     "n_objects": n_objects,
                     "ontology_hash": self.ontology_hash,
@@ -3082,7 +3092,12 @@ class _DetectPhase:
                     except OSError:
                         pass
                 if stored is not None and name:
-                    batch_rows.append((path, stored, extra, raw_line))
+                    if encoding is not None:
+                        batch_rows.append((
+                            path, stored, extra, raw_line, encoding
+                        ))
+                    else:
+                        batch_rows.append((path, stored, extra, raw_line))
                 else:
                     direct_marks.append((path, extra))
             try:
@@ -3124,7 +3139,7 @@ class _DetectPhase:
                 write_error = f"journal write failed: {exc}"
         pos_iter = iter(positions) if positions is not None else None
 
-        for path, sec, digest, stored, _raw, name, n_objects in ready:
+        for path, sec, digest, stored, _raw, name, n_objects, _enc in ready:
             if stored is not None:
                 if pos_iter is None:
                     error = write_error or "journal write failed"
