@@ -28,3 +28,29 @@ def test_weight_dtype_uses_bf16_on_cuda_only():
     assert weight_dtype(fake_torch, "cuda", True) == "bf16"
     assert weight_dtype(fake_torch, "cuda", False) == "fp32"
     assert weight_dtype(fake_torch, "cpu", True) == "fp32"
+
+
+def test_sam3_repeat_vision_only_repeats_encoder_level():
+    import types
+
+    from assistlabel.engines.sam3 import Sam3Engine
+
+    class _FakeLevel:
+        def __init__(self, n):
+            self.n = n
+
+        def repeat_interleave(self, count, dim=0):
+            return _FakeLevel(self.n * count)
+
+    engine = Sam3Engine()
+    vision = types.SimpleNamespace(
+        fpn_hidden_states=[_FakeLevel(1) for _ in range(4)],
+        fpn_position_encoding=[_FakeLevel(1) for _ in range(4)],
+    )
+    engine._fast_vision_repeat = True
+    out = engine._repeat_vision(vision, 5)
+    assert [x.n for x in out.fpn_hidden_states] == [1, 1, 5, 1]
+    assert [x.n for x in out.fpn_position_encoding] == [1, 1, 5, 1]
+    engine._fast_vision_repeat = False
+    out2 = engine._repeat_vision(vision, 5)
+    assert [x.n for x in out2.fpn_hidden_states] == [5, 5, 5, 5]

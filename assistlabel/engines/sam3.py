@@ -57,6 +57,8 @@ class Sam3Engine(BaseEngine):
         self._text_cache: dict[str, tuple] = {}
         # tuple(prompts) -> stacked (text_embeds, attention_mask) chunk cache
         self._text_batch_cache: dict[tuple[str, ...], tuple] = {}
+        # fast label-free repeat/broadcast path (see _install_fast_mask_decoder)
+        self._fast_vision_repeat = False
 
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         try:
@@ -107,10 +109,70 @@ class Sam3Engine(BaseEngine):
             dtype=dtype,
             local_files_only=self.resolved_dir is not None,
         ).to(self.device).eval()
+        self._fast_vision_repeat = self._install_fast_mask_decoder()
+
+    def _install_fast_mask_decoder(self) -> bool:
+        """Replace ``Sam3MaskDecoder._embed_pixels`` with a broadcast version.
+
+        The stock implementation clones every backbone feature map and expects
+        them repeated once per prompt. Prompt batching repeats identical image
+        tensors (288x288/144x144 levels) N times just to feed the mask decoder,
+        although ``_embed_pixels`` only needs the finest level's shape and
+        replaces its values with encoder output. Keeping skip levels at image
+        batch size and broadcast-adding them inside the FPN decoder is
+        numerically identical and cuts peak memory/copy traffic substantially.
+        Falls back to the upstream implementation if the model layout differs.
+        """
+        model = self._model
+        torch = self._torch
+        mask_decoder = getattr(model, "mask_decoder", None)
+        pixel_decoder = getattr(mask_decoder, "pixel_decoder", None)
+        if (
+            torch is None or mask_decoder is None or pixel_decoder is None
+            or not hasattr(pixel_decoder, "conv_layers")
+            or not hasattr(pixel_decoder, "norms")
+            or not hasattr(mask_decoder, "_embed_pixels")
+        ):
+            return False
+        functional = torch.nn.functional
+
+        def _embed_pixels(self, backbone_features, encoder_hidden_states):
+            last = backbone_features[-1]
+            height, width = last.shape[-2:]
+            spatial_dim = height * width
+            encoder_visual = encoder_hidden_states[:, :spatial_dim, :]
+            batch_size, _, hidden_size = encoder_visual.shape
+            prev = encoder_visual.transpose(1, 2).reshape(
+                batch_size, hidden_size, height, width
+            )
+            for layer_idx, feat in enumerate(reversed(backbone_features[:-1])):
+                prev = functional.interpolate(
+                    prev, size=feat.shape[-2:], mode="nearest"
+                )
+                if feat.shape[0] == batch_size:
+                    prev = prev + feat
+                elif feat.shape[0] > 0 and batch_size % feat.shape[0] == 0:
+                    # image-major layout: each image's vision features were
+                    # repeated for its prompt chunk consecutively
+                    n_img = feat.shape[0]
+                    m = batch_size // n_img
+                    prev = (
+                        prev.view(n_img, m, *prev.shape[1:]) + feat.unsqueeze(1)
+                    ).reshape(batch_size, *prev.shape[1:])
+                else:
+                    prev = prev + feat  # let PyTorch report shape mismatch
+                prev = pixel_decoder.conv_layers[layer_idx](prev)
+                prev = pixel_decoder.norms[layer_idx](prev)
+                prev = functional.relu(prev)
+            return prev
+
+        mask_decoder._embed_pixels = types.MethodType(_embed_pixels, mask_decoder)
+        return True
 
     def unload(self) -> None:
         self._model = None
         self._processor = None
+        self._fast_vision_repeat = False
         self._text_cache.clear()
         self._text_batch_cache.clear()
         if self._torch is not None and self._torch.cuda.is_available():
@@ -451,16 +513,33 @@ class Sam3Engine(BaseEngine):
         ``fpn_position_encoding`` from ``vision_embeds``; every batch item is an
         independent copy, so this is mathematically identical to separate
         forwards — it just uses the GPU better.
+
+        With the fast mask decoder installed, only the level consumed by the
+        DETR encoder (``fpn_*[:-1][-1]``) is repeated; finer skip levels stay at
+        image batch size and are broadcast-added inside ``_embed_pixels``.
         """
         if count == 1:
             return vision
+        hidden_levels = list(vision.fpn_hidden_states)
+        pos_levels = list(vision.fpn_position_encoding)
+        if (
+            self._fast_vision_repeat
+            and len(hidden_levels) >= 2
+            and len(pos_levels) == len(hidden_levels)
+        ):
+            idx = len(hidden_levels) - 2
+            hidden_levels[idx] = hidden_levels[idx].repeat_interleave(count, dim=0)
+            pos_levels[idx] = pos_levels[idx].repeat_interleave(count, dim=0)
+        else:
+            hidden_levels = [
+                t.repeat_interleave(count, dim=0) for t in hidden_levels
+            ]
+            pos_levels = [
+                t.repeat_interleave(count, dim=0) for t in pos_levels
+            ]
         return types.SimpleNamespace(
-            fpn_hidden_states=[
-                t.repeat_interleave(count, dim=0) for t in vision.fpn_hidden_states
-            ],
-            fpn_position_encoding=[
-                t.repeat_interleave(count, dim=0) for t in vision.fpn_position_encoding
-            ],
+            fpn_hidden_states=hidden_levels,
+            fpn_position_encoding=pos_levels,
             # only forwarded into the output object, never read in the pipeline
             hidden_states=None,
             attentions=None,
