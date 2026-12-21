@@ -122,7 +122,7 @@ detect:
   max_objects_per_prompt: 50     # 每个提示词最多保留的检测数
   nms_iou: 0.7                   # 类内 NMS
   # prompt_batch: 8              # 每次 forward 解码的提示词数（默认 8；<16GB 卡可设 4）
-  # image_batch: 2               # 每批视觉编码的图像数（默认 1；≥24GB 卡可设 2-4）
+  # image_batch: 8               # 每批视觉编码的图像数（默认按显存自动：≥40GB→8, ≥20GB→4, ≥12GB→2）
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.0        # polygon Douglas-Peucker 比例（0=精确；0.002 可显著减小 JSON）
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
@@ -325,7 +325,7 @@ cuDNN benchmark、TF32、按处理分辨率精确分桶批处理、批量推理 
 SAM3 检测阶段：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用；
 多个提示词在 decoder 侧合批（`detect.prompt_batch`，默认 8；<16GB 卡可降到 4，
 OOM 会自动减半重试）；
-可用 `detect.image_batch`（默认 1，≥24GB 卡可试 2-4）把多张图的视觉+解码合批，
+可用 `detect.image_batch`（默认按显存自动：≥40GB→8, ≥20GB→4, ≥12GB→2, 否则 1）把多张图的视觉+解码合批，
 内部按 decoder batch ≤16 自动分组（跨图合批显存增长快，4 图×8 提示约 22GB，
 分组后峰值约 14GB）；解码失败会先减半 `prompt_batch` 重试，再降级逐提示词。
 后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例上采样掩码；写盘阶段
@@ -336,7 +336,8 @@ RLE 计算，单图写盘 CPU 开销约降 8 倍。`detect.conf_thres` 调高可
 > 注：`detect.half: true`（bf16 权重）可省约 1.7GB 显存，速度与 fp32 权重接近，
 > 但会带来轻微分数差异（约 0.01~0.03），需要严格复现时保持 `false`。
 > 实测 22 类场景：`prompt_batch` 由 8 调到 12 可再快约 10%（峰值约 10.5GB 显存），
-> `image_batch: 2` 可再提升约 10~15%（峰值约 14GB），按显存余量调整即可。
+> `image_batch` 由 1 提到多图合批可再提升约 10~20%（A100 80GB 实测 2 类提示 128 图：
+> 默认 1→20.6s，自动 8→约 18s；显存峰值随提示数/图片数增长，可显式设小避免 OOM）。
 
 ---
 

@@ -1409,3 +1409,31 @@ def test_fragment_store_append_durable_fsync(tmp_path, monkeypatch):
     )
     assert calls
     assert len(p.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_auto_image_batch_uses_config_or_device_memory(tmp_path):
+    from assistlabel.runner import _auto_image_batch
+    from assistlabel.core.config import RunConfig
+    from types import SimpleNamespace
+
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(tmp_path / "raw"), "out_dir": str(tmp_path / "out")},
+        "detect": {"classes": {"car": "car"}},
+    })
+
+    def engine(mem_gb, device="cuda"):
+        fake_torch = SimpleNamespace(
+            cuda=SimpleNamespace(get_device_properties=lambda dev: SimpleNamespace(
+                total_memory=int(mem_gb * (1024 ** 3))
+            ))
+        )
+        return SimpleNamespace(_torch=fake_torch, device=device)
+
+    assert _auto_image_batch(cfg, engine(80)) == 8
+    assert _auto_image_batch(cfg, engine(24)) == 4
+    assert _auto_image_batch(cfg, engine(16)) == 2
+    assert _auto_image_batch(cfg, engine(8)) == 1
+    assert _auto_image_batch(cfg, engine(80, device="cpu")) == 1
+
+    cfg.detect.image_batch = 3
+    assert _auto_image_batch(cfg, engine(80)) == 3

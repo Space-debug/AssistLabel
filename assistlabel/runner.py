@@ -912,6 +912,27 @@ def _load_coco_or_recover(coco_path: Path) -> dict[str, Any]:
         return {"images": [], "annotations": [], "categories": []}
 
 
+def _auto_image_batch(cfg: RunConfig, engine: BaseEngine) -> int:
+    """Explicit ``detect.image_batch`` or a conservative VRAM-based default."""
+    if cfg.detect.image_batch is not None:
+        return max(1, int(cfg.detect.image_batch))
+    torch = getattr(engine, "_torch", None)
+    if getattr(engine, "device", "") != "cuda" or torch is None:
+        return 1
+    try:
+        props = torch.cuda.get_device_properties(engine.device)
+        mem_gb = float(props.total_memory) / (1024 ** 3)
+    except Exception:  # noqa: BLE001 - CPU/mock engines or missing CUDA
+        return 1
+    if mem_gb >= 40:
+        return 8
+    if mem_gb >= 20:
+        return 4
+    if mem_gb >= 12:
+        return 2
+    return 1
+
+
 class _DetectInference:
     """Detect inference unit: prompt setup + OOM fallback policy."""
 
@@ -926,7 +947,7 @@ class _DetectInference:
         self.engine = engine
         self.prompt_texts = prompt_texts
         self.conf_floor = conf_floor
-        self.runtime_image_batch = max(1, int(cfg.detect.image_batch))
+        self.runtime_image_batch = _auto_image_batch(cfg, engine)
         self.fallback_warned = False
         self.batch_warned = False
 

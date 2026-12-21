@@ -103,11 +103,12 @@ class DetectCfg(BaseModel):
         description="Prompts decoded per forward; None = engine default (8). "
         "Lower on <16GB GPUs; OOM automatically falls back to halved batches",
     )
-    image_batch: int = Field(
-        default=1,
+    image_batch: int | None = Field(
+        default=None,
         ge=1,
-        description="Images vision-encoded together per detect batch (default 1; "
-        "try 2-4 on >=24GB GPUs). Vision features are still decoded per image.",
+        description="Images vision-encoded together per detect batch. None = "
+        "auto from GPU memory (>=40GB: 8, >=20GB: 4, >=12GB: 2, else 1); "
+        "set an explicit int to override.",
     )
     seg_format: str = Field(
         default="polygon", description="COCO segmentation format: polygon | rle"

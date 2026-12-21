@@ -73,7 +73,7 @@ detect:
   max_objects_per_prompt: 50
   nms_iou: 0.7
   # prompt_batch: 8             # prompts decoded per forward (default 8; lower on <16GB)
-  # image_batch: 2              # images sharing one vision forward (default 1; 2-4 on >=24GB)
+  # image_batch: 8              # images sharing one vision forward (default: auto by VRAM)
   seg_format: polygon           # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.0      # polygon Douglas-Peucker epsilon (0=exact; 0.002 shrinks JSON)
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
