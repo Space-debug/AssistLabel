@@ -212,6 +212,8 @@ def test_effective_write_workers_and_preload_vram(tmp_path):
     }), encoding="utf-8")
     cfg2 = load_run_config(auto_path)
     assert _effective_write_workers(cfg2.depth) == max(2, min(16, (os.cpu_count() or 4) // 2))
+    # detect defaults to 2 writer threads even on many-core hosts (less GIL contention)
+    assert _effective_write_workers(cfg2.detect, detect=True) == 2
 
     def fake_engine(total_gb, free_gb=None):
         cuda = SimpleNamespace(
@@ -616,6 +618,38 @@ def test_quantize_reuses_precomputed_valid_mask():
     assert np.array_equal(a, b)
     assert b[0, 0] == 0 and b[0, 1] == 0 and b[1, 0] == 0
     assert b[1, 1] == 65535
+
+
+def test_auto_decode_batch_scales_with_free_vram(tmp_path):
+    from assistlabel.runner import _auto_detect_batching
+
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(tmp_path / "raw"), "out_dir": str(tmp_path / "out")},
+        "detect": {"classes": {"car": "car"}},
+    })
+
+    def engine(free_gb):
+        cuda = SimpleNamespace(
+            get_device_properties=lambda dev: SimpleNamespace(
+                total_memory=int(80 * 1024 ** 3)
+            ),
+            mem_get_info=lambda dev: (
+                int(free_gb * 1024 ** 3), int(80 * 1024 ** 3)
+            ),
+        )
+        return SimpleNamespace(
+            _torch=SimpleNamespace(cuda=cuda), device="cuda", params={"prompt_batch": 8}
+        )
+
+    e64 = engine(60)
+    _auto_detect_batching(cfg, e64, 22)
+    assert e64.params["decode_batch"] == 64
+    e32 = engine(30)
+    _auto_detect_batching(cfg, e32, 22)
+    assert e32.params["decode_batch"] == 32
+    e16 = engine(10)
+    _auto_detect_batching(cfg, e16, 22)
+    assert e16.params["decode_batch"] == 16
 
 
 def test_detect_decode_batch_config_overrides_auto():

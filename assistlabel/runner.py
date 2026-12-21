@@ -107,14 +107,18 @@ _FATAL_CUDA_MARKERS = (
 )
 
 
-def _effective_write_workers(depth_or_detect_cfg: Any) -> int:
+def _effective_write_workers(depth_or_detect_cfg: Any, *, detect: bool = False) -> int:
     """Explicit write_workers wins; otherwise scale with CPU cores.
 
-    PNG/RLE encoding is CPU-bound, so the fixed default of 4 leaves most of a
-    many-core host idle. Cap at 16 (measured 4K PNG throughput 18→24 img/s on
-    a 128-core host with deeper write overlap); per-thread buffers stay small.
+    Depth PNG encoding is CPU-bound and benefits from many cores (cap 16,
+    measured 4K PNG throughput +30% on a 128-core host). Detect fragment
+    encoding is light and Python/GIL-heavy: more writer threads contend with
+    the main inference thread (measured 2 workers 3.32s vs 16 workers 3.51s),
+    so detect keeps its configured default of 2.
     """
     if "write_workers" in getattr(depth_or_detect_cfg, "model_fields_set", set()):
+        return max(1, int(depth_or_detect_cfg.write_workers))
+    if detect:
         return max(1, int(depth_or_detect_cfg.write_workers))
     cpu = os.cpu_count() or 4
     return max(2, min(16, cpu // 2))
@@ -1461,6 +1465,17 @@ def _auto_image_batch(cfg: RunConfig, engine: BaseEngine) -> int:
     return 1
 
 
+def _device_free_memory_gb(engine: BaseEngine) -> float | None:
+    torch = getattr(engine, "_torch", None)
+    if getattr(engine, "device", "") != "cuda" or torch is None:
+        return None
+    try:
+        free, _total = torch.cuda.mem_get_info(engine.device)
+        return float(free) / (1024 ** 3)
+    except Exception:  # noqa: BLE001 - CPU/mock engines or missing CUDA
+        return None
+
+
 def _auto_detect_batching(
     cfg: RunConfig, engine: BaseEngine, n_prompts: int
 ) -> None:
@@ -1468,11 +1483,10 @@ def _auto_detect_batching(
 
     Larger prompt batches reduce SAM3 decoder launch/under-utilization
     overhead on high-VRAM GPUs; explicit ``detect.prompt_batch`` always wins.
-    The combined decode batch is deliberately capped at the engine's
-    memory-safe bound (``MAX_DECODE_BATCH`` = 16): measurements showed
-    decode_batch 64 vs 16 gives identical throughput while roughly doubling
-    reserved VRAM (22.7GB vs 8.9GB for 8 images x 8 prompts), because each
-    batch item carries a 42MB (256x288x288 bf16) instance feature map.
+    Decode batch defaults to 16, but raises to 32/64 when plenty of free VRAM
+    remains after model load (>=25/45GB): measured ~4% speedup on an 80GB
+    card at the cost of ~8GB extra peak decoder memory. Explicit
+    ``detect.decode_batch`` always wins and OOM still halves batches.
     """
     if not isinstance(getattr(engine, "params", None), dict):
         return
@@ -1483,9 +1497,13 @@ def _auto_detect_batching(
         cap = 22 if mem_gb >= 40 else 16
         engine.params["prompt_batch"] = max(1, min(n_prompts, cap))
     if engine.params.get("decode_batch") is None:
-        # Keep the memory bound from engines/sam3.py MAX_DECODE_BATCH;
-        # values above it only inflate peak VRAM without improving speed.
-        engine.params["decode_batch"] = 16
+        free_gb = _device_free_memory_gb(engine)
+        if free_gb is not None and free_gb >= 45.0:
+            engine.params["decode_batch"] = 64
+        elif free_gb is not None and free_gb >= 25.0:
+            engine.params["decode_batch"] = 32
+        else:
+            engine.params["decode_batch"] = 16
 
 
 class _DetectInference:
@@ -1703,7 +1721,7 @@ class _DetectPhase:
         self.write = make_detect_writer(
             cfg, self.prompts_by_class, self.class_ids, self.conf_by_class
         )
-        self.write_workers = _effective_write_workers(cfg.detect)
+        self.write_workers = _effective_write_workers(cfg.detect, detect=True)
         concurrent = self.write_workers > 1 or cfg.detect.prefetch_workers > 1
         self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
         self.producer = _DecodeProducer(
