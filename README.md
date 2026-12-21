@@ -109,7 +109,7 @@ depth:
   model: "da3-metric-L"          # 深度引擎（见 models list）
   device: cuda
   half: true                     # bf16 权重（CUDA；DA3 权重仍为 fp32，计算已是 bf16）
-  # batch_size: 4                # GPU 批量；省略时按显存自动（≥20GB→8，≥8GB→4，否则 2）
+  # batch_size: 4                # GPU 批量；省略时按显存自动（≥70GB→32，≥40GB→16，≥20GB→8，≥8GB→4，否则 2）
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
   # prefetch: 4                  # 预取队列深度；省略时高核数自动用 8
   # prefetch_workers: 2          # 并行解码/预处理线程；省略时高核数自动用 4
@@ -333,7 +333,7 @@ assistlabel help models download  # 多级子命令
 
 | 参数 | 默认 | 建议 |
 |---|---|---|
-| `batch_size` | 4 | 显存允许尽量调大（8~16）；OOM 则减半。配置省略时按显存自动：≥20GB→8、≥8GB→4、否则 2 |
+| `batch_size` | 4 | 显存允许尽量调大（8~32）；OOM 则减半。配置省略时按显存自动：≥70GB→32、≥40GB→16、≥20GB→8、≥8GB→4、否则 2 |
 | `half` | true | bf16 权重（SAM3 生效；DA3 权重固定 fp32、计算走 bf16 autocast） |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
 | `prefetch_workers` | 2 | 并行解码/预处理线程；省略时 ≥16 核自动用 4；4K 图像解码可达 ~100ms/张 |
@@ -352,7 +352,9 @@ assistlabel help models download  # 多级子命令
 深度哨兵中位数改用均匀子采样、`quantize_m_to_uint16` 原地复用输出数组
 （不再额外拷贝整张 float32）、DA3 以处理分辨率返回深度并在写盘线程完成
 全分辨率上采样（去掉主线程上串行于 GPU 的 resize 段）、manifest 增量落盘
-（append+fsync）移到后台线程不阻塞推理主循环；
+（append+fsync）移到后台线程不阻塞推理主循环；A100 80GB 实测 DA3 自动批
+B=8/16/32 为 8.6/7.8/7.4 ms/img（显存峰值约 3.4→4.0GB），大显存卡自动放宽；
+轮廓/RLE 转换前先裁剪到掩码紧致 bbox（2~4× 加速，输出逐字节一致）；
 TF32、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
 也按 bucket 暂存凑满 batch，缓冲上限 `2*batch_size`）、批量推理 OOM 自动降级
 （OOM 时清理 CUDA 缓存后降批）。cuDNN benchmark 默认关闭（实测首个 shape
@@ -395,7 +397,10 @@ journal（全新运行唯一行时跳过末尾重写）。`detect.conf_thres` �
 JSON 落盘（annotations.json / annotations.jsonl / manifest.jsonl）使用紧凑分隔符，
 polygon 密集文件约小 13%；流式解析复用 `JSONDecoder` 并对超长单条 token 自动扩大
 读块；合并旧 COCO 时 header-first 文件直接读取 categories/images（不先解码
-annotations），旧布局回退兼容；`run-batch` 切换配置时会重置上一配置的自动
+annotations），旧布局回退兼容；journal 每行将 annotations 置于最后，惰性索引只解析
+元数据前缀（2000 图/18MB 实测索引 264→22ms），压缩重写直接按字节复制原始行
+（约 4× 加速）；ontology hash 字符串 intern 减少大索引的内存占用；
+`run-batch` 切换配置时会重置上一配置的自动
 `prompt_batch` / `decode_batch` / `stream_overlap` 参数，避免缓存引擎参数串用。
 
 > 注：`detect.half: true`（bf16 权重）可省约 1.7GB 显存，速度与 fp32 权重接近，
@@ -463,7 +468,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 232 passed, 6 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 234 passed, 7 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

@@ -843,7 +843,8 @@ def test_effective_depth_batch_size_auto_by_vram(tmp_path):
         )
         return SimpleNamespace(_torch=fake_torch, device="cuda")
 
-    assert _effective_depth_batch_size(cfg.depth, engine(80), True) == 8
+    assert _effective_depth_batch_size(cfg.depth, engine(80), True) == 32
+    assert _effective_depth_batch_size(cfg.depth, engine(48), True) == 16
     assert _effective_depth_batch_size(cfg.depth, engine(24), True) == 8
     assert _effective_depth_batch_size(cfg.depth, engine(12), True) == 4
     assert _effective_depth_batch_size(cfg.depth, engine(4), True) == 2
@@ -1593,3 +1594,60 @@ def test_detect_writer_skips_out_paths_without_fuse_depth(tmp_path, monkeypatch)
     frag = write(tmp_path / "raw" / "a.png", (10, 10), [det])
     assert frag["image"]["file_name"] == "a.png"
     assert len(frag["annotations"]) == 1
+
+
+def test_journal_metadata_prefix_and_raw_rewrite(tmp_path):
+    import json
+
+    from assistlabel.io.annotations import (
+        _fragment_json,
+        _parse_fragment_line,
+        fragment_store_lazy,
+        fragment_store_rewrite,
+    )
+
+    frag = {
+        "image": {"file_name": "a.png", "width": 100, "height": 80},
+        "annotations": [{
+            "category_id": 1,
+            "segmentation": [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]],
+            "bbox": [1.0, 2.0, 4.0, 4.0], "area": 8.0,
+            "iscrowd": 0, "score": 0.9,
+        }],
+        "ontology_hash": "ont-1",
+        "ontology_order_hash": "order-1",
+    }
+    line = (_fragment_json(frag) + "\n").encode("utf-8")
+    assert line.rstrip().endswith(b"]}")  # annotations is the last key
+    meta = _parse_fragment_line(line.rstrip())
+    assert meta["image"] == frag["image"]
+    assert meta["ontology_hash"] == "ont-1"
+    assert meta["annotations"] == []  # metadata-only fast path
+
+    journal = tmp_path / "annotations.jsonl"
+    journal.write_bytes(line)
+    store = fragment_store_lazy(journal)
+    assert store.entry_meta("a.png") == ("ont-1", "order-1", 100, 80)
+    assert store["a.png"] == frag
+
+    # legacy layout (hashes after annotations) still indexes correctly
+    legacy = {
+        "image": {"file_name": "b.png", "width": 10, "height": 8},
+        "annotations": [{"category_id": 1, "segmentation": []}],
+        "ontology_hash": "old-ont",
+        "ontology_order_hash": "old-order",
+    }
+    legacy_line = (json.dumps(legacy) + "\n").encode("utf-8")
+    with open(journal, "ab") as f:
+        f.write(legacy_line)
+    store = fragment_store_lazy(journal)
+    assert store.entry_meta("b.png") == (
+        "old-ont", "old-order", 10, 8
+    )
+    assert store["b.png"] == legacy
+
+    # compaction copies raw journal lines byte-for-byte (no reserialization)
+    store = fragment_store_lazy(journal)
+    fragment_store_rewrite(journal, store)
+    raw_lines = journal.read_bytes().splitlines(keepends=True)
+    assert raw_lines == [line, legacy_line]

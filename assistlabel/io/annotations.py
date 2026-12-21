@@ -15,6 +15,7 @@ import json
 import os
 import random
 import shutil
+import sys
 import warnings
 from collections.abc import Iterator
 from pathlib import Path
@@ -38,6 +39,43 @@ LABELME_VERSION = "5.4.1"
 # drops separator spaces, ~13% smaller on polygon-heavy files and slightly
 # faster to serialize/parse. Human-edited labelme files keep indentation.
 _COMPACT_JSON: dict[str, Any] = {"ensure_ascii": False, "separators": (",", ":")}
+
+
+def _fragment_json(fragment: dict) -> str:
+    """Serialize a journal fragment with ``annotations`` as the last key.
+
+    Putting the bulky array last lets the lazy index read only the small
+    metadata prefix (image/width/height/ontology hashes) without parsing all
+    polygon coordinates on resume/merge.
+    """
+    if "annotations" in fragment and next(reversed(fragment)) != "annotations":
+        ordered = {k: v for k, v in fragment.items() if k != "annotations"}
+        ordered["annotations"] = fragment["annotations"]
+        fragment = ordered
+    return json.dumps(fragment, **_COMPACT_JSON)
+
+
+def _parse_fragment_line(raw: bytes) -> dict:
+    """Parse a journal line, using the metadata prefix when ``annotations`` is last."""
+    stripped = raw.rstrip()
+    if stripped.endswith(b"]}"):
+        idx = raw.find(b'"annotations"')
+        if idx > 0:
+            prefix = raw[:idx].rstrip()
+            if prefix.endswith(b","):
+                prefix = prefix[:-1].rstrip()
+            try:
+                frag = json.loads(prefix + b',"annotations":[]}')
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                frag = None
+            if isinstance(frag, dict):
+                return frag
+    return json.loads(raw.decode("utf-8"))
+
+
+def _intern_hash(value: Any) -> Any:
+    """Share repeated short ontology hash strings across indexed entries."""
+    return sys.intern(value) if isinstance(value, str) else value
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +244,7 @@ class FragmentJournalWriter:
                 self._fh.write(b"\n")
                 self._needs_newline = False
             for fragment in fragments:
-                line = (json.dumps(fragment, **_COMPACT_JSON) + "\n").encode("utf-8")
+                line = (_fragment_json(fragment) + "\n").encode("utf-8")
                 start = self._fh.tell()
                 self._fh.write(line)
                 positions.append((start, len(line)))
@@ -333,6 +371,17 @@ class LazyFragmentStore:
         for name in sorted(self._entries):
             yield name, self[name]
 
+    def _raw_fragment(self, name: str) -> bytes:
+        offset, length, *_meta = self._entries[name]
+        with open(self.path, "rb") as f:
+            f.seek(offset)
+            return f.read(length)
+
+    def iter_raw_fragments_sorted(self):
+        """Yield ``(file_name, raw_line_bytes)`` for compaction without re-encoding."""
+        for name in sorted(self._entries):
+            yield name, self._raw_fragment(name)
+
     def record_written(
         self, name: str, offset: int, length: int, fragment: dict
     ) -> None:
@@ -344,8 +393,8 @@ class LazyFragmentStore:
             int(length),
             int(image.get("width", 0) or 0),
             int(image.get("height", 0) or 0),
-            fragment.get("ontology_hash"),
-            fragment.get("ontology_order_hash"),
+            _intern_hash(fragment.get("ontology_hash")),
+            _intern_hash(fragment.get("ontology_order_hash")),
         )
         self.stale_names.discard(name)
 
@@ -424,6 +473,18 @@ class MergedFragmentStore:
         for name in sorted(self._entries):
             yield name, self[name]
 
+    def iter_raw_fragments_sorted(self):
+        for name in sorted(self._entries):
+            entry = self._entries[name]
+            if entry[0] == "mem":
+                raw = (_fragment_json(entry[1]) + "\n").encode("utf-8")
+            else:
+                _tag, path, offset, length, _width, _height = entry
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    raw = f.read(length)
+            yield name, raw
+
 
 def fragment_store_lazy(
     path: str | Path,
@@ -451,7 +512,7 @@ def fragment_store_lazy(
             if not line:
                 continue
             try:
-                frag = json.loads(line.decode("utf-8"))
+                frag = _parse_fragment_line(line)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 needs_rewrite = True
                 continue
@@ -465,13 +526,14 @@ def fragment_store_lazy(
                 continue
             if name in entries:
                 needs_rewrite = True
+            ont = _intern_hash(frag.get("ontology_hash"))
+            order = _intern_hash(frag.get("ontology_order_hash"))
             if drop_stale:
-                same_ont = frag.get("ontology_hash") == ontology_hash
-                stored_order = frag.get("ontology_order_hash")
+                same_ont = ont == ontology_hash
                 same_order = (
                     ontology_order_hash is None
-                    or stored_order is None
-                    or stored_order == ontology_order_hash
+                    or order is None
+                    or order == ontology_order_hash
                 )
                 if not (same_ont and same_order):
                     entries.pop(name, None)
@@ -484,14 +546,26 @@ def fragment_store_lazy(
                 len(raw),
                 int(image.get("width", 0) or 0),
                 int(image.get("height", 0) or 0),
-                frag.get("ontology_hash"),
-                frag.get("ontology_order_hash"),
+                ont,
+                order,
             )
     return LazyFragmentStore(p, entries, stale_names, needs_rewrite)
 
 
 def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None:
     """Atomically compact the journal to one line per image."""
+    if hasattr(fragments, "iter_raw_fragments_sorted"):
+        # Copy existing journal lines byte-for-byte: compaction must not
+        # re-parse/re-serialize every polygon list.
+        with atomic_write(
+            path, "wb", prefix=".coco_", suffix=".jsonl",
+            durable=durable_writes_enabled(),
+        ) as f:
+            for _name, raw in fragments.iter_raw_fragments_sorted():
+                if raw and not raw.endswith(b"\n"):
+                    raw += b"\n"
+                f.write(raw)
+        return
     if hasattr(fragments, "iter_fragments_sorted"):
         items = fragments.iter_fragments_sorted()
     else:
@@ -501,7 +575,7 @@ def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None
         durable=durable_writes_enabled(),
     ) as f:
         for _name, frag in items:
-            f.write(json.dumps(frag, **_COMPACT_JSON) + "\n")
+            f.write(_fragment_json(frag) + "\n")
 
 
 class _JsonStream:
