@@ -12,36 +12,54 @@ import numpy as np
 from ..core.engine import Detection
 
 
+def _valid_mask(depth: np.ndarray) -> np.ndarray:
+    """Precompute the per-image valid-depth mask (callers reuse it per object)."""
+    return np.isfinite(depth) & (depth > 0)
+
+
 def mask_depth_stats(
-    depth_m: np.ndarray, mask: np.ndarray | None = None, box=None
+    depth_m: np.ndarray,
+    mask: np.ndarray | None = None,
+    box=None,
+    valid: np.ndarray | None = None,
 ) -> dict:
     """Depth statistics for one object region.
 
     ``mask`` (bool HxW) wins when given; otherwise the interior of ``box``
     (xyxy) is used. Returns {} when the region has no valid depth.
+
+    ``valid`` optionally supplies a precomputed ``_valid_mask(depth_m)``; the
+    detect writer reuses one per image instead of rescanning the full depth
+    map for every detection.
     """
     depth = np.asarray(depth_m, dtype=np.float32)
-    valid = np.isfinite(depth) & (depth > 0)
+    if valid is None:
+        valid = _valid_mask(depth)
 
     if mask is not None:
-        raw_region = np.asarray(mask) > 0
+        raw_region = np.asarray(mask)
+        if raw_region.dtype != np.bool_:
+            raw_region = raw_region > 0
+        region = raw_region & valid
+        values = depth[region]
+        if values.size == 0:
+            return {}
+        total = int(np.count_nonzero(raw_region))
     elif box is not None:
         x1, y1, x2, y2 = [int(round(v)) for v in box]
         x1, y1 = max(x1, 0), max(y1, 0)
         x2, y2 = min(x2, depth.shape[1]), min(y2, depth.shape[0])
         if x2 <= x1 or y2 <= y1:
             return {}
-        raw_region = np.zeros_like(valid)
-        raw_region[y1:y2, x1:x2] = True
+        # Slice to the box instead of allocating a full-frame boolean mask.
+        sub_valid = valid[y1:y2, x1:x2]
+        values = depth[y1:y2, x1:x2][sub_valid]
+        if values.size == 0:
+            return {}
+        total = int(sub_valid.size)
     else:
         raise ValueError("mask_depth_stats needs a mask or a box")
 
-    region = raw_region & valid
-    values = depth[region]
-    if values.size == 0:
-        return {}
-
-    total = int(raw_region.sum())
     return {
         "depth_median_m": round(float(np.median(values)), 3),
         "depth_min_m": round(float(values.min()), 3),
@@ -65,9 +83,16 @@ def annotate_detections_with_depth(
     short names (``median``/``min``/``max``, as used in run.yaml) or the full
     result keys; ``valid_ratio`` is always kept."""
     keep = {STAT_KEYS.get(s, s) for s in stats} if stats else None
+    depth = np.asarray(depth_m, dtype=np.float32)
+    valid = _valid_mask(depth)
     for det in detections:
         region_mask = det.mask if det.mask is not None else None
-        result = mask_depth_stats(depth_m, mask=region_mask, box=None if det.mask is not None else det.box)
+        result = mask_depth_stats(
+            depth,
+            mask=region_mask,
+            box=None if det.mask is not None else det.box,
+            valid=valid,
+        )
         if not result:
             continue
         if keep is not None:

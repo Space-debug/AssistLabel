@@ -12,6 +12,7 @@ if the file is present (full HF cache) ``from_pretrained`` is preferred.
 
 from __future__ import annotations
 
+import gc
 import os
 import threading
 import types
@@ -233,15 +234,16 @@ class Sam3Engine(BaseEngine):
                     prev, size=feat.shape[-2:], mode="nearest"
                 )
                 if feat.shape[0] == batch_size:
-                    prev = prev + feat
+                    prev.add_(feat)
                 elif feat.shape[0] > 0 and batch_size % feat.shape[0] == 0:
                     # image-major layout: each image's vision features were
-                    # repeated for its prompt chunk consecutively
+                    # repeated for its prompt chunk consecutively. Add in place
+                    # on the view to avoid materializing two extra copies.
                     n_img = feat.shape[0]
                     m = batch_size // n_img
-                    prev = (
-                        prev.view(n_img, m, *prev.shape[1:]) + feat.unsqueeze(1)
-                    ).reshape(batch_size, *prev.shape[1:])
+                    view = prev.view(n_img, m, *prev.shape[1:])
+                    view.add_(feat.unsqueeze(1))
+                    prev = view.reshape(batch_size, *prev.shape[1:])
                 else:
                     prev = prev + feat  # let PyTorch report shape mismatch
                 prev = pixel_decoder.conv_layers[layer_idx](prev)
@@ -407,6 +409,10 @@ class Sam3Engine(BaseEngine):
         self._fast_vision_repeat = False
         self._text_cache.clear()
         self._text_batch_cache.clear()
+        # The monkeypatched bound methods (and optionally torch.compile)
+        # form reference cycles; collect them before returning GPU memory to
+        # the driver so a subsequent model load sees the freed VRAM.
+        gc.collect()
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()
 
@@ -559,12 +565,17 @@ class Sam3Engine(BaseEngine):
         out: list[list[Detection]] = [[] for _ in range(n_img)]
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
             vision = self._model.get_vision_features(pixel_values=pixel_values)
+            # pixel_values is no longer needed; release the (up to ~100MB for
+            # an 8-image fp32 batch) GPU buffer before the decode loop runs.
+            del pixel_values
             chunk_size = self._prompt_batch
-            slices = [self._slice_vision(vision, i) for i in range(n_img)]
+            slices = None
             for start in range(0, len(prompts), chunk_size):
                 chunk = prompts[start:start + chunk_size]
                 text_embeds, text_mask = self._text_batch(chunk)
                 if text_mask is None:
+                    if slices is None:
+                        slices = [self._slice_vision(vision, i) for i in range(n_img)]
                     for idx, (image_vision, target) in enumerate(zip(slices, targets)):
                         dets_per_prompt = self._decode_chunk(
                             image_vision, chunk, target, conf_thres,
@@ -581,10 +592,10 @@ class Sam3Engine(BaseEngine):
                 )
                 max_images = max(1, decode_batch // m_prompt)
                 for g_start in range(0, n_img, max_images):
-                    group = list(range(g_start, min(g_start + max_images, n_img)))
-                    n_group = len(group)
-                    combined_vision = self._concat_vision(
-                        [self._repeat_vision(slices[idx], m_prompt) for idx in group]
+                    g_end = min(g_start + max_images, n_img)
+                    n_group = g_end - g_start
+                    combined_vision = self._group_vision(
+                        vision, g_start, g_end, m_prompt
                     )
                     pooled = text_embeds.pooler_output.repeat(
                         (n_group,) + (1,) * (text_embeds.pooler_output.dim() - 1)
@@ -610,6 +621,43 @@ class Sam3Engine(BaseEngine):
                         self._extend_labeled(out[idx], chunk, sl)
         return out
 
+    def _group_vision(
+        self, vision: Any, start: int, end: int, prompt_repeat: int
+    ) -> Any:
+        """Build an image-major batched vision view for ``vision[start:end]``.
+
+        Avoids per-image ``repeat_interleave`` followed by ``torch.cat`` for
+        every FPN level: with the fast mask decoder only the DETR-consumed
+        level needs repeating; skip levels stay as batch slices and are
+        broadcast-added inside ``_embed_pixels``. Non-repeated levels are
+        zero-copy views into the original vision batch.
+        """
+        hidden = list(vision.fpn_hidden_states)
+        pos = list(vision.fpn_position_encoding)
+        levels = len(hidden)
+        fast = (
+            self._fast_vision_repeat
+            and levels >= 2
+            and len(pos) == levels
+        )
+        repeat_idx = levels - 2 if fast else None
+        out_h = []
+        out_p = []
+        for l in range(levels):
+            h = hidden[l][start:end]
+            p = pos[l][start:end]
+            if prompt_repeat > 1 and (repeat_idx is None or l == repeat_idx):
+                h = h.repeat_interleave(prompt_repeat, dim=0)
+                p = p.repeat_interleave(prompt_repeat, dim=0)
+            out_h.append(h)
+            out_p.append(p)
+        return types.SimpleNamespace(
+            fpn_hidden_states=out_h,
+            fpn_position_encoding=out_p,
+            hidden_states=None,
+            attentions=None,
+        )
+
     @staticmethod
     def _extend_labeled(dst: list[Detection], chunk: list[str],
                         dets_per_prompt: list[list[Detection]]) -> None:
@@ -620,6 +668,8 @@ class Sam3Engine(BaseEngine):
 
     def _concat_vision(self, parts: list[Any]) -> Any:
         """Concatenate per-image vision embeddings along the batch dim."""
+        if len(parts) == 1:
+            return parts[0]
         return types.SimpleNamespace(
             fpn_hidden_states=[
                 self._torch.cat([p.fpn_hidden_states[l] for p in parts], dim=0)
@@ -880,45 +930,60 @@ class Sam3Engine(BaseEngine):
             results[idx] = dets
 
         if lazy_masks is not None and groups:
-            max_transfer = MASK_CHUNK * 32  # bound GPU bool buffer / D2H chunks
+            # Bound the combined GPU bool buffer by bytes rather than mask
+            # count: a 4K bool mask is 8.3MB, and a fixed 256-mask cap used to
+            # allow >2GB of GPU/CPU buffers while every row view kept the
+            # whole concatenated numpy array alive.
+            max_transfer_bytes = 64 * 1024 * 1024
             for (h, w), entries in groups.items():
                 # Group survivors by batch item so the instance feature map is
-                # read once per (image, prompt), but batch GPU upsampling and
-                # D2H copies across prompts (one sync per up to ~256 masks).
+                # read once per (image, prompt), and batch GPU upsampling/D2H
+                # across prompts until the byte budget is reached.
                 by_batch: dict[int, list[tuple[int, int, int]]] = {}
                 for idx, pos, query in entries:
                     by_batch.setdefault(idx, []).append((idx, pos, query))
                 device = lazy_masks.mask_embeddings.device
+                mask_bytes = max(1, int(h) * int(w))
+                max_entries = max(1, max_transfer_bytes // mask_bytes)
                 batch_entries: list[tuple[int, int, int]] = []
                 batch_masks: list[Any] = []
 
                 def transfer() -> None:
                     if not batch_entries:
                         return
-                    masks_np = torch.cat(batch_masks, dim=0).cpu().numpy()
-                    for (idx, pos, _query), mask in zip(batch_entries, masks_np):
-                        results[idx][pos].mask = mask
+                    if len(batch_masks) == 1:
+                        masks_np = batch_masks[0].cpu().numpy()
+                    else:
+                        masks_np = torch.cat(batch_masks, dim=0).cpu().numpy()
+                    for (idx, pos, _query), row in zip(batch_entries, masks_np):
+                        # Copy the row so it owns its memory: keeping a view
+                        # would retain the entire concatenated buffer until
+                        # every mask from the group is released.
+                        results[idx][pos].mask = np.array(
+                            row, dtype=bool, copy=True
+                        )
                     batch_entries.clear()
                     batch_masks.clear()
 
                 for idx, items in by_batch.items():
-                    queries = torch.tensor(
-                        [q for _idx, _pos, q in items], dtype=torch.long,
-                        device=device,
-                    )
-                    embeddings = lazy_masks.mask_embeddings[idx, queries]
                     instance = lazy_masks.instance_embeds[idx]
-                    logits = torch.einsum("mc,chw->mhw", embeddings, instance)
                     for start in range(0, len(items), MASK_CHUNK):
                         chunk_items = items[start:start + MASK_CHUNK]
-                        chunk_logits = logits[start:start + MASK_CHUNK].float()
-                        probs = torch.sigmoid(chunk_logits)[:, None]
+                        queries = torch.tensor(
+                            [q for _idx, _pos, q in chunk_items],
+                            dtype=torch.long, device=device,
+                        )
+                        embeddings = lazy_masks.mask_embeddings[idx, queries]
+                        logits = torch.einsum(
+                            "mc,chw->mhw", embeddings, instance
+                        ).float()
+                        probs = torch.sigmoid(logits)[:, None]
                         ups = torch.nn.functional.interpolate(
                             probs, size=(h, w), mode="bilinear", align_corners=False,
                         )[:, 0]
                         batch_masks.append(ups > 0.5)
                         batch_entries.extend(chunk_items)
-                        if len(batch_entries) >= max_transfer:
+                        if len(batch_entries) >= max_entries:
                             transfer()
                 transfer()
         elif masks_all is not None and groups:
@@ -942,5 +1007,7 @@ class Sam3Engine(BaseEngine):
                     )[:, 0]
                     masks_np = (ups > 0.5).cpu().numpy()
                     for (idx, pos, _query), mask in zip(chunk, masks_np):
-                        results[idx][pos].mask = mask
+                        results[idx][pos].mask = np.array(
+                            mask, dtype=bool, copy=True
+                        )
         return results

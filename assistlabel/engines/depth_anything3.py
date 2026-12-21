@@ -56,6 +56,12 @@ class DepthAnything3Engine(BaseEngine):
 
         self._torch = torch
         self.device = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
+        if self.device == "cuda":
+            # Fixed processed resolution -> let cuDNN pick the fastest kernels
+            # and use TF32 for the fp32 layers not covered by bf16 autocast.
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
 
         from .. import hub
 
@@ -141,8 +147,12 @@ class DepthAnything3Engine(BaseEngine):
                             arr, (nw, nh),
                             interpolation=cv2.INTER_CUBIC if upscale else cv2.INTER_AREA,
                         )
-                    t = torch.from_numpy(np.ascontiguousarray(arr))
-                    tensors.append(t.permute(2, 0, 1).float().div_(255.0))
+                    # Keep a uint8 HWC view; convert into one fp32 batch below
+                    # instead of allocating per-image fp32 copies + stack +
+                    # two full-size normalization temporaries.
+                    if not arr.flags["C_CONTIGUOUS"]:
+                        arr = np.ascontiguousarray(arr)
+                    tensors.append(torch.from_numpy(arr).permute(2, 0, 1))
 
                 sizes = {tuple(t.shape[1:]) for t in tensors}
                 if len(sizes) > 1:
@@ -157,10 +167,13 @@ class DepthAnything3Engine(BaseEngine):
                         cropped.append(t[:, top:top + min_h, left:left + min_w])
                     tensors = cropped
 
-                batch = torch.stack(tensors)
+                h0, w0 = tensors[0].shape[1:]
+                batch = torch.empty((len(tensors), 3, h0, w0), dtype=torch.float32)
+                for i, t in enumerate(tensors):
+                    batch[i].copy_(t)
                 mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
                 std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
-                batch = (batch - mean) / std
+                batch.div_(255.0).sub_(mean).div_(std)
                 return batch, None, None
 
         self._model.input_processor = _FastInputProcessor()
@@ -213,12 +226,14 @@ class DepthAnything3Engine(BaseEngine):
             imgs, ex_t, in_t = model._prepare_model_inputs(
                 imgs_cpu, extrinsics, intrinsics
             )
+            del imgs_cpu
             ex_t_norm = model._normalize_extrinsics(
                 ex_t.clone() if ex_t is not None else None
             )
             raw = model.forward(
                 imgs, ex_t_norm, in_t, [], False, False, "saddle_balanced"
             )
+            del imgs
             prediction = model._convert_to_prediction(raw)
             prediction = model._align_to_input_extrinsics_intrinsics(
                 extrinsics, intrinsics, prediction, True
