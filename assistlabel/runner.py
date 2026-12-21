@@ -270,11 +270,15 @@ class _DecodeProducer:
     thread and its queued images.
     """
 
-    def __init__(self, images: list[Path], maxsize: int, workers: int = 1):
+    def __init__(
+        self, images: list[Path], maxsize: int, workers: int = 1,
+        preprocess: Callable[[np.ndarray], Any] | None = None,
+    ):
         self.q: queue.Queue = queue.Queue(maxsize=max(2, maxsize))
         self.sentinel = object()
         self._images = list(images)
         self._workers = max(1, int(workers))
+        self._preprocess = preprocess
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="assistlabel-decode",
@@ -293,11 +297,11 @@ class _DecodeProducer:
                 continue
         return False
 
-    @staticmethod
-    def _decode(path: Path) -> tuple[Path, np.ndarray | None, Exception | None, str | None]:
+    def _decode(self, path: Path) -> tuple[Path, Any, Exception | None, str | None]:
         try:
             rgb, digest = _read_image_rgb_and_hash(path)
-            return path, rgb, None, digest
+            out = self._preprocess(rgb) if self._preprocess is not None else rgb
+            return path, out, None, digest
         except Exception as exc:  # noqa: BLE001 - corrupt / undecodable file
             return path, None, exc, None
 
@@ -343,13 +347,16 @@ class _DecodeProducer:
             self._put(self.sentinel)
 
 
-def _start_decode_producer(images: list[Path], maxsize: int, workers: int = 1):
+def _start_decode_producer(
+    images: list[Path], maxsize: int, workers: int = 1,
+    preprocess: Callable[[np.ndarray], Any] | None = None,
+):
     """Start a decode producer.
 
     Returns ``(queue, sentinel)`` for callers that don't need lifecycle
     control; pipeline phases use :class:`_DecodeProducer` directly.
     """
-    producer = _DecodeProducer(images, maxsize, workers)
+    producer = _DecodeProducer(images, maxsize, workers, preprocess=preprocess)
     return producer.q, producer.sentinel
 
 
@@ -562,8 +569,20 @@ class _DepthPhase:
         self.write_workers = _effective_write_workers(cfg.depth)
         concurrent = self.write_workers > 1 or cfg.depth.prefetch_workers > 1
         self._prev_cv2_threads = _set_cv2_threads(1) if concurrent else None
+        # DA3 exposes a CPU-only per-image preprocessing stage: run it in the
+        # decode workers so resizing/normalization overlaps GPU inference and
+        # the prefetch queue holds small processed tensors instead of RGB.
+        self.preprocess_mode = (
+            callable(getattr(engine, "preprocess_image", None))
+            and hasattr(engine, "infer_batch_preprocessed")
+            and getattr(engine, "_inline_ready", True)
+        )
+        self.preprocess_fn = (
+            getattr(engine, "preprocess_image") if self.preprocess_mode else None
+        )
         self.producer = _DecodeProducer(
-            images, cfg.depth.prefetch, cfg.depth.prefetch_workers
+            images, cfg.depth.prefetch, cfg.depth.prefetch_workers,
+            preprocess=self.preprocess_fn,
         )
         self.q = self.producer.q
         self.sentinel = self.producer.sentinel
@@ -595,12 +614,18 @@ class _DepthPhase:
         self.manifest.maybe_save(5.0)
 
     def _infer_results(
-        self, items: list[tuple[Path, np.ndarray, str | None]]
+        self, items: list[tuple[Path, Any, str | None]]
     ) -> list[dict[str, Any]]:
-        imgs = [item[1] for item in items]
+        def _call_batch(batch_items):
+            if self.preprocess_mode:
+                return self.engine.infer_batch_preprocessed(
+                    [item[1] for item in batch_items]
+                )
+            return self.engine.infer_batch([item[1] for item in batch_items])
+
         try:
             t0 = time.perf_counter()
-            out: list[Any] = self.engine.infer_batch(imgs)
+            out: list[Any] = _call_batch(items)
             per = round((time.perf_counter() - t0) / max(len(out), 1), 4)
             for res in out:
                 if isinstance(res, dict):
@@ -621,10 +646,12 @@ class _DepthPhase:
             )
             out = []
             for item in items:
-                im = item[1]
                 try:
                     t0 = time.perf_counter()
-                    res = self.engine.infer(im)
+                    if self.preprocess_mode:
+                        res = self.engine.infer_batch_preprocessed([item[1]])[0]
+                    else:
+                        res = self.engine.infer(item[1])
                     if isinstance(res, dict):
                         res.setdefault("_seconds", round(time.perf_counter() - t0, 4))
                     out.append(res)
@@ -693,7 +720,12 @@ class _DepthPhase:
                         "depth", path, str(err),
                     )
                     continue
-                key = self.engine.batch_key(img)
+                if self.preprocess_mode:
+                    # processed shape already baked into the prepared tensor
+                    t = img[0]
+                    key = (int(t.shape[-2]), int(t.shape[-1]))
+                else:
+                    key = self.engine.batch_key(img)
                 bucket = pending.setdefault(key, [])
                 bucket.append((path, img, digest))
                 img = None  # the bucket now owns the decoded array

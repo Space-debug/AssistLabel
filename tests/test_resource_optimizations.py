@@ -317,6 +317,104 @@ def test_auto_detect_batching_keeps_decode_batch_bounded(tmp_path):
     assert e.params["prompt_batch"] == 22
 
 
+def test_depth_phase_uses_preprocessed_pipeline(tmp_path):
+    import io
+
+    from rich.console import Console
+    from rich.progress import Progress
+
+    from assistlabel.core.pipeline import Manifest, RunReport
+    from assistlabel.engines.mock import MockDepthEngine
+    from assistlabel.io.dataset import out_paths, scan_images
+    from assistlabel.runner import _run_depth_phase
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(4):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth"],
+        "depth": {
+            "model": "mock-depth", "device": "cpu", "batch_size": 2,
+            "prefetch": 4, "prefetch_workers": 2, "write_workers": 1,
+        },
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+
+    class _PrepDepth(MockDepthEngine):
+        def __init__(self):
+            super().__init__()
+            self.preprocessed = 0
+            self.rounds = 0
+
+        def preprocess_image(self, image_rgb):
+            self.preprocessed += 1
+            h, w = image_rgb.shape[:2]
+            return SimpleNamespace(shape=(3, h, w)), (h, w)
+
+        def infer_batch_preprocessed(self, items):
+            self.rounds += 1
+            outs = []
+            for _tensor, (h, w) in items:
+                outs.append({"depth_m": np.full((h, w), 5.0, np.float32)})
+            return outs
+
+        def infer_batch(self, images, **params):
+            raise AssertionError("preprocessed path should be used")
+
+    images = scan_images(raw)
+    engine = _PrepDepth()
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=4)
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("depth", total=4)
+        failed = _run_depth_phase(cfg, engine, images, manifest, report, progress, pid)
+    assert failed == 0 and report.processed == 4
+    assert engine.preprocessed == 4 and engine.rounds == 2
+    for im in images:
+        assert manifest.is_done(str(im), "depth")
+
+
+def test_sam3_vision_shape_bucket_compile_wrapper():
+    from assistlabel.engines.sam3 import _ShapeBucketCompiledCall
+
+    class _FakeTensor:
+        def __init__(self, shape):
+            self.shape = shape
+
+    eager = []
+    compiled = []
+
+    def fn(pixel_values=None):
+        eager.append(tuple(pixel_values.shape))
+        return "eager"
+
+    def compile_fn(target, dynamic=False, mode="default"):
+        assert dynamic is False
+        def run(pixel_values=None):
+            compiled.append(tuple(pixel_values.shape))
+            return "compiled"
+        return run
+
+    wrapper = _ShapeBucketCompiledCall(fn, compile_fn)
+    a = _FakeTensor((8, 3, 1008, 1008))
+    b = _FakeTensor((4, 3, 1008, 1008))
+    assert wrapper(pixel_values=a) == "compiled"
+    assert wrapper(pixel_values=a) == "compiled"
+    assert len(compiled) == 2 and eager == []
+    assert wrapper(pixel_values=b) == "eager"
+    assert len(compiled) == 2 and len(eager) == 1
+
+    def failing(target, **kw):
+        raise RuntimeError("compile failed")
+    fb = _ShapeBucketCompiledCall(fn, failing)
+    assert fb(pixel_values=a) == "eager"
+    assert fb(pixel_values=a) == "eager"
+
+
 def test_depth_phase_buckets_nonconsecutive_shapes(tmp_path):
     import io
 

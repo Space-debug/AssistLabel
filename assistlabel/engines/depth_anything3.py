@@ -44,6 +44,52 @@ def _compile_enabled() -> bool:
     return value not in ("", "0", "false", "no", "off")
 
 
+def _cudnn_benchmark_enabled() -> bool:
+    """Opt-in cuDNN autotuning (default off).
+
+    Heavy benchmarks showed cuDNN benchmark on DA3's first forward of each
+    batch shape costs ~4.5-5s and transiently allocates ~37GB (cuDNN algorithm
+    search), which OOMs 24GB/40GB cards; steady-state gain was only ~7%.
+    """
+    value = os.environ.get("ASSISTLABEL_CUDNN_BENCHMARK", "").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
+def _nearest_multiple(x: int, p: int = PATCH_SIZE) -> int:
+    down = (x // p) * p
+    up = down + p
+    return up if abs(up - x) <= abs(x - down) else down
+
+
+def _resize_to_processed(
+    im: np.ndarray, process_res: int, method: str = "upper_bound_resize"
+) -> np.ndarray:
+    """Reproduce DA3 InputProcessor resize/divisibility math for one image."""
+    import cv2
+
+    h, w = im.shape[:2]
+    ref = max(w, h) if method == "upper_bound_resize" else min(w, h)
+    arr = im
+    if ref != process_res:
+        scale = process_res / float(ref)
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        arr = cv2.resize(arr, (nw, nh), interpolation=interp)
+        h, w = arr.shape[:2]
+    nw = max(1, _nearest_multiple(w))
+    nh = max(1, _nearest_multiple(h))
+    if nw != w or nh != h:
+        upscale = (nw > w) or (nh > h)
+        arr = cv2.resize(
+            arr, (nw, nh),
+            interpolation=cv2.INTER_CUBIC if upscale else cv2.INTER_AREA,
+        )
+    if not arr.flags["C_CONTIGUOUS"]:
+        arr = np.ascontiguousarray(arr)
+    return arr
+
+
 class _ShapeBucketCompiledForward:
     """Compile only the first-seen DA3 forward batch shape (opt-in).
 
@@ -113,6 +159,7 @@ class DepthAnything3Engine(BaseEngine):
         self._model = None
         self._forward = None
         self._torch = None
+        self._inline_ready = False
 
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         try:
@@ -124,9 +171,9 @@ class DepthAnything3Engine(BaseEngine):
         self._torch = torch
         self.device = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
         if self.device == "cuda":
-            # Fixed processed resolution -> let cuDNN pick the fastest kernels
-            # and use TF32 for the fp32 layers not covered by bf16 autocast.
-            torch.backends.cudnn.benchmark = True
+            # cuDNN autotuning is opt-in: its first-call algorithm search on
+            # this model is very slow / memory hungry (see helper docstring).
+            torch.backends.cudnn.benchmark = _cudnn_benchmark_enabled()
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
 
@@ -149,6 +196,12 @@ class DepthAnything3Engine(BaseEngine):
         self._model.eval()
         self._use_inline_preprocess()
         self._forward = self._model.forward
+        needed = (
+            "input_processor", "_prepare_model_inputs", "_normalize_extrinsics",
+            "_convert_to_prediction", "_align_to_input_extrinsics_intrinsics",
+            "forward",
+        )
+        self._inline_ready = all(hasattr(self._model, name) for name in needed)
         if _compile_enabled():
             compiler = getattr(torch, "compile", None)
             if compiler is not None:
@@ -193,39 +246,16 @@ class DepthAnything3Engine(BaseEngine):
                         process_res_method, num_workers=1,
                         print_progress=False, sequential=True, desc=desc,
                     )
-                import cv2
                 import torch
-
-                def nearest_multiple(x: int, p: int = PATCH_SIZE) -> int:
-                    down = (x // p) * p
-                    up = down + p
-                    return up if abs(up - x) <= abs(x - down) else down
 
                 tensors = []
                 for im in image:
-                    h, w = im.shape[:2]
-                    ref = max(w, h) if process_res_method == "upper_bound_resize" else min(w, h)
-                    arr = im
-                    if ref != process_res:
-                        scale = process_res / float(ref)
-                        nw = max(1, int(round(w * scale)))
-                        nh = max(1, int(round(h * scale)))
-                        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
-                        arr = cv2.resize(arr, (nw, nh), interpolation=interp)
-                        h, w = arr.shape[:2]
-                    nw = max(1, nearest_multiple(w))
-                    nh = max(1, nearest_multiple(h))
-                    if nw != w or nh != h:
-                        upscale = (nw > w) or (nh > h)
-                        arr = cv2.resize(
-                            arr, (nw, nh),
-                            interpolation=cv2.INTER_CUBIC if upscale else cv2.INTER_AREA,
-                        )
+                    arr = _resize_to_processed(
+                        im, process_res, process_res_method
+                    )
                     # Keep a uint8 HWC view; convert into one fp32 batch below
                     # instead of allocating per-image fp32 copies + stack +
                     # two full-size normalization temporaries.
-                    if not arr.flags["C_CONTIGUOUS"]:
-                        arr = np.ascontiguousarray(arr)
                     tensors.append(torch.from_numpy(arr).permute(2, 0, 1))
 
                 sizes = {tuple(t.shape[1:]) for t in tensors}
@@ -268,62 +298,35 @@ class DepthAnything3Engine(BaseEngine):
         scale = self.process_res / float(max(w, h))
         nw = max(1, int(round(w * scale)))
         nh = max(1, int(round(h * scale)))
+        return _nearest_multiple(nh), _nearest_multiple(nw)
 
-        def nearest_multiple(x: int) -> int:
-            down = (x // PATCH_SIZE) * PATCH_SIZE
-            up = down + PATCH_SIZE
-            return up if abs(up - x) <= abs(x - down) else down
+    def preprocess_image(self, image_rgb: np.ndarray) -> tuple[object, tuple[int, int]]:
+        """CPU-only preprocessing for one RGB image (safe in decode threads).
 
-        return nearest_multiple(nh), nearest_multiple(nw)
-
-    def infer(self, image_rgb: np.ndarray, **params) -> DepthResult:
-        return self.infer_batch([image_rgb], **params)[0]
-
-    def infer_batch(self, images_rgb: list[np.ndarray], **params) -> list[DepthResult]:
-        """True batched inference: DA3's native API accepts an image list."""
-        if self._model is None:
-            raise EngineError(f"{self.name}: call load() before infer()")
-        if not images_rgb:
-            return []
-        model = self._model
-        # Call the inference steps directly to skip DA3's export/colmap checks
-        # and the unused _add_processed_images denormalization copy (~25-75ms/img).
-        needed = (
-            "input_processor", "_prepare_model_inputs", "_normalize_extrinsics",
-            "_convert_to_prediction", "_align_to_input_extrinsics_intrinsics",
-            "forward",
+        Returns ``(uint8 CHW tensor at processed resolution, original (h, w))``
+        so the decode producer can overlap resize/normalize with GPU inference
+        and queued images shrink from full-res RGB to small processed buffers.
+        """
+        if not self._inline_ready:
+            raise EngineError("DA3 preprocessed path unavailable")
+        if not (
+            isinstance(image_rgb, np.ndarray) and image_rgb.ndim == 3
+            and image_rgb.shape[2] == 3 and image_rgb.dtype == np.uint8
+        ):
+            raise TypeError("preprocess_image expects RGB uint8 HWC ndarray")
+        arr = _resize_to_processed(
+            image_rgb, self.process_res, "upper_bound_resize"
         )
-        if all(hasattr(model, name) for name in needed):
-            imgs_cpu, extrinsics, intrinsics = model.input_processor(
-                list(images_rgb), None, None, self.process_res, "upper_bound_resize"
-            )
-            imgs, ex_t, in_t = model._prepare_model_inputs(
-                imgs_cpu, extrinsics, intrinsics
-            )
-            del imgs_cpu
-            ex_t_norm = model._normalize_extrinsics(
-                ex_t.clone() if ex_t is not None else None
-            )
-            forward = self._forward or model.forward
-            raw = forward(
-                imgs, ex_t_norm, in_t, [], False, False, "saddle_balanced"
-            )
-            del imgs
-            prediction = model._convert_to_prediction(raw)
-            prediction = model._align_to_input_extrinsics_intrinsics(
-                extrinsics, intrinsics, prediction, True
-            )
-        else:
-            prediction = model.inference(
-                list(images_rgb), process_res=self.process_res
-            )
+        t = self._torch.from_numpy(arr).permute(2, 0, 1)
+        return t, (int(image_rgb.shape[0]), int(image_rgb.shape[1]))
+
+    def _format_results(self, prediction, sizes) -> list[DepthResult]:
         outs: list[DepthResult] = []
-        for im, depth in zip(images_rgb, prediction.depth):
+        for (h, w), depth in zip(sizes, prediction.depth):
             d = np.asarray(depth, dtype=np.float32)
             # DA3 returns depth at the processing resolution (process_res, default
             # 504); our pipeline contract is full original size (detections and
             # depth must share one coordinate frame).
-            h, w = im.shape[:2]
             if d.shape != (h, w):
                 import cv2
 
@@ -337,8 +340,85 @@ class DepthAnything3Engine(BaseEngine):
             })
         return outs
 
+    def _run_model_batch(
+        self, batch, extrinsics, intrinsics, sizes
+    ) -> list[DepthResult]:
+        model = self._model
+        imgs, ex_t, in_t = model._prepare_model_inputs(
+            batch, extrinsics, intrinsics
+        )
+        del batch
+        ex_t_norm = model._normalize_extrinsics(
+            ex_t.clone() if ex_t is not None else None
+        )
+        forward = self._forward or model.forward
+        raw = forward(
+            imgs, ex_t_norm, in_t, [], False, False, "saddle_balanced"
+        )
+        del imgs
+        prediction = model._convert_to_prediction(raw)
+        prediction = model._align_to_input_extrinsics_intrinsics(
+            extrinsics, intrinsics, prediction, True
+        )
+        return self._format_results(prediction, sizes)
+
+    def infer_batch_preprocessed(self, items: list) -> list[DepthResult]:
+        """Infer a batch produced by :meth:`preprocess_image`."""
+        if self._model is None:
+            raise EngineError(f"{self.name}: call load() before infer()")
+        if not items:
+            return []
+        if not self._inline_ready:
+            raise EngineError("DA3 preprocessed path unavailable")
+        import torch
+
+        tensors = [item[0] for item in items]
+        sizes = [item[1] for item in items]
+        min_h = min(int(t.shape[1]) for t in tensors)
+        min_w = min(int(t.shape[2]) for t in tensors)
+        batch = torch.empty((len(tensors), 3, min_h, min_w), dtype=torch.float32)
+        for i, t in enumerate(tensors):
+            H, W = int(t.shape[1]), int(t.shape[2])
+            top = max(0, (H - min_h) // 2)
+            left = max(0, (W - min_w) // 2)
+            batch[i].copy_(t[:, top:top + min_h, left:left + min_w])
+        mean = torch.tensor(
+            [0.485, 0.456, 0.406], dtype=torch.float32
+        ).view(1, 3, 1, 1)
+        std = torch.tensor(
+            [0.229, 0.224, 0.225], dtype=torch.float32
+        ).view(1, 3, 1, 1)
+        batch.div_(255.0).sub_(mean).div_(std)
+        return self._run_model_batch(batch, None, None, sizes)
+
+    def infer(self, image_rgb: np.ndarray, **params) -> DepthResult:
+        return self.infer_batch([image_rgb], **params)[0]
+
+    def infer_batch(self, images_rgb: list[np.ndarray], **params) -> list[DepthResult]:
+        """True batched inference: DA3's native API accepts an image list."""
+        if self._model is None:
+            raise EngineError(f"{self.name}: call load() before infer()")
+        if not images_rgb:
+            return []
+        model = self._model
+        sizes = [(int(im.shape[0]), int(im.shape[1])) for im in images_rgb]
+        # Call the inference steps directly to skip DA3's export/colmap checks
+        # and the unused _add_processed_images denormalization copy (~25-75ms/img).
+        if self._inline_ready:
+            imgs_cpu, extrinsics, intrinsics = model.input_processor(
+                list(images_rgb), None, None, self.process_res, "upper_bound_resize"
+            )
+            return self._run_model_batch(
+                imgs_cpu, extrinsics, intrinsics, sizes
+            )
+        prediction = model.inference(
+            list(images_rgb), process_res=self.process_res
+        )
+        return self._format_results(prediction, sizes)
+
     def unload(self) -> None:
         self._model = None
         self._forward = None
+        self._inline_ready = False
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()

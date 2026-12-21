@@ -193,3 +193,30 @@ def test_da3_batch_matches_single_image():
     rel = np.abs(batch[valid] - single[valid]) / np.maximum(single[valid], 1e-6)
     assert float(np.median(rel)) < 1e-3
     assert float(np.percentile(rel, 99)) < 1e-2
+
+
+def test_da3_preprocessed_batch_matches_infer_batch():
+    _require_cuda()
+    from assistlabel.engines.depth_anything3 import DepthAnything3Engine
+
+    images = _images(n=2)
+    if len(images) < 2:
+        pytest.skip("need at least two images")
+    h = min(im.shape[0] for im in images)
+    w = min(im.shape[1] for im in images)
+    pair = [cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA) for im in images[:2]]
+    engine = DepthAnything3Engine("depth-anything/DA3METRIC-LARGE")
+    engine.load(device="cuda")
+    try:
+        if not engine._inline_ready:
+            pytest.skip("DA3 upstream layout lacks inline preprocessing hooks")
+        ref = engine.infer_batch(pair)
+        prepped = [engine.preprocess_image(im) for im in pair]
+        new = engine.infer_batch_preprocessed(prepped)
+    finally:
+        engine.unload()
+    for a, b in zip(ref, new):
+        assert a["depth_m"].shape == b["depth_m"].shape
+        diff = np.abs(a["depth_m"] - b["depth_m"])
+        assert float(np.max(diff)) < 0.05
+        assert float(np.median(diff)) < 1e-3

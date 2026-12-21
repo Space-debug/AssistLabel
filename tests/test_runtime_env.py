@@ -80,6 +80,24 @@ def test_compile_env_flag(monkeypatch):
         assert _compile_enabled() is False
 
 
+def test_da3_cudnn_benchmark_opt_in(monkeypatch):
+    from assistlabel.engines.depth_anything3 import (
+        _compile_enabled,
+        _cudnn_benchmark_enabled,
+    )
+
+    monkeypatch.delenv("ASSISTLABEL_CUDNN_BENCHMARK", raising=False)
+    assert _cudnn_benchmark_enabled() is False
+    for value in ("1", "true", "yes", "on"):
+        monkeypatch.setenv("ASSISTLABEL_CUDNN_BENCHMARK", value)
+        assert _cudnn_benchmark_enabled() is True
+    for value in ("0", "false", "off", ""):
+        monkeypatch.setenv("ASSISTLABEL_CUDNN_BENCHMARK", value)
+        assert _cudnn_benchmark_enabled() is False
+    monkeypatch.setenv("ASSISTLABEL_COMPILE", "1")
+    assert _compile_enabled() is True
+
+
 def test_shape_bucket_compile_only_compiles_first_shape():
     import types
 

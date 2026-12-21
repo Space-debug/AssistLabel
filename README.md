@@ -329,11 +329,17 @@ assistlabel help models download  # 多级子命令
 
 其他已在引擎内启用的优化：DA3 预处理改用 cv2/torch 直接实现（跳过 PIL/ToTensor
 往返，实测快约 3-5 倍）、预分配 fp32 batch 并原地归一化（减少 3 份全量临时数组）、
+预处理（resize/归一化）移到解码线程与 GPU 推理重叠（`preprocess_image` /
+`infer_batch_preprocessed`，prefetch 队列改为保存 504 分辨率小张量；A100/64 张
+1080p 实测深度阶段 45→52 img/s，约 +14%；4K 主要受 PNG 写盘限制，
+`png_compression: 0` 可再快约 40% 但文件显著变大）、
 绕过 `_add_processed_images` 无用反归一化拷贝、
 深度哨兵中位数改用均匀子采样、`quantize_m_to_uint16` 原地运算；
-cuDNN benchmark、TF32、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
+TF32、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
 也按 bucket 暂存凑满 batch，缓冲上限 `2*batch_size`）、批量推理 OOM 自动降级
-（OOM 时清理 CUDA 缓存后降批）。权重解析先检查所有下载源的本地缓存再联网，
+（OOM 时清理 CUDA 缓存后降批）。cuDNN benchmark 默认关闭（实测首个 shape
+autotune 约需 4.5~5s 且瞬时占 ~37GB，24/40GB 卡会 OOM；稳态仅快约 7%），
+需要时可设 `ASSISTLABEL_CUDNN_BENCHMARK=1` 开启。权重解析先检查所有下载源的本地缓存再联网，
 跳过每次 ~10s 的网络校验。
 
 解码阶段由 `prefetch_workers` 个线程并行按序解码；同一份文件字节同时用于
@@ -376,8 +382,9 @@ journal（全新运行唯一行时跳过末尾重写）。`detect.conf_thres` �
 > 38.9s → 37.9s。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
 > 计算 mask）；如需进一步启用内核融合，可设 `ASSISTLABEL_COMPILE=1` 使用
-> `torch.compile`（SAM3 与 DA3 均只对首个完整 batch shape 做静态编译，约 20~30s；
-> 末尾不足一批或提示分块变化自动走 eager，编译失败自动回退 eager，避免反复重编译）；
+> `torch.compile`（SAM3 视觉编码器与 decoder、DA3 均只对首个完整 batch shape 做
+> 静态编译，约 30~60s；末尾不足一批或提示分块变化自动走 eager，编译失败自动回退
+> eager，避免反复重编译；实测 SAM3 视觉编码 8 图 410ms→280ms，约 -32%）；
 > 浮点融合会使极少数边界检测分数/数量略有差异，默认关闭。
 
 ---
@@ -420,7 +427,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 208 passed, 4 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 211 passed, 5 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
