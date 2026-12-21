@@ -589,7 +589,16 @@ class _DepthPhase:
         self.write_pool = ThreadPoolExecutor(
             max_workers=self.write_workers
         )
-        self.prev_futs: list[Future] = []
+        # Allow several batches of writes in flight (not just one): with
+        # batch_size 4 only 4 PNG encoders ran at a time even when
+        # write_workers=8, and the main thread waited ~20ms per batch for the
+        # previous writes. Task count and byte budgets bound memory.
+        self.write_futs: deque[tuple[Future, int]] = deque()
+        self.pending_write_bytes = 0
+        self.max_pending_write_tasks = max(
+            self.write_workers * 2, self.batch_size * 2
+        )
+        self.max_pending_write_bytes = 512 * 1024 * 1024
         self.runtime_batch = self.batch_size  # halved on OOM for the rest of the run
         self.clear_warmup = _warmup_task(progress, "depth warmup")
 
@@ -666,8 +675,7 @@ class _DepthPhase:
         self,
         items: list[tuple[Path, np.ndarray, str | None]],
         results: list[dict[str, Any]],
-    ) -> list[Future]:
-        futs: list[Future] = []
+    ) -> None:
         for (path, _img, digest), res in zip(items, results):
             if isinstance(res, dict) and "__error__" in res:
                 self.phase_failed += 1
@@ -678,25 +686,47 @@ class _DepthPhase:
                 continue
             if isinstance(res, dict) and digest:
                 res.setdefault("_source_hash", digest)
-            futs.append(
-                self.write_pool.submit(
-                    _depth_write_worker, self.write, self.manifest, path, res
-                )
+            nbytes = 0
+            if isinstance(res, dict) and hasattr(res.get("depth_m"), "nbytes"):
+                nbytes = int(res["depth_m"].nbytes)
+            fut = self.write_pool.submit(
+                _depth_write_worker, self.write, self.manifest, path, res
             )
-        return futs
+            self.write_futs.append((fut, nbytes))
+            self.pending_write_bytes += nbytes
+
+    def _enforce_write_backpressure(self) -> None:
+        """Collect the oldest writes until backlog is back within budget."""
+        if not self.write_futs:
+            return
+        if (
+            len(self.write_futs) <= self.max_pending_write_tasks
+            and self.pending_write_bytes <= self.max_pending_write_bytes
+        ):
+            return
+        done_futs: list[Future] = []
+        while self.write_futs and (
+            len(self.write_futs) > self.max_pending_write_tasks
+            or self.pending_write_bytes > self.max_pending_write_bytes
+        ):
+            fut, nbytes = self.write_futs.popleft()
+            self.pending_write_bytes -= nbytes
+            done_futs.append(fut)
+        if done_futs:
+            self._collect(done_futs)
 
     def _flush(self, batch: list[tuple[Path, np.ndarray, str | None]]) -> None:
         if not batch:
             return
         results = self._infer_results(batch)      # GPU busy
-        if self.prev_futs:
-            done_futs, self.prev_futs = self.prev_futs, []
-            self._collect(done_futs)              # previous batch's writes
-        self.prev_futs = self._submit_writes(batch, results)
+        self._submit_writes(batch, results)       # start writes immediately
+        self._enforce_write_backpressure()
 
     def _drain(self) -> None:
-        if self.prev_futs:
-            done_futs, self.prev_futs = self.prev_futs, []
+        while self.write_futs:
+            done_futs = [fut for fut, _nbytes in self.write_futs]
+            self.write_futs.clear()
+            self.pending_write_bytes = 0
             self._collect(done_futs)
 
     def run(self) -> int:

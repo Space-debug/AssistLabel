@@ -415,6 +415,59 @@ def test_sam3_vision_shape_bucket_compile_wrapper():
     assert fb(pixel_values=a) == "eager"
 
 
+def test_depth_phase_keeps_multiple_write_batches_in_flight(tmp_path):
+    import io
+
+    from rich.console import Console
+    from rich.progress import Progress
+
+    from assistlabel import runner as R
+    from assistlabel.core.pipeline import Manifest, RunReport
+    from assistlabel.engines.mock import MockDepthEngine
+    from assistlabel.io.dataset import out_paths, scan_images
+    from assistlabel.runner import _run_depth_phase
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(8):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth"],
+        "depth": {
+            "model": "mock-depth", "device": "cpu", "batch_size": 2,
+            "prefetch": 4, "prefetch_workers": 1, "write_workers": 2,
+        },
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+    max_seen = [0]
+    orig = R._DepthPhase._enforce_write_backpressure
+
+    def spy(self):
+        max_seen[0] = max(max_seen[0], len(self.write_futs))
+        return orig(self)
+
+    R._DepthPhase._enforce_write_backpressure = spy
+    try:
+        images = scan_images(raw)
+        engine = MockDepthEngine()
+        manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+        report = RunReport(total=8)
+        progress = Progress(console=Console(file=io.StringIO()))
+        with progress:
+            pid = progress.add_task("depth", total=8)
+            failed = _run_depth_phase(
+                cfg, engine, images, manifest, report, progress, pid
+            )
+    finally:
+        R._DepthPhase._enforce_write_backpressure = orig
+    assert failed == 0 and report.processed == 8
+    # 8 images / batch 2: writes are submitted without waiting for the
+    # previous batch to finish, so > 1 batch can be pending.
+    assert max_seen[0] >= 4
+
+
 def test_depth_phase_buckets_nonconsecutive_shapes(tmp_path):
     import io
 

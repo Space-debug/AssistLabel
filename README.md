@@ -330,9 +330,11 @@ assistlabel help models download  # 多级子命令
 其他已在引擎内启用的优化：DA3 预处理改用 cv2/torch 直接实现（跳过 PIL/ToTensor
 往返，实测快约 3-5 倍）、预分配 fp32 batch 并原地归一化（减少 3 份全量临时数组）、
 预处理（resize/归一化）移到解码线程与 GPU 推理重叠（`preprocess_image` /
-`infer_batch_preprocessed`，prefetch 队列改为保存 504 分辨率小张量；A100/64 张
-1080p 实测深度阶段 45→52 img/s，约 +14%；4K 主要受 PNG 写盘限制，
-`png_compression: 0` 可再快约 40% 但文件显著变大）、
+`infer_batch_preprocessed`，prefetch 队列改为保存 504 分辨率小张量），
+写盘阶段允许多个批次在途（按任务数与 512MB 字节预算背压，不再让 batch_size=4
+只能并发 4 个 PNG 编码线程、每批等待上一批写盘）；A100/64 张 1080p 实测深度阶段
+45→69 img/s（约 +50%），4K 13→18 img/s（约 +39%；主要受 PNG 写盘限制，
+`png_compression: 0` 可再快约 25%，但文件显著变大）、
 绕过 `_add_processed_images` 无用反归一化拷贝、
 深度哨兵中位数改用均匀子采样、`quantize_m_to_uint16` 原地运算；
 TF32、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
@@ -427,7 +429,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 211 passed, 5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 212 passed, 5 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
