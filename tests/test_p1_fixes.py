@@ -35,7 +35,7 @@ from assistlabel.cli import app
 from assistlabel.core.config import load_run_config
 from assistlabel.core.engine import Detection, EngineError
 from assistlabel.core.pipeline import Manifest, ManifestLockedError, RunReport
-from assistlabel.engines.mock import MockDepthEngine
+from assistlabel.engines.mock import MockDepthEngine, MockDetectEngine
 from assistlabel.engines.sam3 import Sam3Engine
 from assistlabel.io.annotations import (
     apply_fragments_to_coco,
@@ -1529,3 +1529,41 @@ def test_cli_run_gpus_conflicts_with_manual_shards(tmp_path):
         "--shard-count", "2",
     ])
     assert res.exit_code == 2
+
+
+def test_detect_phase_prefetch_pipeline_uses_prepared_batches(tmp_path):
+    cfg, _ = _viz_project(tmp_path)
+    cfg.detect.image_batch = 2
+    images = scan_images(cfg.dataset.image_dir)
+
+    class _PrepEngine(MockDetectEngine):
+        def __init__(self):
+            super().__init__()
+            self.prepared_calls = []
+            self.prepared_infer = 0
+
+        def prepare_images(self, rgbs):
+            self.prepared_calls.append(len(rgbs))
+            return {"pixel_values": np.zeros((len(rgbs), 3, 4, 4), np.float32)}
+
+        def infer_many_prepared(self, prepared, prompts, **kwargs):
+            self.prepared_infer += 1
+            n = int(prepared["pixel_values"].shape[0])
+            return [MockDetectEngine.infer(
+                self, np.zeros((4, 4, 3), np.uint8), prompts=prompts, **kwargs
+            ) for _ in range(n)]
+
+    engine = _PrepEngine()
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=len(images))
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("detect", total=len(images))
+        phase_failed = _run_detect_phase(
+            cfg, engine, images, manifest, report, progress, pid,
+            ontology_hash="h", coco_path=cfg.dataset.out_dir / "annotations.json",
+        )
+    assert phase_failed == 0 and report.processed == 2 and report.failed == 0
+    assert engine.prepared_calls == [2] and engine.prepared_infer == 1
+    assert manifest.is_done(str(images[0]), "detect")
+    assert manifest.is_done(str(images[1]), "detect")

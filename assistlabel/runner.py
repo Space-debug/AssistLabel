@@ -1134,6 +1134,27 @@ class _DetectInference:
                 return None, "; ".join(errors)
             return dets, None
 
+    def can_prefetch(self) -> bool:
+        return (
+            hasattr(self.engine, "prepare_images")
+            and hasattr(self.engine, "infer_many_prepared")
+        )
+
+    def _batch_error_fallback(
+        self, rgbs: list[np.ndarray], exc: Exception
+    ) -> list[tuple[list[Detection] | None, str | None]]:
+        if _is_fatal_cuda_error(exc):
+            raise exc
+        self.runtime_image_batch = max(1, self.runtime_image_batch // 2)
+        if not self.batch_warned:
+            self.batch_warned = True
+            console.print(
+                f"[yellow]detect: image batch failed ({exc}); "
+                f"halving image_batch to {self.runtime_image_batch} "
+                f"and retrying per image[/]"
+            )
+        return [self.infer_image(rgb) for rgb in rgbs]
+
     def infer_batch_images(
         self, rgbs: list[np.ndarray]
     ) -> list[tuple[list[Detection] | None, str | None]]:
@@ -1144,17 +1165,27 @@ class _DetectInference:
             dets_list = self.engine.infer_many(rgbs, **self._infer_kwargs())
             return [(dets, None) for dets in dets_list]
         except Exception as exc:  # noqa: BLE001 - e.g. vision batch OOM
-            if _is_fatal_cuda_error(exc):
-                raise
-            self.runtime_image_batch = max(1, self.runtime_image_batch // 2)
-            if not self.batch_warned:
-                self.batch_warned = True
-                console.print(
-                    f"[yellow]detect: image batch failed ({exc}); "
-                    f"halving image_batch to {self.runtime_image_batch} "
-                    f"and retrying per image[/]"
-                )
-            return [self.infer_image(rgb) for rgb in rgbs]
+            return self._batch_error_fallback(rgbs, exc)
+
+    def infer_batch_images_prepared(
+        self, rgbs: list[np.ndarray], prepared: Any
+    ) -> list[tuple[list[Detection] | None, str | None]]:
+        """Use CPU-preprocessed inputs from the prefetch pipeline stage."""
+        if (
+            prepared is None or len(rgbs) <= 1
+            or not hasattr(self.engine, "infer_many_prepared")
+        ):
+            return self.infer_batch_images(rgbs)
+        try:
+            pv = prepared["pixel_values"]
+            if int(pv.shape[0]) != len(rgbs):
+                return self.infer_batch_images(rgbs)
+            dets_list = self.engine.infer_many_prepared(
+                prepared, **self._infer_kwargs()
+            )
+            return [(dets, None) for dets in dets_list]
+        except Exception as exc:  # noqa: BLE001 - e.g. vision batch OOM
+            return self._batch_error_fallback(rgbs, exc)
 
 
 class _DetectPhase:
@@ -1321,9 +1352,15 @@ class _DetectPhase:
         )
         fragment_store_rewrite(self.journal_path, self.fragments)
 
-    def _process_batch(self, items: list[tuple[Path, np.ndarray]]) -> None:
+    def _process_batch(
+        self, items: list[tuple[Path, np.ndarray]], prepared: Any = None
+    ) -> None:
         t0 = time.perf_counter()
-        results = self.inference.infer_batch_images([rgb for _p, rgb in items])
+        rgbs = [rgb for _p, rgb in items]
+        if prepared is not None and self.inference.can_prefetch():
+            results = self.inference.infer_batch_images_prepared(rgbs, prepared)
+        else:
+            results = self.inference.infer_batch_images(rgbs)
         per = round((time.perf_counter() - t0) / max(len(items), 1), 4)
         for (path, rgb), (dets, err) in zip(items, results):
             if err is not None:
@@ -1341,32 +1378,87 @@ class _DetectPhase:
             ))
         self._drain_finished()
 
+    def _prefetch_batches(self) -> None:
+        batch: list[tuple[Path, np.ndarray | None, Exception | None]] = []
+        while True:
+            item = self.q.get()
+            if item is self.sentinel:
+                if batch:
+                    self._emit_prepared_batch(batch)
+                self._prepared_q.put(self._prep_sentinel)
+                return
+            batch.append(item)
+            if len(batch) >= max(1, self.inference.runtime_image_batch):
+                self._emit_prepared_batch(batch)
+                batch = []
+
+    def _emit_prepared_batch(self, batch: list) -> None:
+        valid_rgbs = [rgb for _path, rgb, err in batch if err is None]
+        prepared = None
+        if valid_rgbs:
+            try:
+                prepared = self.engine.prepare_images(valid_rgbs)
+            except Exception:  # noqa: BLE001 - fall back to in-line preprocessing
+                prepared = None
+        self._prepared_q.put((batch, prepared))
+
     def run(self) -> int:
         pending_batch: list[tuple[Path, np.ndarray]] = []
         pending_exc: BaseException | None = None
+        use_prefetch = (
+            self.inference.can_prefetch()
+            and self.inference.runtime_image_batch > 1
+        )
+        if use_prefetch:
+            self._prepared_q: queue.Queue = queue.Queue(maxsize=2)
+            self._prep_sentinel = object()
+            threading.Thread(
+                target=self._prefetch_batches, daemon=True,
+                name="assistlabel-detect-prep",
+            ).start()
         try:
-            while True:
-                item = self.q.get()
-                if item is self.sentinel:
-                    break
-                path, rgb, err = item
-                if err is not None:
-                    self.phase_failed += 1
-                    _fail_image(
-                        self.manifest, self.report, self.progress, self.pid,
-                        "detect", path, str(err),
-                    )
-                    self._drain_finished()
-                    continue
-                pending_batch.append((path, rgb))
-                if len(pending_batch) >= self.inference.runtime_image_batch:
+            if use_prefetch:
+                while True:
+                    item = self._prepared_q.get()
+                    if item is self._prep_sentinel:
+                        break
+                    batch_items, prepared = item
+                    valid: list[tuple[Path, np.ndarray]] = []
+                    for path, rgb, err in batch_items:
+                        if err is not None:
+                            self.phase_failed += 1
+                            _fail_image(
+                                self.manifest, self.report, self.progress, self.pid,
+                                "detect", path, str(err),
+                            )
+                            self._drain_finished()
+                        else:
+                            valid.append((path, rgb))
+                    if valid:
+                        self._process_batch(valid, prepared=prepared)
+            else:
+                while True:
+                    item = self.q.get()
+                    if item is self.sentinel:
+                        break
+                    path, rgb, err = item
+                    if err is not None:
+                        self.phase_failed += 1
+                        _fail_image(
+                            self.manifest, self.report, self.progress, self.pid,
+                            "detect", path, str(err),
+                        )
+                        self._drain_finished()
+                        continue
+                    pending_batch.append((path, rgb))
+                    if len(pending_batch) >= self.inference.runtime_image_batch:
+                        self._process_batch(pending_batch)
+                        pending_batch.clear()
+                    else:
+                        self._drain_finished()
+                if pending_batch:
                     self._process_batch(pending_batch)
                     pending_batch.clear()
-                else:
-                    self._drain_finished()
-            if pending_batch:
-                self._process_batch(pending_batch)
-                pending_batch.clear()
         except BaseException as exc:
             pending_exc = exc
             raise

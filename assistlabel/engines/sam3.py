@@ -13,6 +13,7 @@ if the file is present (full HF cache) ``from_pretrained`` is preferred.
 from __future__ import annotations
 
 import os
+import threading
 import types
 from typing import Any
 
@@ -135,6 +136,8 @@ class Sam3Engine(BaseEngine):
         self._text_batch_cache: dict[tuple[str, ...], tuple] = {}
         # fast label-free repeat/broadcast path (see _install_fast_mask_decoder)
         self._fast_vision_repeat = False
+        # processor may be called by a prefetch thread while inference runs
+        self._processor_lock = threading.Lock()
 
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         try:
@@ -491,6 +494,11 @@ class Sam3Engine(BaseEngine):
         )
         return [d for dets in flat for d in dets]
 
+    def prepare_images(self, images_rgb: list[np.ndarray]) -> Any:
+        """CPU-only image preprocessing, safe to run in a prefetch thread."""
+        with self._processor_lock:
+            return self._processor(images=list(images_rgb), return_tensors="pt")
+
     def infer_many(
         self,
         images_rgb: list[np.ndarray],
@@ -514,20 +522,45 @@ class Sam3Engine(BaseEngine):
             return []
         if not prompts:
             return [[] for _ in images_rgb]
+        return self.infer_many_prepared(
+            self.prepare_images(images_rgb), prompts,
+            conf_thres=conf_thres,
+            max_objects_per_prompt=max_objects_per_prompt,
+            nms_iou=nms_iou, **params,
+        )
 
+    def infer_many_prepared(
+        self,
+        prepared: Any,
+        prompts: list[str],
+        conf_thres: float = 0.5,
+        max_objects_per_prompt: int = 50,
+        nms_iou: float = 0.7,
+        **params,
+    ) -> list[list[Detection]]:
+        """Like :meth:`infer_many` but consumes a CPU-side ``prepare_images``
+        result (lets the pipeline overlap preprocessing with the previous
+        batch's GPU work)."""
+        if self._model is None or self._processor is None:
+            raise EngineError(f"{self.name}: call load() before infer_many()")
         torch = self._torch
-        out: list[list[Detection]] = [[] for _ in images_rgb]
+        pixel_values = prepared["pixel_values"].to(self.device)
+        n_img = int(pixel_values.shape[0])
+        if n_img == 0:
+            return []
+        if not prompts:
+            return [[] for _ in range(n_img)]
+        orig_sizes = prepared.get("original_sizes")
+        if orig_sizes is None:
+            raise EngineError("prepared batch is missing original_sizes")
+        if hasattr(orig_sizes, "tolist"):
+            orig_sizes = orig_sizes.tolist()
+        targets = [(int(row[0]), int(row[1])) for row in orig_sizes]
+        out: list[list[Detection]] = [[] for _ in range(n_img)]
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
-            inputs = self._processor(
-                images=list(images_rgb), return_tensors="pt"
-            ).to(self.device)
-            with torch.inference_mode():
-                vision = self._model.get_vision_features(
-                    pixel_values=inputs["pixel_values"]
-                )
+            vision = self._model.get_vision_features(pixel_values=pixel_values)
             chunk_size = self._prompt_batch
-            slices = [self._slice_vision(vision, i) for i in range(len(images_rgb))]
-            targets = [(im.shape[0], im.shape[1]) for im in images_rgb]
+            slices = [self._slice_vision(vision, i) for i in range(n_img)]
             for start in range(0, len(prompts), chunk_size):
                 chunk = prompts[start:start + chunk_size]
                 text_embeds, text_mask = self._text_batch(chunk)
@@ -547,7 +580,6 @@ class Sam3Engine(BaseEngine):
                     1, int(self.params.get("decode_batch", MAX_DECODE_BATCH) or MAX_DECODE_BATCH)
                 )
                 max_images = max(1, decode_batch // m_prompt)
-                n_img = len(images_rgb)
                 for g_start in range(0, n_img, max_images):
                     group = list(range(g_start, min(g_start + max_images, n_img)))
                     n_group = len(group)
@@ -686,7 +718,8 @@ class Sam3Engine(BaseEngine):
 
     def _vision_embedding(self, image_rgb: np.ndarray) -> Any:
         """Run the vision encoder once for one image (the expensive part)."""
-        inputs = self._processor(images=[image_rgb], return_tensors="pt").to(self.device)
+        with self._processor_lock:
+            inputs = self._processor(images=[image_rgb], return_tensors="pt").to(self.device)
         with self._torch.inference_mode():
             return self._model.get_vision_features(pixel_values=inputs["pixel_values"])
 
@@ -694,7 +727,8 @@ class Sam3Engine(BaseEngine):
         """Cached text encoding for one prompt (static for the whole run)."""
         cached = self._text_cache.get(prompt)
         if cached is None:
-            inputs = self._processor(text=[prompt], return_tensors="pt").to(self.device)
+            with self._processor_lock:
+                inputs = self._processor(text=[prompt], return_tensors="pt").to(self.device)
             try:
                 with self._torch.inference_mode():
                     embeds = self._model.get_text_features(
@@ -846,16 +880,31 @@ class Sam3Engine(BaseEngine):
             results[idx] = dets
 
         if lazy_masks is not None and groups:
+            max_transfer = MASK_CHUNK * 32  # bound GPU bool buffer / D2H chunks
             for (h, w), entries in groups.items():
                 # Group survivors by batch item so the instance feature map is
-                # read once per (image, prompt) instead of once per survivor.
-                by_batch: dict[int, list[tuple[int, int]]] = {}
+                # read once per (image, prompt), but batch GPU upsampling and
+                # D2H copies across prompts (one sync per up to ~256 masks).
+                by_batch: dict[int, list[tuple[int, int, int]]] = {}
                 for idx, pos, query in entries:
-                    by_batch.setdefault(idx, []).append((pos, query))
+                    by_batch.setdefault(idx, []).append((idx, pos, query))
+                device = lazy_masks.mask_embeddings.device
+                batch_entries: list[tuple[int, int, int]] = []
+                batch_masks: list[Any] = []
+
+                def transfer() -> None:
+                    if not batch_entries:
+                        return
+                    masks_np = torch.cat(batch_masks, dim=0).cpu().numpy()
+                    for (idx, pos, _query), mask in zip(batch_entries, masks_np):
+                        results[idx][pos].mask = mask
+                    batch_entries.clear()
+                    batch_masks.clear()
+
                 for idx, items in by_batch.items():
-                    device = lazy_masks.mask_embeddings.device
                     queries = torch.tensor(
-                        [q for _pos, q in items], dtype=torch.long, device=device
+                        [q for _idx, _pos, q in items], dtype=torch.long,
+                        device=device,
                     )
                     embeddings = lazy_masks.mask_embeddings[idx, queries]
                     instance = lazy_masks.instance_embeds[idx]
@@ -867,9 +916,11 @@ class Sam3Engine(BaseEngine):
                         ups = torch.nn.functional.interpolate(
                             probs, size=(h, w), mode="bilinear", align_corners=False,
                         )[:, 0]
-                        masks_np = (ups > 0.5).cpu().numpy()
-                        for (pos, _query), mask in zip(chunk_items, masks_np):
-                            results[idx][pos].mask = mask
+                        batch_masks.append(ups > 0.5)
+                        batch_entries.extend(chunk_items)
+                        if len(batch_entries) >= max_transfer:
+                            transfer()
+                transfer()
         elif masks_all is not None and groups:
             for (h, w), entries in groups.items():
                 for start in range(0, len(entries), MASK_CHUNK):

@@ -345,7 +345,9 @@ RLE 计算，单图写盘 CPU 开销约降 8 倍。`detect.conf_thres` 调高可
 > 高显存卡还会自动放宽内部 prompt/decode batch（A100 80GB 再快约 5~6%），
 > 显式配置的 `prompt_batch` / `image_batch` 始终优先。
 > depth 与 detect 同时启用且显存 ≥20GB 时，depth 阶段会在后台预加载 detect 模型，
-> 隐藏约 1~2s 的模型加载时间。
+> 隐藏约 1~2s 的模型加载时间。detect 阶段的图像预处理（processor）在后台预取线程中
+> 与上一批 GPU 推理重叠执行（双缓冲流水线），mask 后处理按批合并 D2H 传输；
+> A100 22 类 128 图单卡全流程实测 38.9s → 37.9s。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
 > 计算 mask）；如需进一步启用内核融合，可设 `ASSISTLABEL_COMPILE=1` 使用
 > `torch.compile`：只对首个完整 batch shape 做静态编译（约 20~30s），末尾不足一批或
@@ -392,7 +394,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 185 passed, 4-5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 186 passed, 4-5 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
