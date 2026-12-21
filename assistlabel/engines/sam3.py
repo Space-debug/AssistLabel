@@ -49,6 +49,59 @@ def _compile_enabled() -> bool:
     return value not in ("", "0", "false", "no", "off")
 
 
+class _ShapeBucketCompiledModel:
+    """Compile the first-seen static input shape; other shapes run eagerly.
+
+    A plain static ``torch.compile`` triggers a 20-30s recompile for every new
+    batch shape (partial final image batch / prompt chunk). Compiling only the
+    dominant first shape keeps the speedup for almost all work while avoiding
+    surprising recompilation stalls on tail batches.
+    """
+
+    def __init__(self, model: Any, compile_fn: Any):
+        self._model = model
+        self._compile_fn = compile_fn
+        self._compiled = None
+        self._compiled_shape = None
+        self._disabled = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
+    @staticmethod
+    def _shape(vision_embeds, text_embeds, attention_mask):
+        shapes = [tuple(t.shape) for t in vision_embeds.fpn_hidden_states]
+        shapes += [tuple(t.shape) for t in vision_embeds.fpn_position_encoding]
+        pooler = getattr(text_embeds, "pooler_output", text_embeds)
+        shapes.append(tuple(pooler.shape))
+        if attention_mask is not None:
+            shapes.append(tuple(attention_mask.shape))
+        return tuple(shapes)
+
+    def __call__(
+        self, vision_embeds=None, text_embeds=None, attention_mask=None, **kwargs,
+    ):
+        shape = self._shape(vision_embeds, text_embeds, attention_mask)
+        call_kwargs = dict(
+            vision_embeds=vision_embeds, text_embeds=text_embeds,
+            attention_mask=attention_mask, **kwargs,
+        )
+        if not self._disabled and self._compiled_shape == shape:
+            return self._compiled(**call_kwargs)
+        if not self._disabled and self._compiled_shape is None:
+            try:
+                compiled = self._compile_fn(
+                    self._model, dynamic=False, mode="default"
+                )
+                result = compiled(**call_kwargs)
+                self._compiled = compiled
+                self._compiled_shape = shape
+                return result
+            except Exception:  # noqa: BLE001 - optional acceleration must not break runs
+                self._disabled = True
+        return self._model(**call_kwargs)
+
+
 class _LazyMaskEmbeddings:
     """Deferred instance-mask logits: compute only for surviving queries.
 
@@ -136,10 +189,7 @@ class Sam3Engine(BaseEngine):
         if _compile_enabled():
             compiler = getattr(torch, "compile", None)
             if compiler is not None:
-                try:
-                    self._model = compiler(self._model, dynamic=False, mode="default")
-                except Exception:  # noqa: BLE001 - optional acceleration must not break runs
-                    pass
+                self._model = _ShapeBucketCompiledModel(self._model, compiler)
 
     def _install_fast_mask_decoder(self) -> bool:
         """Replace ``Sam3MaskDecoder._embed_pixels`` with a broadcast version.

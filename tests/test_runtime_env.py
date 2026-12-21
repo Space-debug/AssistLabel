@@ -78,3 +78,52 @@ def test_compile_env_flag(monkeypatch):
     for value in ("0", "false", "off", ""):
         monkeypatch.setenv("ASSISTLABEL_COMPILE", value)
         assert _compile_enabled() is False
+
+
+def test_shape_bucket_compile_only_compiles_first_shape():
+    import types
+
+    from assistlabel.engines.sam3 import _ShapeBucketCompiledModel
+
+    class _FakeTensor:
+        def __init__(self, shape):
+            self.shape = shape
+
+    class _FakeModel:
+        def __init__(self):
+            self.calls = []
+            self.detr_encoder = "encoder-attr"
+
+        def __call__(self, **kwargs):
+            self.calls.append(kwargs["attention_mask"].shape)
+            return "eager"
+
+    compiled_calls = []
+
+    def compile_fn(model, dynamic=False, mode="default"):
+        assert dynamic is False
+
+        def compiled(**kwargs):
+            compiled_calls.append(kwargs["attention_mask"].shape)
+            return "compiled"
+        return compiled
+
+    model = _FakeModel()
+    wrapper = _ShapeBucketCompiledModel(model, compile_fn)
+    assert wrapper.detr_encoder == "encoder-attr"
+
+    def make_embeds(n):
+        return types.SimpleNamespace(
+            fpn_hidden_states=[_FakeTensor((n, 1))],
+            fpn_position_encoding=[_FakeTensor((n, 1))],
+        )
+
+    text = types.SimpleNamespace(pooler_output=_FakeTensor((7, 2)))
+    mask_a = _FakeTensor((7, 3))
+    mask_b = _FakeTensor((5, 3))
+    assert wrapper(vision_embeds=make_embeds(7), text_embeds=text, attention_mask=mask_a) == "compiled"
+    assert wrapper(vision_embeds=make_embeds(7), text_embeds=text, attention_mask=mask_a) == "compiled"
+    assert len(compiled_calls) == 2 and model.calls == []
+    # different shape goes to eager without triggering another compile
+    assert wrapper(vision_embeds=make_embeds(5), text_embeds=text, attention_mask=mask_b) == "eager"
+    assert len(compiled_calls) == 2 and len(model.calls) == 1
