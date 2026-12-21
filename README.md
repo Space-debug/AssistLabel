@@ -392,7 +392,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 181 passed, 4-5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 185 passed, 4-5 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

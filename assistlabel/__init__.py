@@ -1,3 +1,3 @@
 """AssistLabel: batch auto-labeling pipeline (Depth Anything + SAM3)."""
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
