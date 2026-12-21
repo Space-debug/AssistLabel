@@ -340,6 +340,8 @@ RLE 计算，单图写盘 CPU 开销约降 8 倍。`detect.conf_thres` 调高可
 > 默认 1→20.6s，自动 8→17.1s；显存峰值随提示数/图片数增长，可显式设小避免 OOM）。
 > 高显存卡还会自动放宽内部 prompt/decode batch（A100 80GB 再快约 5~6%），
 > 显式配置的 `prompt_batch` / `image_batch` 始终优先。
+> depth 与 detect 同时启用且显存 ≥20GB 时，depth 阶段会在后台预加载 detect 模型，
+> 隐藏约 1~2s 的模型加载时间。
 
 ---
 
@@ -381,7 +383,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 175 passed, 4-5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 177 passed, 4-5 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
