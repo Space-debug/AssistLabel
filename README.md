@@ -111,7 +111,9 @@ depth:
   batch_size: 4                  # GPU 批量；显存充足可调到 8~16，OOM 则减小
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
   prefetch: 4                    # 解码预取队列深度（GPU 前保持的就绪图像数）
-  write_workers: 4               # PNG 写盘线程（与推理重叠；低核数 CPU 可设 2）
+  prefetch_workers: 2            # 并行解码线程数（4K JPEG 居多时可调高）
+  write_workers: 4               # PNG 写盘线程（与推理重叠；低核数 CPU 可设 2；省略时按 CPU 核数自动）
+
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
 
 detect:
@@ -127,7 +129,8 @@ detect:
   # polygon_simplify: 0.0        # polygon Douglas-Peucker 比例（0=精确；0.002 可显著减小 JSON）
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   prefetch: 2                    # 解码预取队列深度
-  write_workers: 2               # COCO 片段编码/RLE 线程（与推理重叠）
+  prefetch_workers: 2            # 并行解码线程数
+  write_workers: 2               # COCO 片段编码/RLE 线程（与推理重叠；省略时按 CPU 核数自动）
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
     car: "car"                   # 字符串写法：用全局 conf_thres
     pedestrian:                  # 对象写法：可对该类单独设 conf_thres
@@ -197,7 +200,9 @@ assistlabel run -c run.yaml [选项]
 | `--gpus N` | 自动拉起 N 个 GPU shard 子进程并等待，全部成功后自动 `merge-shards`；日志写入 `out_dir/shards/logs/`（使用 `CUDA_VISIBLE_DEVICES` 中前 N 个设备） |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
-关键元数据（manifest / COCO / journal）默认执行 fsync 落盘；若使用慢速网络盘等可设环境变量 `ASSISTLABEL_FSYNC=0` 关闭以获得更高吞吐（进程崩溃仍可续跑/`verify` 修复，但不保证掉电瞬间的持久性）。
+关键元数据（manifest / COCO / journal）默认执行 fsync 落盘；journal 按写入批次合并
+为一次 append+fsync，避免单图同步开销。若使用慢速网络盘等可设环境变量
+`ASSISTLABEL_FSYNC=0` 关闭以获得更高吞吐（进程崩溃仍可续跑/`verify` 修复，但不保证掉电瞬间的持久性）。
 
 ### 3.2.1 run-batch — 多配置顺序批处理（复用模型）
 
@@ -227,7 +232,8 @@ assistlabel verify -c run.yaml
 ```
 
 每个 shard 写到 `<out_dir>/shards/shard_<i>/`，`merge-shards` 幂等合并（depth PNG
-优先硬链接，不额外占空间；合并会拒绝仍在运行/持有锁的 shard；加 `--cleanup`
+优先硬链接，不额外占空间；detect journal 惰性索引后流式合并，不把全部标注载入内存；
+合并会拒绝仍在运行/持有锁的 shard；加 `--cleanup`
 可在合并成功后自动删除 `shards/` 目录）。支持断点续跑：中断后对未完成 shard
 用同样的 `--shard-index/--shard-count` 重跑即可；`--limit` 在分片前全局截断。
 
@@ -317,24 +323,38 @@ assistlabel help models download  # 多级子命令
 | `batch_size` | 4 | 显存允尽量调大（8~16）；OOM 则减半。对吞吐影响最大 |
 | `half` | true | bf16 权重（SAM3 生效；DA3 权重固定 fp32、计算走 bf16 autocast） |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
-| `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；低核数 CPU 可降为 2 |
+| `prefetch_workers` | 2 | 并行解码线程；4K 图像解码可达 ~100ms/张，建议 2~4 |
+| `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；低核数 CPU 可降为 2；配置省略时按 `min(8, max(2, cpu//2))` 自动，多线程时 OpenCV 内部线程自动降为 1 |
 | `png_compression` | 1 | 0 最快但文件大 6-7 倍；1 平衡（推荐）；9 很慢 |
 
 其他已在引擎内启用的优化：DA3 预处理改用 cv2/torch 直接实现（跳过 PIL/ToTensor
-往返，实测快约 3-5 倍）、绕过 `_add_processed_images` 无用反归一化拷贝、
+往返，实测快约 3-5 倍）、预分配 fp32 batch 并原地归一化（减少 3 份全量临时数组）、
+绕过 `_add_processed_images` 无用反归一化拷贝、
 深度哨兵中位数改用均匀子采样、`quantize_m_to_uint16` 原地运算；
-cuDNN benchmark、TF32、按处理分辨率精确分桶批处理、批量推理 OOM 自动降级。
-权重已缓存时直接从本地 ModelScope/HF 缓存目录解析，跳过每次 ~10s 的网络校验。
+cuDNN benchmark、TF32、按处理分辨率精确分桶批处理、批量推理 OOM 自动降级
+（OOM 时清理 CUDA 缓存后降批）。权重已缓存时直接从本地 ModelScope/HF
+缓存目录解析，跳过每次 ~10s 的网络校验。
+
+解码阶段由 `prefetch_workers` 个线程并行按序解码；同一份文件字节同时用于
+内容哈希，后续写盘/ingest 不再重复读源文件。
 
 SAM3 检测阶段：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用；
 多个提示词在 decoder 侧合批（`detect.prompt_batch`，默认 8；<16GB 卡可降到 4，
 OOM 会自动减半重试）；
 可用 `detect.image_batch`（默认按显存自动：≥40GB→8, ≥20GB→4, ≥12GB→2, 否则 1）把多张图的视觉+解码合批，
-内部按 decoder batch ≤16 自动分组（跨图合批显存增长快，4 图×8 提示约 22GB，
-分组后峰值约 14GB）；解码失败会先减半 `prompt_batch` 重试，再降级逐提示词。
+内部 decoder decode_batch 固定上限 16（实测 8 图×8 提示 decode16 峰值 8.9GB
+vs decode64 的 22.7GB 且耗时相同；不再随显存自动放宽）；解码失败会先减半
+`prompt_batch` 重试，再降级逐提示词。显存侧：只重复不同 prompt 共享视图中
+DETR 消费的 FPN 层，其余层零拷贝切片；vision 编码后立即释放 `pixel_values`；
+mask 批量 D2H 按 64MB 字节预算分块，并复制为独立数组（避免行视图长期持有整块
+缓冲区）；`unload` 会清理 transformers SAM3 的全局位置编码 LRU 缓存并 GC，
+释放引擎卸载后残留的数百 MB 显存。
 后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例上采样掩码；写盘阶段
+检测 future 按 `write_workers*2` 背压，只传递 `(h, w)` 而不持有完整 RGB 解码图；
 bbox 用行列投影（替代 `np.nonzero`）、RLE 直接编码 bool Fortran 数组、面积从
-RLE 计算，单图写盘 CPU 开销约降 8 倍。`detect.conf_thres` 调高可进一步减少
+RLE 计算，单图写盘 CPU 开销约降 8 倍。write 线程按批合并 journal append+fsync，
+journal 通过惰性偏移索引（`LazyFragmentStore`）流式生成/合并 COCO，
+detect 阶段不再把所有 fragment 常驻内存。`detect.conf_thres` 调高可进一步减少
 候选与写盘量。
 
 > 注：`detect.half: true`（bf16 权重）可省约 1.7GB 显存，速度与 fp32 权重接近，
@@ -342,12 +362,13 @@ RLE 计算，单图写盘 CPU 开销约降 8 倍。`detect.conf_thres` 调高可
 > 实测 22 类场景：`prompt_batch` 由 8 调到 12 可再快约 10%（峰值约 10.5GB 显存），
 > `image_batch` 由 1 提到多图合批可再提升约 10~20%（A100 80GB 实测 2 类提示 128 图：
 > 默认 1→20.6s，自动 8→17.1s；显存峰值随提示数/图片数增长，可显式设小避免 OOM）。
-> 高显存卡还会自动放宽内部 prompt/decode batch（A100 80GB 再快约 5~6%），
-> 显式配置的 `prompt_batch` / `image_batch` 始终优先。
-> depth 与 detect 同时启用且显存 ≥20GB 时，depth 阶段会在后台预加载 detect 模型，
-> 隐藏约 1~2s 的模型加载时间。detect 阶段的图像预处理（processor）在后台预取线程中
-> 与上一批 GPU 推理重叠执行（双缓冲流水线），mask 后处理按批合并 D2H 传输；
-> A100 22 类 128 图单卡全流程实测 38.9s → 37.9s。
+> 高显存卡还会自动放宽内部 prompt batch（decode batch 保持 16 的显存安全上限；
+> A100 80GB 再快约 5~6%），显式配置的 `prompt_batch` / `image_batch` 始终优先。
+> depth 与 detect 同时启用、显存 ≥20GB 且当前空闲显存 ≥8GB 时，depth 阶段会在
+> 后台预加载 detect 模型，隐藏约 1~2s 的模型加载时间。detect 阶段的图像预处理
+> （processor）在后台预取线程中与上一批 GPU 推理重叠执行（双缓冲流水线），
+> mask 后处理按字节预算批量 D2H 传输；A100 22 类 128 图单卡全流程实测
+> 38.9s → 37.9s。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
 > 计算 mask）；如需进一步启用内核融合，可设 `ASSISTLABEL_COMPILE=1` 使用
 > `torch.compile`：只对首个完整 batch shape 做静态编译（约 20~30s），末尾不足一批或
@@ -394,7 +415,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 186 passed, 4-5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 196 passed, 4 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

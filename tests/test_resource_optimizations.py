@@ -260,6 +260,43 @@ def test_group_vision_broadcasts_only_detr_level_in_fast_mode():
     assert [x.n for x in out2.fpn_hidden_states] == [6, 6, 6, 6]
 
 
+def test_merge_shards_is_idempotent_with_root_journal(tmp_path):
+    import json
+
+    from assistlabel.runner import merge_shards
+
+    out = tmp_path / "out"
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "detect": {"classes": {"car": "car"}},
+    }), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+    for shard_i, names in enumerate((["s0_a.png", "s0_b.png"], ["s1_a.png"])):
+        sdir = out / "shards" / f"shard_{shard_i}"
+        sdir.mkdir(parents=True)
+        for name in names:
+            fragment_store_append(
+                sdir / "annotations.jsonl",
+                {
+                    "image": {"file_name": name, "width": 8, "height": 6},
+                    "annotations": [{
+                        "category_id": 1, "segmentation": [], "bbox": [0, 0, 1, 1],
+                        "area": 1, "iscrowd": 0, "score": 0.9,
+                    }],
+                    "ontology_hash": __import__("assistlabel.runner", fromlist=["_ontology_hash"])._ontology_hash(cfg),
+                },
+            )
+    stats1 = merge_shards(cfg)
+    assert stats1["detect_images"] == 3
+    coco1 = json.loads((out / "annotations.json").read_text(encoding="utf-8"))
+    stats2 = merge_shards(cfg)
+    assert stats2["detect_images"] == 3
+    coco2 = json.loads((out / "annotations.json").read_text(encoding="utf-8"))
+    assert coco2 == coco1
+    assert sorted(im["file_name"] for im in coco2["images"]) == ["s0_a.png", "s0_b.png", "s1_a.png"]
+
+
 def test_auto_detect_batching_keeps_decode_batch_bounded(tmp_path):
     cfg = RunConfig.model_validate({
         "dataset": {"image_dir": str(tmp_path / "raw"), "out_dir": str(tmp_path / "out")},

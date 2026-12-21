@@ -246,6 +246,14 @@ class LazyFragmentStore:
     def keys(self):
         return self._entries.keys()
 
+    def items(self):
+        for name in self._entries:
+            yield name, self[name]
+
+    def values(self):
+        for name in self._entries:
+            yield self[name]
+
     def get(self, name: str, default=None):
         if name not in self._entries:
             return default
@@ -313,6 +321,14 @@ class MergedFragmentStore:
 
     def keys(self):
         return self._entries.keys()
+
+    def items(self):
+        for name in self._entries:
+            yield name, self[name]
+
+    def values(self):
+        for name in self._entries:
+            yield self[name]
 
     def get(self, name: str, default=None):
         if name not in self._entries:
