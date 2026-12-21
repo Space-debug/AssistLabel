@@ -211,7 +211,7 @@ def test_effective_write_workers_and_preload_vram(tmp_path):
         "dataset": {"image_dir": "raw", "out_dir": "out"},
     }), encoding="utf-8")
     cfg2 = load_run_config(auto_path)
-    assert _effective_write_workers(cfg2.depth) == max(2, min(8, (os.cpu_count() or 4) // 2))
+    assert _effective_write_workers(cfg2.depth) == max(2, min(16, (os.cpu_count() or 4) // 2))
 
     def fake_engine(total_gb, free_gb=None):
         cuda = SimpleNamespace(
@@ -676,6 +676,79 @@ def test_detect_phase_prewarms_prompts_before_prefetch(tmp_path):
         )
     assert failed == 0 and report.processed == 2
     assert engine.events[0] == ("prewarm", ["car"])
+
+
+def test_detect_phase_ingests_on_background_thread(tmp_path):
+    import io
+    import threading
+
+    from rich.console import Console
+    from rich.progress import Progress
+
+    from assistlabel import runner as R
+    from assistlabel.core.pipeline import Manifest, RunReport
+    from assistlabel.engines.mock import MockDetectEngine
+    from assistlabel.io.dataset import out_paths, scan_images
+    from assistlabel.runner import _run_detect_phase
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(4):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["detect"],
+        "detect": {
+            "model": "mock-detect", "device": "cpu", "image_batch": 2,
+            "write_workers": 2, "classes": {"car": "car"},
+        },
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+    names = []
+    orig = R._DetectPhase._ingest
+
+    def spy(self, done):
+        names.append(threading.current_thread().name)
+        return orig(self, done)
+
+    R._DetectPhase._ingest = spy
+    try:
+        images = scan_images(raw)
+        engine = MockDetectEngine()
+        manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+        report = RunReport(total=4)
+        progress = Progress(console=Console(file=io.StringIO()))
+        with progress:
+            pid = progress.add_task("detect", total=4)
+            failed = _run_detect_phase(
+                cfg, engine, images, manifest, report, progress, pid,
+                ontology_hash="h", coco_path=cfg.dataset.out_dir / "annotations.json",
+            )
+    finally:
+        R._DetectPhase._ingest = orig
+    assert failed == 0 and report.processed == 4
+    assert names and all(name != "MainThread" for name in names)
+
+
+def test_effective_depth_prefetch_auto_tuning(tmp_path):
+    from assistlabel.runner import _effective_depth_prefetch
+
+    auto_path = tmp_path / "run.yaml"
+    auto_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "depth": {},
+    }), encoding="utf-8")
+    cfg = load_run_config(auto_path)
+    expected = (
+        (max(4, 8), max(2, 4)) if (os.cpu_count() or 4) >= 16 else (4, 2)
+    )
+    assert _effective_depth_prefetch(cfg.depth, preprocess_mode=True) == expected
+    # non-preprocessed engines keep the configured defaults
+    assert _effective_depth_prefetch(cfg.depth, preprocess_mode=False) == (4, 2)
+    cfg.depth.prefetch = 3
+    cfg.depth.prefetch_workers = 1
+    assert _effective_depth_prefetch(cfg.depth, preprocess_mode=True) == (3, 1)
 
 
 def test_verify_parallel_workers_matches_sequential(tmp_path):

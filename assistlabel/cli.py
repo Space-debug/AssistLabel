@@ -64,8 +64,8 @@ depth:
   half: true                   # bf16 weights (CUDA); DA3 keeps fp32 weights, bf16 autocast
   batch_size: 4                # GPU batch; raise on big VRAM (8-16), lower on OOM
   # process_res: 504           # DA3 processing resolution (longest edge)
-  prefetch: 4                  # decoded images kept ready ahead of the GPU
-  prefetch_workers: 2          # parallel decode threads (raise for 4K JPEG-heavy data)
+  # prefetch: 4                # buffered items ahead of GPU; omitted = auto (8 on >=16 cores)
+  # prefetch_workers: 2        # parallel decode+preprocess threads; omitted = auto (4 on >=16 cores)
   # write_workers: 4           # PNG write threads; omitted = auto min(8, max(2, cpu//2))
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
 

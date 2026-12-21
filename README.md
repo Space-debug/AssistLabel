@@ -110,9 +110,9 @@ depth:
   half: true                     # bf16 权重（CUDA；DA3 权重仍为 fp32，计算已是 bf16）
   batch_size: 4                  # GPU 批量；显存充足可调到 8~16，OOM 则减小
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
-  prefetch: 4                    # 解码预取队列深度（GPU 前保持的就绪图像数）
-  prefetch_workers: 2            # 并行解码线程数（4K JPEG 居多时可调高）
-  # write_workers: 4             # PNG 写盘线程（省略时按 CPU 核数自动：min(8, max(2, cpu//2))）
+  # prefetch: 4                  # 预取队列深度；省略时高核数自动用 8
+  # prefetch_workers: 2          # 并行解码/预处理线程；省略时高核数自动用 4
+  # write_workers: 4             # PNG 写盘线程（省略时按 CPU 核数自动：min(16, max(2, cpu//2))）
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
 
 detect:
@@ -323,8 +323,8 @@ assistlabel help models download  # 多级子命令
 | `batch_size` | 4 | 显存允尽量调大（8~16）；OOM 则减半。对吞吐影响最大 |
 | `half` | true | bf16 权重（SAM3 生效；DA3 权重固定 fp32、计算走 bf16 autocast） |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
-| `prefetch_workers` | 2 | 并行解码线程；4K 图像解码可达 ~100ms/张，建议 2~4 |
-| `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；低核数 CPU 可降为 2；配置省略时按 `min(8, max(2, cpu//2))` 自动，多线程时 OpenCV 内部线程自动降为 1 |
+| `prefetch_workers` | 2 | 并行解码/预处理线程；省略时 ≥16 核自动用 4；4K 图像解码可达 ~100ms/张 |
+| `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；低核数 CPU 可降为 2；配置省略时按 `min(16, max(2, cpu//2))` 自动，多线程时 OpenCV 内部线程自动降为 1 |
 | `png_compression` | 1 | 0 最快但文件大 6-7 倍；1 平衡（推荐）；9 很慢 |
 
 其他已在引擎内启用的优化：DA3 预处理改用 cv2/torch 直接实现（跳过 PIL/ToTensor
@@ -361,6 +361,7 @@ mask 批量 D2H 按 64MB 字节预算分块，并复制为独立数组（避免�
 释放引擎卸载后残留的数百 MB 显存。
 后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例上采样掩码；写盘阶段
 检测 future 按 `write_workers*2` 背压，只传递 `(h, w)` 而不持有完整 RGB 解码图；
+journal append+fsync 与 manifest 发布由独立 ingest 线程完成，与下一批 GPU 推理重叠；
 bbox 用行列投影（替代 `np.nonzero`）、RLE 直接编码 bool Fortran 数组、面积从
 RLE 计算，单图写盘 CPU 开销约降 8 倍。write 线程按批合并 journal append+fsync
 （阶段内复用持久句柄），journal 通过惰性偏移索引（`LazyFragmentStore`）流式生成/
@@ -429,7 +430,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 212 passed, 5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 214 passed, 5 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

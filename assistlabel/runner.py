@@ -111,12 +111,35 @@ def _effective_write_workers(depth_or_detect_cfg: Any) -> int:
     """Explicit write_workers wins; otherwise scale with CPU cores.
 
     PNG/RLE encoding is CPU-bound, so the fixed default of 4 leaves most of a
-    many-core host idle. Cap at 8 to bound per-thread image buffers.
+    many-core host idle. Cap at 16 (measured 4K PNG throughput 18→24 img/s on
+    a 128-core host with deeper write overlap); per-thread buffers stay small.
     """
     if "write_workers" in getattr(depth_or_detect_cfg, "model_fields_set", set()):
         return max(1, int(depth_or_detect_cfg.write_workers))
     cpu = os.cpu_count() or 4
-    return max(2, min(8, cpu // 2))
+    return max(2, min(16, cpu // 2))
+
+
+def _effective_depth_prefetch(depth_cfg: Any, preprocess_mode: bool) -> tuple[int, int]:
+    """Effective (prefetch, prefetch_workers) for the depth phase.
+
+    With the preprocessed pipeline the queue holds tiny 504-resolution
+    tensors, so deep prefetch is cheap; on high-core hosts use 8/4 unless the
+    user explicitly configured values. Non-preprocessed engines keep the
+    configured defaults (their queue holds full RGB images).
+    """
+    prefetch = max(1, int(depth_cfg.prefetch))
+    workers = max(1, int(depth_cfg.prefetch_workers))
+    if not preprocess_mode:
+        return prefetch, workers
+    fields = getattr(depth_cfg, "model_fields_set", set())
+    cpu = os.cpu_count() or 4
+    if cpu >= 16:
+        if "prefetch" not in fields:
+            prefetch = max(prefetch, 8)
+        if "prefetch_workers" not in fields:
+            workers = max(workers, 4)
+    return prefetch, workers
 
 
 def _set_cv2_threads(n: int) -> int | None:
@@ -580,8 +603,11 @@ class _DepthPhase:
         self.preprocess_fn = (
             getattr(engine, "preprocess_image") if self.preprocess_mode else None
         )
+        self.prefetch, self.prefetch_workers = _effective_depth_prefetch(
+            cfg.depth, self.preprocess_mode
+        )
         self.producer = _DecodeProducer(
-            images, cfg.depth.prefetch, cfg.depth.prefetch_workers,
+            images, self.prefetch, self.prefetch_workers,
             preprocess=self.preprocess_fn,
         )
         self.q = self.producer.q
@@ -1616,6 +1642,15 @@ class _DetectPhase:
         )
         self.futs: list[Future] = []
         self.max_pending_writes = max(2, self.write_workers * 2)
+        # Journal persistence + manifest publishing run on a dedicated thread
+        # so the main thread can immediately start the next GPU batch; the
+        # semaphore bounds total write results waiting in the ingest queue.
+        self._stats_lock = threading.Lock()
+        self.ingest_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="assistlabel-ingest"
+        )
+        self.ingest_futs: list[tuple[Future, int]] = []
+        self.ingest_sem = threading.Semaphore(self.max_pending_writes)
         self.detect_seconds: dict[str, float] = {}
         # populated by the decode producer and consumed at ingest so the main
         # thread never re-opens source images just to compute their hash
@@ -1648,8 +1683,9 @@ class _DetectPhase:
             digest = self.source_hashes.pop(path, None)
             n += 1
             if not ok:
-                self.phase_failed += 1
-                _add_failure(self.report, "detect", path, err)
+                with self._stats_lock:
+                    self.phase_failed += 1
+                    _add_failure(self.report, "detect", path, err)
                 continue
             stored = None
             name = ""
@@ -1685,15 +1721,17 @@ class _DetectPhase:
                 if pos_iter is None:
                     error = write_error or "journal write failed"
                     self.manifest.mark(path, "detect", STATUS_FAILED, error=error)
-                    self.phase_failed += 1
-                    _add_failure(self.report, "detect", path, error)
+                    with self._stats_lock:
+                        self.phase_failed += 1
+                        _add_failure(self.report, "detect", path, error)
                     continue
                 start, length = next(pos_iter)
                 if hasattr(self.fragments, "record_written"):
                     self.fragments.record_written(name, start, length, stored)
                 else:
                     self.fragments[name] = stored
-            self.report.processed += 1
+            with self._stats_lock:
+                self.report.processed += 1
             # done only after the fragment is on disk
             extra = {
                 "n_objects": n_objects,
@@ -1715,16 +1753,57 @@ class _DetectPhase:
         self.progress.advance(self.pid, n)
         self.manifest.maybe_save(5.0)
 
+    def _enqueue_ingest(self, done: list) -> None:
+        """Hand write futures to the single background ingest worker."""
+        if not done:
+            return
+        done = list(done)  # caller may clear/reuse its list immediately
+        n = len(done)
+        for _ in range(n):
+            self.ingest_sem.acquire()
+
+        def run_ingest() -> None:
+            try:
+                self._ingest(done)
+            finally:
+                for _ in range(n):
+                    self.ingest_sem.release()
+
+        try:
+            fut = self.ingest_pool.submit(run_ingest)
+        except BaseException:
+            for _ in range(n):
+                self.ingest_sem.release()
+            raise
+        self.ingest_futs.append((fut, n))
+
+    def _prune_ingest(self) -> None:
+        if not self.ingest_futs:
+            return
+        remaining: list[tuple[Future, int]] = []
+        for fut, count in self.ingest_futs:
+            if fut.done():
+                fut.result()  # preserve disk-full / fatal errors on main thread
+            else:
+                remaining.append((fut, count))
+        self.ingest_futs = remaining
+
+    def _wait_ingest(self) -> None:
+        for fut, _count in self.ingest_futs:
+            fut.result()
+        self.ingest_futs.clear()
+
     def _drain_finished(self) -> None:
-        """Non-blocking: ingest write results already done so the progress
-        bar advances while inference continues."""
+        """Non-blocking: hand completed write results to the ingest thread."""
+        self._prune_ingest()
         if not self.futs:
             return
         done = [f for f in self.futs if f.done()]
         for f in done:
             self.futs.remove(f)
         if done:
-            self._ingest(done)
+            self._enqueue_ingest(done)
+            self._prune_ingest()
 
     def _persist_coco(self) -> None:
         """Merge the journal once and write annotations.json atomically."""
@@ -1779,11 +1858,12 @@ class _DetectPhase:
         per = round((time.perf_counter() - t0) / max(len(items), 1), 4)
         for (path, rgb, digest), (dets, err) in zip(items, results):
             if err is not None:
-                self.phase_failed += 1
-                _fail_image(
-                    self.manifest, self.report, self.progress, self.pid,
-                    "detect", path, err,
-                )
+                with self._stats_lock:
+                    self.phase_failed += 1
+                    _fail_image(
+                        self.manifest, self.report, self.progress, self.pid,
+                        "detect", path, err,
+                    )
                 continue
             self.clear_warmup()
             self.detect_seconds[str(path)] = per
@@ -1795,9 +1875,9 @@ class _DetectPhase:
             ))
             # Backpressure: never let queued write futures accumulate without
             # bound (each holds its Detection masks until the fragment encoder
-            # finishes). Ingest the oldest one synchronously when over budget.
+            # finishes). Hand the oldest one to the ingest worker.
             while len(self.futs) > self.max_pending_writes:
-                self._ingest([self.futs.pop(0)])
+                self._enqueue_ingest([self.futs.pop(0)])
         self._drain_finished()
 
     def _prefetch_batches(self) -> None:
@@ -1864,11 +1944,12 @@ class _DetectPhase:
                     valid: list[tuple[Path, np.ndarray, str | None]] = []
                     for path, rgb, err, digest in batch_items:
                         if err is not None:
-                            self.phase_failed += 1
-                            _fail_image(
-                                self.manifest, self.report, self.progress, self.pid,
-                                "detect", path, str(err),
-                            )
+                            with self._stats_lock:
+                                self.phase_failed += 1
+                                _fail_image(
+                                    self.manifest, self.report, self.progress, self.pid,
+                                    "detect", path, str(err),
+                                )
                             self._drain_finished()
                         else:
                             valid.append((path, rgb, digest))
@@ -1889,11 +1970,12 @@ class _DetectPhase:
                     item = None
                     if err is not None:
                         rgb = None
-                        self.phase_failed += 1
-                        _fail_image(
-                            self.manifest, self.report, self.progress, self.pid,
-                            "detect", path, str(err),
-                        )
+                        with self._stats_lock:
+                            self.phase_failed += 1
+                            _fail_image(
+                                self.manifest, self.report, self.progress, self.pid,
+                                "detect", path, str(err),
+                            )
                         self._drain_finished()
                         continue
                     pending_batch.append((path, rgb, digest))
@@ -1921,8 +2003,12 @@ class _DetectPhase:
                         self._prep_thread = None
                     self.write_pool.shutdown(wait=True)
                     if self.futs:
-                        self._ingest(self.futs)
+                        self._enqueue_ingest(self.futs)
                         self.futs.clear()
+                    try:
+                        self._wait_ingest()
+                    finally:
+                        self.ingest_pool.shutdown(wait=True)
                     self._persist_coco()
                 except Exception as cleanup_exc:
                     if pending_exc is None:
@@ -2243,6 +2329,9 @@ def run_pipeline(
                 )
                 # High-VRAM cards can hold both models: overlap detect model
                 # loading with the depth phase instead of paying ~2s serially.
+                # (Loading both models concurrently in threads was benchmarked
+                # slower: safetensors/load_state_dict contend on the GIL and
+                # torchvision/transformers concurrent imports can race.)
                 if (
                     preload_ok
                     and preload_thread is None
