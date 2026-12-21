@@ -216,6 +216,63 @@ def relative_image_name(image_path: str | Path, image_dir: str | Path | None = N
     return Path(image_path).name
 
 
+def image_dimensions(path: str | Path) -> tuple[int, int] | None:
+    """Read ``(width, height)`` from PNG/JPEG/BMP headers without decoding.
+
+    Used by the disk-space precheck to estimate output by pixel count rather
+    than compressed file size. Returns ``None`` for unsupported/corrupt files.
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+            if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+                w = int.from_bytes(head[16:20], "big")
+                h = int.from_bytes(head[20:24], "big")
+                return (w, h) if w > 0 and h > 0 else None
+            if len(head) >= 26 and head[:2] == b"BM":
+                w = int.from_bytes(head[18:22], "little", signed=True)
+                h = int.from_bytes(head[22:26], "little", signed=True)
+                return (w, abs(h)) if w > 0 and h != 0 else None
+            if head[:2] == b"\xff\xd8":
+                f.seek(2)
+                while True:
+                    byte = f.read(1)
+                    if not byte:
+                        return None
+                    if byte != b"\xff":
+                        continue
+                    marker = f.read(1)
+                    while marker == b"\xff":
+                        marker = f.read(1)
+                    if not marker:
+                        return None
+                    m = marker[0]
+                    if m in (0xD8, 0xD9, 0x01) or 0xD0 <= m <= 0xD7:
+                        continue
+                    if m == 0xDA:
+                        return None  # start-of-scan before any SOF marker
+                    length_bytes = f.read(2)
+                    if len(length_bytes) < 2:
+                        return None
+                    seg_len = int.from_bytes(length_bytes, "big")
+                    if m in (
+                        0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                        0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+                    ):
+                        data = f.read(5)
+                        if len(data) < 5:
+                            return None
+                        h = int.from_bytes(data[1:3], "big")
+                        w = int.from_bytes(data[3:5], "big")
+                        return (w, h) if w > 0 and h > 0 else None
+                    if seg_len < 2:
+                        return None
+                    f.seek(seg_len - 2, os.SEEK_CUR)
+        return None
+    except OSError:
+        return None
+
+
 def file_hash(path: str | Path, head_bytes: int = 64 * 1024) -> str:
     """Fast, stable content hash: sha1 of (file size + first head_bytes)."""
     path = Path(path)

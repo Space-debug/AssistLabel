@@ -1938,3 +1938,73 @@ def test_manifest_load_interns_repeated_strings(tmp_path):
     assert a["status"] is b["status"]
     assert a["model"] is b["model"]
     assert a["ontology_hash"] is b["ontology_hash"]
+
+
+def test_image_dimensions_reads_png_jpg_bmp_headers(tmp_path):
+    from assistlabel.io.dataset import image_dimensions
+
+    img = np.zeros((24, 36, 3), np.uint8)
+    for suffix in (".png", ".jpg", ".bmp"):
+        p = tmp_path / f"img{suffix}"
+        cv2.imwrite(str(p), img)
+        assert image_dimensions(p) == (36, 24)
+    bad = tmp_path / "bad.png"
+    bad.write_bytes(b"not-an-image")
+    assert image_dimensions(bad) is None
+    assert image_dimensions(tmp_path / "missing.png") is None
+
+
+def test_estimate_output_bytes_scales_with_pixels_and_shards(tmp_path):
+    from assistlabel.runner import _estimate_output_bytes
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    small = raw / "small.png"
+    large = raw / "large.png"
+    cv2.imwrite(str(small), np.zeros((20, 30, 3), np.uint8))
+    cv2.imwrite(str(large), np.zeros((200, 300, 3), np.uint8))
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(raw), "out_dir": str(tmp_path / "out")},
+        "tasks": ["depth", "detect"],
+        "detect": {"classes": {"car": "car"}},
+    })
+    est_small, detail_small = _estimate_output_bytes(cfg, [small], ["depth", "detect"])
+    est_large, _ = _estimate_output_bytes(cfg, [large], ["depth", "detect"])
+    assert est_large > est_small
+    assert "depth" in detail_small and "detect" in detail_small
+    depth_small, _ = _estimate_output_bytes(cfg, [small], ["depth"])
+    depth_large, _ = _estimate_output_bytes(cfg, [large], ["depth"])
+    assert depth_large > depth_small * 20
+    est_detect, detail_detect = _estimate_output_bytes(cfg, [large], ["detect"])
+    assert est_detect < est_large and "depth" not in detail_detect
+    est_sharded, _ = _estimate_output_bytes(
+        cfg, [large], ["depth", "detect"], shard_count=4
+    )
+    assert est_sharded > est_large
+    assert _estimate_output_bytes(cfg, [], ["depth"]) == (0, "")
+
+
+def test_balanced_shard_covers_images_deterministically(tmp_path):
+    from assistlabel.runner import _balanced_shard
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    paths = []
+    sizes = [100, 10, 10, 10, 10, 10]
+    for i, size in enumerate(sizes):
+        p = raw / f"img{i}.png"
+        p.write_bytes(b"x" * size)
+        paths.append(p)
+    parts = [_balanced_shard(paths, i, 3) for i in range(3)]
+    flat = [p for part in parts for p in part]
+    assert sorted(flat) == sorted(paths)
+    assert len(flat) == len(set(flat))
+    # deterministic across calls (independent shard processes agree)
+    assert [_balanced_shard(paths, i, 3) for i in range(3)] == parts
+    # large image isolated, small ones spread
+    assert paths[0] in parts[0] and all(paths[0] not in parts[i] for i in (1, 2))
+    assert all(len(part) >= 1 for part in parts)
+    # original order preserved inside each shard
+    for part in parts:
+        idxs = [paths.index(p) for p in part]
+        assert idxs == sorted(idxs)

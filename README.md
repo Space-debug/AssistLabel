@@ -199,7 +199,7 @@ assistlabel run -c run.yaml [选项]
 | `--redo-depth` | 清除全部 depth 状态后重跑（分桶/精度策略修复后使用） |
 | `--force` | 跳过磁盘剩余空间预检 |
 | `--wait-lock SEC` | 等待其他进程释放 manifest 锁的最长秒数（默认 0 立即失败） |
-| `--shard-index I --shard-count N` | 多 GPU 分片：仅处理第 I/N 份图像，写入 `out_dir/shards/shard_I`（完成后用 `merge-shards` 合并） |
+| `--shard-index I --shard-count N` | 多 GPU 分片：按文件大小贪心均衡地处理第 I/N 份图像（各 shard 独立计算一致划分，保持原顺序），写入 `out_dir/shards/shard_I`（完成后用 `merge-shards` 合并） |
 | `--gpus N` | 自动拉起 N 个 GPU shard 子进程并等待，全部成功后自动 `merge-shards`；日志写入 `out_dir/shards/logs/`（使用 `CUDA_VISIBLE_DEVICES` 中前 N 个设备）；自动在子进程间按 N 分摊 CPU 线程预算（`ASSISTLABEL_CPU_SHARDS`），并转发 `--parallel-tasks` |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
@@ -212,6 +212,9 @@ depth/detect 且 `fuse_depth=false` 时并发执行两阶段：depth 的 CPU 解
 关键元数据（manifest / COCO / journal）默认执行 fsync 落盘；journal 按写入批次合并
 为一次 append+fsync，避免单图同步开销。若使用慢速网络盘等可设环境变量
 `ASSISTLABEL_FSYNC=0` 关闭以获得更高吞吐（进程崩溃仍可续跑/`verify` 修复，但不保证掉电瞬间的持久性）。
+启动前的磁盘空间预检会读取图像头尺寸（PNG/JPEG/BMP，无需完整解码；大图集抽样估算），
+按任务/像素数/压缩级别/标注格式与分片合并峰值分项估算输出体积（报错时给出
+`depth xGB + detect yGB` 明细），不支持的格式回退保守的输入体积系数；`--force` 可跳过。
 
 ### 3.2.1 run-batch — 多配置顺序批处理（复用模型）
 
@@ -485,7 +488,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 242 passed, 7 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 245 passed, 7 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import heapq
 import json
 import os
 import queue
@@ -77,6 +78,7 @@ from .io.annotations import (
 from .io.dataset import (
     durable_writes_enabled,
     file_hash,
+    image_dimensions,
     out_paths,
     output_stem,
     relative_image_name,
@@ -2581,6 +2583,124 @@ def _disk_free_bytes(path: Path) -> int:
     return shutil.disk_usage(str(p)).free
 
 
+def _estimate_output_bytes(
+    cfg: RunConfig,
+    pending: list[Path],
+    tasks: list[str],
+    shard_count: int = 1,
+) -> tuple[int, str]:
+    """Estimate output size from image pixel dimensions and task config.
+
+    Replaces the old ``input_bytes * 2.2`` heuristic: depth PNG size follows
+    pixel count (not JPEG bytes), detect metadata follows format/objects, and
+    sharded merges temporarily duplicate annotation metadata. Falls back to
+    the conservative input-size heuristic when headers are unreadable.
+    """
+    if not pending:
+        return 0, ""
+    sample_n = min(len(pending), 4096)
+    if sample_n == len(pending):
+        sample = pending
+    else:
+        step = len(pending) / float(sample_n)
+        sample = [
+            pending[min(len(pending) - 1, int(i * step))]
+            for i in range(sample_n)
+        ]
+    dims = []
+    for p in sample:
+        wh = image_dimensions(p)
+        if wh:
+            dims.append(wh)
+    depth_est = 0.0
+    detect_est = 0.0
+    if dims:
+        avg_px = sum(w * h for w, h in dims) / float(len(dims))
+        total_px = avg_px * len(pending)
+        if "depth" in tasks:
+            comp = int(cfg.depth.png_compression)
+            if comp == 0:
+                bpp = 1.2
+            elif comp == 1:
+                bpp = 0.55
+            else:
+                bpp = max(0.35, 0.55 * (1.0 - 0.03 * (comp - 1)))
+            depth_est = total_px * bpp + len(pending) * 1024.0
+        if "detect" in tasks:
+            n_classes = max(1, len(cfg.detect.classes))
+            max_objs = max(1, int(cfg.detect.max_objects_per_prompt))
+            # Typical detections per image, bounded by configured cap.
+            est_objs = max(
+                1, min(n_classes * max_objs, n_classes * 8)
+            )
+            if cfg.detect.seg_format == "rle":
+                per_obj = 1024.0
+            else:
+                per_obj = 2048.0
+                if cfg.detect.polygon_simplify > 0:
+                    per_obj *= 0.65
+            per_image = 512.0 + est_objs * per_obj
+            # Journal + aggregate annotations.json are both written.
+            detect_est = len(pending) * per_image * 2.0
+    if depth_est == 0.0 and detect_est == 0.0:
+        in_bytes = 0
+        for p in pending:
+            try:
+                in_bytes += p.stat().st_size
+            except OSError:
+                pass
+        if "depth" in tasks and "detect" in tasks:
+            depth_est = in_bytes * 1.5
+            detect_est = in_bytes * 0.7
+        elif "depth" in tasks:
+            depth_est = in_bytes * 2.2
+        elif "detect" in tasks:
+            detect_est = in_bytes * 2.2
+    if shard_count > 1 and "detect" in tasks:
+        # Root merge duplicates shard annotation metadata (+ atomic temp peak).
+        detect_est += detect_est * max(0, shard_count - 1)
+    total = depth_est + detect_est
+    parts = []
+    if depth_est:
+        parts.append(f"depth {depth_est / 1e9:.2f}GB")
+    if detect_est:
+        parts.append(f"detect {detect_est / 1e9:.2f}GB")
+    detail = f" ({' + '.join(parts)})" if parts else ""
+    return int(total), detail
+
+
+def _balanced_shard(
+    images: list[Path], shard_index: int, shard_count: int
+) -> list[Path]:
+    """Deterministically partition images across shards by file size.
+
+    Largest-first greedy assignment to the least-loaded shard balances decode
+    and write cost better than round-robin when image sizes are uneven. All
+    shard processes independently produce the same partition and preserve the
+    original image order within each shard.
+    """
+    if shard_count <= 1 or len(images) <= 1:
+        return list(images)
+    weighted = []
+    for idx, p in enumerate(images):
+        try:
+            w = int(p.stat().st_size)
+        except OSError:
+            w = 1
+        weighted.append((-max(w, 1), idx, p))
+    weighted.sort(key=lambda item: (item[0], item[1]))
+    heap: list[tuple[int, int]] = [(0, s) for s in range(shard_count)]
+    heapq.heapify(heap)
+    buckets: list[list[tuple[int, Path]]] = [[] for _ in range(shard_count)]
+    for neg_w, idx, p in weighted:
+        load, s = heapq.heappop(heap)
+        buckets[s].append((idx, p))
+        heapq.heappush(heap, (load - neg_w, s))
+    bucket = buckets[shard_index]
+    bucket.sort(key=lambda item: item[0])
+    return [p for _idx, p in bucket]
+
+
 def _detect_categories(cfg: RunConfig) -> list[dict]:
     return [
         {"id": i + 1, "name": name, "supercategory": ""}
@@ -2737,7 +2857,7 @@ def run_pipeline(
             raise ValueError(f"--limit must be >= 1, got {limit}")
         images = images[:limit]
     if shard_count > 1:
-        images = images[shard_index::shard_count]
+        images = _balanced_shard(images, shard_index, shard_count)
     if not images:
         raise RuntimeError(f"No images found under {cfg.dataset.image_dir}")
 
@@ -2784,15 +2904,19 @@ def run_pipeline(
         # P2-2: cheap disk-space precheck, counting only images that still have
         # work to do so resuming a nearly-finished huge dataset is not blocked
         if not force:
-            est = sum(
-                p.stat().st_size for p in images
+            pending_precheck = [
+                p for p in images
                 if any(not (resume and manifest.is_done(str(p), t)) for t in tasks)
-            ) * 2.2
+            ]
+            est, detail = _estimate_output_bytes(
+                cfg, pending_precheck, tasks, shard_count=shard_count
+            )
             free = _disk_free_bytes(cfg.dataset.out_dir)
             if est > free:
                 raise RuntimeError(
-                    f"Estimated output ~{est / 1e9:.1f} GB exceeds {free / 1e9:.1f} GB free "
-                    f"at {cfg.dataset.out_dir}. Free space or rerun with --force."
+                    f"Estimated output ~{est / 1e9:.1f} GB{detail} exceeds "
+                    f"{free / 1e9:.1f} GB free at {cfg.dataset.out_dir}. "
+                    "Free space or rerun with --force."
                 )
         # Refuse to mix labels from a different ontology/params; --redo-detect
         # clears stale statuses and reprocesses them cleanly.
