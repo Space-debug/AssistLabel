@@ -100,6 +100,7 @@ dataset:
   patterns: ["*.jpg", "*.jpeg", "*.png", "*.bmp"]  # 图像文件匹配模式
 
 tasks: [depth, detect]          # 要执行的任务（任意子集: depth / detect）
+# parallel_tasks: false        # depth/detect 并发执行（需 fuse_depth=false，两模型同时驻留）
 
 download:
   source: auto                   # auto = ModelScope 优先, HF 兜底; 或 modelscope / huggingface
@@ -191,6 +192,7 @@ assistlabel run -c run.yaml [选项]
 | `--tasks depth,detect` | 覆盖配置里的任务列表（逗号分隔） |
 | `--resume/--no-resume` | 断点续跑开关（默认开；跳过 manifest 中已完成的图） |
 | `--limit N` | 只处理前 N 张（小批量试跑） |
+| `--parallel-tasks` | 同时含 depth/detect 且 `fuse_depth=false` 时两阶段并发（depth 的 CPU/写盘与 detect GPU 重叠） |
 | `--redo-detect` | 清除全部 detect 状态后重跑（类别定义变更后使用） |
 | `--redo-depth` | 清除全部 depth 状态后重跑（分桶/精度策略修复后使用） |
 | `--force` | 跳过磁盘剩余空间预检 |
@@ -199,6 +201,10 @@ assistlabel run -c run.yaml [选项]
 | `--gpus N` | 自动拉起 N 个 GPU shard 子进程并等待，全部成功后自动 `merge-shards`；日志写入 `out_dir/shards/logs/`（使用 `CUDA_VISIBLE_DEVICES` 中前 N 个设备） |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
+`--parallel-tasks`（或 run.yaml `parallel_tasks: true`）在 `tasks` 同时包含
+depth/detect 且 `fuse_depth=false` 时并发执行两阶段：depth 的 CPU 解码/预处理/写盘
+与 detect 的 GPU 推理重叠；两个模型会同时驻留显存（建议显存 ≥16GB，或分别配置在
+不同 CUDA 设备上）。任一阶段异常或 Ctrl+C 会触发另一阶段优雅停止。
 关键元数据（manifest / COCO / journal）默认执行 fsync 落盘；journal 按写入批次合并
 为一次 append+fsync，避免单图同步开销。若使用慢速网络盘等可设环境变量
 `ASSISTLABEL_FSYNC=0` 关闭以获得更高吞吐（进程崩溃仍可续跑/`verify` 修复，但不保证掉电瞬间的持久性）。
@@ -430,7 +436,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 215 passed, 5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 216 passed, 5 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

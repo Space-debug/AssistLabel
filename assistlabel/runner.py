@@ -187,6 +187,35 @@ def _restore_cv2_threads(prev: int | None) -> None:
         pass
 
 
+_cv2_limit_lock = threading.Lock()
+_cv2_limit_count = 0
+_cv2_saved_threads: int | None = None
+
+
+def _acquire_cv2_single_thread() -> bool:
+    """Reference-counted global limit so concurrent phases restore correctly."""
+    global _cv2_limit_count, _cv2_saved_threads
+    with _cv2_limit_lock:
+        if _cv2_limit_count == 0:
+            prev = _set_cv2_threads(1)
+            if prev is None:
+                return False
+            _cv2_saved_threads = prev
+        _cv2_limit_count += 1
+        return True
+
+
+def _release_cv2_single_thread() -> None:
+    global _cv2_limit_count, _cv2_saved_threads
+    with _cv2_limit_lock:
+        if _cv2_limit_count <= 0:
+            return
+        _cv2_limit_count -= 1
+        if _cv2_limit_count == 0:
+            _restore_cv2_threads(_cv2_saved_threads)
+            _cv2_saved_threads = None
+
+
 def _is_disk_full_error(exc: BaseException) -> bool:
     if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENOSPC:
         return True
@@ -603,6 +632,7 @@ class _DepthPhase:
         report: RunReport,
         progress: Progress,
         pid,
+        cancel_event: threading.Event | None = None,
     ):
         self.cfg = cfg
         self.engine = engine
@@ -610,6 +640,7 @@ class _DepthPhase:
         self.report = report
         self.progress = progress
         self.pid = pid
+        self.cancel_event = cancel_event
         self.write = make_depth_writer(cfg)
         self.phase_failed = 0
         # DA3 exposes a CPU-only per-image preprocessing stage: run it in the
@@ -631,7 +662,7 @@ class _DepthPhase:
             cfg.depth, self.preprocess_mode
         )
         concurrent = self.write_workers > 1 or self.prefetch_workers > 1
-        self._prev_cv2_threads = _set_cv2_threads(1) if concurrent else None
+        self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
         self.producer = _DecodeProducer(
             images, self.prefetch, self.prefetch_workers,
             preprocess=self.preprocess_fn,
@@ -789,9 +820,16 @@ class _DepthPhase:
         # buffered decoded images to bound memory.
         pending: dict[tuple, list[tuple[Path, np.ndarray, str | None]]] = {}
         pending_count = 0
+        cancelled = False
         try:
             while True:
-                item = self.q.get()
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    cancelled = True
+                    break
+                try:
+                    item = self.q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
                 if item is self.sentinel:
                     break
                 path, img, err, digest = item
@@ -826,12 +864,13 @@ class _DepthPhase:
                     pending_count -= len(flushed)
                     self._flush(flushed)
                     flushed = None
-            while pending:
-                flush_key = max(pending, key=lambda k: len(pending[k]))
-                flushed = pending.pop(flush_key)
-                pending_count -= len(flushed)
-                self._flush(flushed)
-                flushed = None
+            if not cancelled:
+                while pending:
+                    flush_key = max(pending, key=lambda k: len(pending[k]))
+                    flushed = pending.pop(flush_key)
+                    pending_count -= len(flushed)
+                    self._flush(flushed)
+                    flushed = None
             self._drain()
         finally:
             # always drain in-flight writes on Ctrl+C / engine errors so their
@@ -840,7 +879,8 @@ class _DepthPhase:
             self.write_pool.shutdown(wait=True)
             self._drain()
             self.clear_warmup()
-            _restore_cv2_threads(self._prev_cv2_threads)
+            if self._cv2_limited:
+                _release_cv2_single_thread()
         return self.phase_failed
 
 
@@ -852,9 +892,11 @@ def _run_depth_phase(
     report: RunReport,
     progress: Progress,
     pid,
+    cancel_event: threading.Event | None = None,
 ) -> int:
     return _DepthPhase(
-        cfg, engine, images, manifest, report, progress, pid
+        cfg, engine, images, manifest, report, progress, pid,
+        cancel_event=cancel_event,
     ).run()
 
 
@@ -904,11 +946,12 @@ def build_viz(
     annotations; other layouts fall back to full load.
     """
     workers = max(1, int(workers))
-    prev_cv2 = _set_cv2_threads(1) if workers > 1 else None
+    cv2_limited = _acquire_cv2_single_thread() if workers > 1 else False
     try:
         return _build_viz(cfg, kinds=kinds, limit=limit, workers=workers)
     finally:
-        _restore_cv2_threads(prev_cv2)
+        if cv2_limited:
+            _release_cv2_single_thread()
 
 
 def _build_viz(
@@ -1598,6 +1641,7 @@ class _DetectPhase:
         ontology_hash: str,
         coco_path: Path,
         drop_stale_ontology: bool = False,
+        cancel_event: threading.Event | None = None,
     ):
         self.cfg = cfg
         self.engine = engine
@@ -1605,6 +1649,7 @@ class _DetectPhase:
         self.report = report
         self.progress = progress
         self.pid = pid
+        self.cancel_event = cancel_event
         self.ontology_hash = ontology_hash
         self.coco_path = coco_path
         self.drop_stale_ontology = drop_stale_ontology
@@ -1657,7 +1702,7 @@ class _DetectPhase:
         )
         self.write_workers = _effective_write_workers(cfg.detect)
         concurrent = self.write_workers > 1 or cfg.detect.prefetch_workers > 1
-        self._prev_cv2_threads = _set_cv2_threads(1) if concurrent else None
+        self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
         self.producer = _DecodeProducer(
             images, cfg.detect.prefetch, cfg.detect.prefetch_workers
         )
@@ -1962,7 +2007,12 @@ class _DetectPhase:
         try:
             if use_prefetch:
                 while True:
-                    item = self._prepared_q.get()
+                    if self.cancel_event is not None and self.cancel_event.is_set():
+                        break
+                    try:
+                        item = self._prepared_q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
                     if item is self._prep_sentinel:
                         break
                     batch_items, prepared = item
@@ -1989,7 +2039,12 @@ class _DetectPhase:
                     prepared = None
             else:
                 while True:
-                    item = self.q.get()
+                    if self.cancel_event is not None and self.cancel_event.is_set():
+                        break
+                    try:
+                        item = self.q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
                     if item is self.sentinel:
                         break
                     path, rgb, err, digest = item
@@ -2011,7 +2066,9 @@ class _DetectPhase:
                         pending_batch.clear()
                     else:
                         self._drain_finished()
-                if pending_batch:
+                if pending_batch and not (
+                    self.cancel_event is not None and self.cancel_event.is_set()
+                ):
                     self._process_batch(pending_batch)
                     pending_batch.clear()
         except BaseException as exc:
@@ -2045,7 +2102,8 @@ class _DetectPhase:
                         f"[yellow]detect: cleanup after abort failed: {cleanup_exc}[/]"
                     )
             finally:
-                _restore_cv2_threads(self._prev_cv2_threads)
+                if self._cv2_limited:
+                    _release_cv2_single_thread()
         return self.phase_failed
 
 
@@ -2060,11 +2118,12 @@ def _run_detect_phase(
     ontology_hash: str,
     coco_path: Path,
     drop_stale_ontology: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> int:
     return _DetectPhase(
         cfg, engine, images, manifest, report, progress, pid,
         ontology_hash=ontology_hash, coco_path=coco_path,
-        drop_stale_ontology=drop_stale_ontology,
+        drop_stale_ontology=drop_stale_ontology, cancel_event=cancel_event,
     ).run()
 
 
@@ -2335,6 +2394,131 @@ def run_pipeline(
             "depth" in tasks and detect_pending
             and tasks.index("depth") < tasks.index("detect")
         )
+        pending_by_task = {
+            t: [im for im in images if not (resume and manifest.is_done(str(im), t))]
+            for t in tasks
+        }
+        can_parallel = (
+            cfg.parallel_tasks
+            and len(tasks) == 2 and set(tasks) == {"depth", "detect"}
+            and not cfg.detect.fuse_depth
+            and all(pending_by_task.get(t) for t in ("depth", "detect"))
+        )
+        if can_parallel:
+            # depth is CPU/write-heavy while detect is GPU-heavy; run both
+            # phases concurrently (separate manifests entries are merged
+            # through the thread-safe Manifest, outputs are disjoint).
+            if cfg.detect.seg_format == "rle":
+                _check_rle_dependency()
+            depth_engine = _load_engine(
+                cfg, registry, cfg.depth.model, cfg.depth.device,
+                cfg.depth.half, cfg.download.source,
+                extra_params={"process_res": cfg.depth.process_res},
+            )
+            try:
+                detect_engine = _load_engine(
+                    cfg, registry, cfg.detect.model, cfg.detect.device,
+                    cfg.detect.half, cfg.download.source,
+                    extra_params={
+                        "prompt_batch": cfg.detect.prompt_batch,
+                        "validate_prompts": list(cfg.detect.class_prompts.values()),
+                    },
+                )
+            except BaseException:
+                if unload_engines:
+                    unload_all_engines()
+                raise
+            try:
+                cancel_event = threading.Event()
+                with Progress(*columns, console=console) as progress:
+                    pid_depth = progress.add_task(
+                        "depth", total=len(pending_by_task["depth"])
+                    )
+                    pid_detect = progress.add_task(
+                        "detect", total=len(pending_by_task["detect"])
+                    )
+                    rep_depth = RunReport(total=len(pending_by_task["depth"]))
+                    rep_detect = RunReport(total=len(pending_by_task["detect"]))
+
+                    def _run_d() -> int:
+                        try:
+                            return _run_depth_phase(
+                                cfg, depth_engine, pending_by_task["depth"],
+                                manifest, rep_depth, progress, pid_depth,
+                                cancel_event=cancel_event,
+                            )
+                        except BaseException:
+                            cancel_event.set()
+                            raise
+
+                    def _run_c() -> int:
+                        try:
+                            return _run_detect_phase(
+                                cfg, detect_engine, pending_by_task["detect"],
+                                manifest, rep_detect, progress, pid_detect,
+                                ontology_hash=_ontology_hash(cfg),
+                                coco_path=Path(cfg.dataset.out_dir)
+                                / "annotations.json",
+                                drop_stale_ontology=("detect" in redo),
+                                cancel_event=cancel_event,
+                            )
+                        except BaseException:
+                            cancel_event.set()
+                            raise
+
+                    first_exc: BaseException | None = None
+                    failures: dict[str, int] = {}
+                    with ThreadPoolExecutor(
+                        max_workers=2, thread_name_prefix="assistlabel-phase"
+                    ) as pool:
+                        fut_names = {
+                            pool.submit(_run_d): "depth",
+                            pool.submit(_run_c): "detect",
+                        }
+                        pending_futs = list(fut_names)
+                        try:
+                            while pending_futs:
+                                for fut in list(pending_futs):
+                                    if not fut.done():
+                                        continue
+                                    pending_futs.remove(fut)
+                                    name = fut_names[fut]
+                                    try:
+                                        failures[name] = fut.result()
+                                    except BaseException as exc:  # noqa: BLE001
+                                        if first_exc is None:
+                                            first_exc = exc
+                                        cancel_event.set()
+                                if pending_futs:
+                                    time.sleep(0.05)
+                        except KeyboardInterrupt:
+                            cancel_event.set()
+                            for fut in pending_futs:
+                                try:
+                                    fut.result()
+                                except BaseException:
+                                    pass
+                            raise
+                    if failures.get("depth"):
+                        progress.update(
+                            pid_depth,
+                            description=f"depth · {failures['depth']} failed",
+                        )
+                    if failures.get("detect"):
+                        progress.update(
+                            pid_detect,
+                            description=f"detect · {failures['detect']} failed",
+                        )
+                    report.processed += rep_depth.processed + rep_detect.processed
+                    report.failed += rep_depth.failed + rep_detect.failed
+                    report.failures.extend(rep_depth.failures)
+                    report.failures.extend(rep_detect.failures)
+                    if first_exc is not None:
+                        raise first_exc
+            finally:
+                if unload_engines:
+                    unload_all_engines()
+            return report
         for task in tasks:
             pending = [im for im in images if not (resume and manifest.is_done(str(im), task))]
             if not pending:

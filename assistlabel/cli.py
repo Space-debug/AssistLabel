@@ -54,6 +54,7 @@ dataset:
   patterns: ["*.jpg", "*.jpeg", "*.png", "*.bmp"]
 
 tasks: [depth, detect]          # any of: depth / detect
+# parallel_tasks: false        # run depth/detect concurrently when fuse_depth=false
 
 download:
   source: auto                  # auto = ModelScope 优先, HF 兜底; 或 modelscope / huggingface
@@ -316,6 +317,10 @@ def run(
     tasks: str = typer.Option(None, "--tasks", help="Comma list overriding config tasks, e.g. depth,detect."),
     resume: bool = typer.Option(True, "--resume/--no-resume", help="Skip images already done in manifest."),
     limit: int = typer.Option(None, "--limit", help="Only process the first N images overall (applied before sharding)."),
+    parallel_tasks: bool = typer.Option(
+        False, "--parallel-tasks",
+        help="Run depth and detect phases concurrently when fuse_depth=false.",
+    ),
     redo_detect: bool = typer.Option(False, "--redo-detect", help="Clear all detect statuses first (e.g. after ontology changes)."),
     redo_depth: bool = typer.Option(False, "--redo-depth", help="Clear all depth statuses first (e.g. after a batching/precision fix)."),
     force: bool = typer.Option(False, "--force", help="Skip the free-disk-space precheck."),
@@ -354,6 +359,8 @@ def run(
         raise typer.Exit(code=2)
     cfg = _load_cfg(config)
     task_list = _parse_task_list(tasks, cfg.tasks)
+    if parallel_tasks:
+        cfg.parallel_tasks = True
     if gpus > 1:
         _run_multi_gpu(
             config, cfg, gpus=gpus, tasks=tasks, resume=resume, limit=limit,

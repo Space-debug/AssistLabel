@@ -67,6 +67,8 @@ class Manifest:
         self._dirty: set[str] = set()
         # write-pool threads mark() while the main thread save()s
         self._mu = threading.RLock()
+        # serialize file writes between concurrent phases' maybe_save()
+        self._file_lock = threading.Lock()
         if lock:
             self._acquire(timeout=lock_timeout)
         self.load()
@@ -171,18 +173,19 @@ class Manifest:
             snapshot_dirty = set(self._dirty)
             self._dirty.clear()
             try:
-                with atomic_write(
-                    self.path, prefix=".manifest_", suffix=".tmp",
-                    durable=durable_writes_enabled(),
-                ) as f:
-                    first = True
-                    for rec in self.records.values():
+                with self._file_lock:
+                    with atomic_write(
+                        self.path, prefix=".manifest_", suffix=".tmp",
+                        durable=durable_writes_enabled(),
+                    ) as f:
+                        first = True
+                        for rec in self.records.values():
+                            if not first:
+                                f.write("\n")
+                            f.write(json.dumps(rec, ensure_ascii=False))
+                            first = False
                         if not first:
                             f.write("\n")
-                        f.write(json.dumps(rec, ensure_ascii=False))
-                        first = False
-                    if not first:
-                        f.write("\n")
             except BaseException:
                 self._dirty |= snapshot_dirty
                 raise
@@ -228,7 +231,8 @@ class Manifest:
             ]
             self._dirty.clear()
         try:
-            self._append_dirty(lines)
+            with self._file_lock:
+                self._append_dirty(lines)
         except BaseException:
             with self._mu:
                 self._dirty.update(dirty_paths)

@@ -678,6 +678,53 @@ def test_detect_phase_prewarms_prompts_before_prefetch(tmp_path):
     assert engine.events[0] == ("prewarm", ["car"])
 
 
+def test_parallel_tasks_run_depth_and_detect_concurrently(tmp_path, monkeypatch):
+    import threading
+
+    from assistlabel import runner as R
+    from assistlabel.engines.mock import MockDepthEngine, MockDetectEngine
+    from assistlabel.runner import run_pipeline
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(4):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth", "detect"],
+        "parallel_tasks": True,
+        "depth": {"model": "mock-depth", "device": "cpu", "batch_size": 4},
+        "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+    depth_started = threading.Event()
+    detect_started = threading.Event()
+    orig_depth = MockDepthEngine.infer_batch
+    orig_detect = MockDetectEngine.infer
+
+    def depth_infer(self, images, **params):
+        depth_started.set()
+        assert detect_started.wait(timeout=3.0), "detect phase did not start"
+        return orig_depth(self, images, **params)
+
+    def detect_infer(self, image_rgb, **params):
+        detect_started.set()
+        assert depth_started.wait(timeout=3.0), "depth phase did not start"
+        return orig_detect(self, image_rgb, **params)
+
+    monkeypatch.setattr(MockDepthEngine, "infer_batch", depth_infer)
+    monkeypatch.setattr(MockDetectEngine, "infer", detect_infer)
+    report = R.run_pipeline(cfg, ["depth", "detect"], resume=False)
+    assert report.failed == 0
+    assert report.processed == 8  # 4 depth + 4 detect
+    out = cfg.dataset.out_dir
+    assert len(list((out / "depth").glob("*.png"))) == 4
+    import json
+    coco = json.loads((out / "annotations.json").read_text(encoding="utf-8"))
+    assert len(coco["images"]) == 4 and len(coco["annotations"]) == 4
+
+
 def test_detect_phase_ingests_on_background_thread(tmp_path):
     import io
     import threading

@@ -201,6 +201,12 @@ class DownloadCfg(BaseModel):
 class RunConfig(BaseModel):
     dataset: DatasetCfg
     tasks: list[str] = Field(default_factory=lambda: ["depth", "detect"])
+    parallel_tasks: bool = Field(
+        default=False,
+        description="Run depth and detect phases concurrently when both tasks "
+        "are enabled and detect.fuse_depth is false (depth CPU/write overlaps "
+        "detect GPU; both models stay resident)",
+    )
     download: DownloadCfg = Field(default_factory=DownloadCfg)
     depth: DepthCfg = Field(default_factory=DepthCfg)
     detect: DetectCfg = Field(default_factory=DetectCfg)
