@@ -37,6 +37,7 @@ def project(tmp_path):
         yaml.safe_dump(
             {
                 "dataset": {"image_dir": "data/raw", "out_dir": "out"},
+                "compat_exports": True,
                 "tasks": ["depth", "detect"],
                 "depth": {"model": "mock-depth", "device": "cpu"},
                 "detect": {

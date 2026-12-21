@@ -743,6 +743,7 @@ def test_parallel_tasks_run_depth_and_detect_concurrently(tmp_path, monkeypatch)
         "dataset": {"image_dir": "raw", "out_dir": "out"},
         "tasks": ["depth", "detect"],
         "parallel_tasks": True,
+        "compat_exports": True,
         "depth": {"model": "mock-depth", "device": "cpu", "batch_size": 4},
         "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
     }, sort_keys=False), encoding="utf-8")
@@ -1913,6 +1914,7 @@ def test_parallel_tasks_shared_decode_reads_each_image_once(tmp_path, monkeypatc
         "dataset": {"image_dir": "raw", "out_dir": "out"},
         "tasks": ["depth", "detect"],
         "parallel_tasks": True,
+        "compat_exports": True,
         "depth": {"model": "mock-depth", "device": "cpu", "batch_size": 2,
                   "prefetch": 2, "prefetch_workers": 2, "write_workers": 1},
         "detect": {"model": "mock-detect", "device": "cpu",

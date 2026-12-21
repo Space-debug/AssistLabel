@@ -21,6 +21,7 @@ import os
 import sqlite3
 import threading
 import time
+import zlib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,7 @@ STATUS_FAILED = "failed"
 STATUS_PENDING = "pending"
 
 STORE_FILENAME = "state.sqlite3"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 from .pipeline import ManifestLockedError
@@ -41,6 +42,35 @@ from .pipeline import ManifestLockedError
 
 class StoreLockedError(ManifestLockedError):
     """Raised when another process holds the store lock."""
+
+
+def _encode_payload(raw: bytes) -> tuple[bytes, int]:
+    """Compress annotation payload (zlib level 1); fallback raw if not smaller."""
+    try:
+        compressed = zlib.compress(raw, 1)
+        if len(compressed) < len(raw):
+            return compressed, 1
+    except zlib.error:
+        pass
+    return raw, 0
+
+
+def _decode_payload(blob: bytes | memoryview | None, encoding: int | None) -> bytes:
+    raw = bytes(blob or b"")
+    if int(encoding or 0) == 1:
+        return zlib.decompress(raw)
+    return raw
+
+
+def open_read_store(out_dir: str | Path) -> "RunStore | None":
+    """Open the sqlite state store read-only-ish without creating/migrating it."""
+    path = store_path(out_dir)
+    if not path.exists():
+        return None
+    try:
+        return RunStore(path, lock=False, migrate_legacy=False)
+    except (sqlite3.Error, OSError):
+        return None
 
 
 def store_path(out_dir: str | Path) -> Path:
@@ -210,12 +240,12 @@ class _StoreFragmentView:
     def __getitem__(self, name: str) -> dict[str, Any]:
         with self._store._mu:
             row = self._store._conn.execute(
-                "SELECT payload FROM annotations WHERE file_name=?",
+                "SELECT payload, encoding FROM annotations WHERE file_name=?",
                 (name,),
             ).fetchone()
         if row is None:
             raise KeyError(name)
-        raw = bytes(row[0])
+        raw = _decode_payload(row[0], row[1])
         if not raw.strip():
             raise KeyError(name)
         return json.loads(raw.decode("utf-8"))
@@ -241,12 +271,12 @@ class _StoreFragmentView:
         with self._store._mu:
             for name in sorted(self._meta):
                 row = self._store._conn.execute(
-                    "SELECT payload FROM annotations WHERE file_name=?",
+                    "SELECT payload, encoding FROM annotations WHERE file_name=?",
                     (name,),
                 ).fetchone()
                 if row is None:
                     continue
-                raw = bytes(row[0])
+                raw = _decode_payload(row[0], row[1])
                 if not raw.endswith(b"\n"):
                     raw += b"\n"
                 yield name, raw
@@ -283,6 +313,8 @@ class RunStore:
         )
         self._conn.execute("PRAGMA busy_timeout = 30000")
         self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.execute("PRAGMA wal_autocheckpoint = 1000")
+        self._conn.execute("PRAGMA journal_size_limit = 67108864")
         self._setup_schema()
         if migrate_legacy:
             self._migrate_legacy_if_needed()
@@ -394,6 +426,7 @@ class RunStore:
                         ontology_hash TEXT,
                         ontology_order_hash TEXT,
                         payload BLOB NOT NULL,
+                        encoding INTEGER NOT NULL DEFAULT 0,
                         updated REAL NOT NULL DEFAULT 0
                     );
                     CREATE TABLE IF NOT EXISTS phase_stats (
@@ -406,8 +439,19 @@ class RunStore:
                     CREATE INDEX IF NOT EXISTS idx_annotations_image ON annotations(image_key);
                     """
                 )
+                cols = {
+                    row[1] for row in self._conn.execute(
+                        "PRAGMA table_info(annotations)"
+                    ).fetchall()
+                }
+                if "encoding" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE annotations ADD COLUMN "
+                        "encoding INTEGER NOT NULL DEFAULT 0"
+                    )
                 self._conn.execute(
-                    "INSERT OR IGNORE INTO meta(key,value) VALUES('schema_version',?)",
+                    "INSERT OR REPLACE INTO meta(key,value) "
+                    "VALUES('schema_version',?)",
                     (str(SCHEMA_VERSION),),
                 )
             except BaseException:
@@ -811,7 +855,8 @@ class RunStore:
         image = fragment.get("image") or {}
         width = int(image.get("width", 0) or 0)
         height = int(image.get("height", 0) or 0)
-        payload = _compact_dumps(fragment).encode("utf-8")
+        raw = _compact_dumps(fragment).encode("utf-8")
+        payload, encoding = _encode_payload(raw)
         ont = fragment.get("ontology_hash")
         order = fragment.get("ontology_order_hash")
         now = time.time()
@@ -824,13 +869,14 @@ class RunStore:
             )
         self._conn.execute(
             "INSERT INTO annotations(file_name, image_key, width, height, "
-            "ontology_hash, ontology_order_hash, payload, updated) "
-            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_name) DO UPDATE SET "
+            "ontology_hash, ontology_order_hash, payload, encoding, updated) "
+            "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(file_name) DO UPDATE SET "
             "image_key=excluded.image_key, width=excluded.width, "
             "height=excluded.height, ontology_hash=excluded.ontology_hash, "
             "ontology_order_hash=excluded.ontology_order_hash, "
-            "payload=excluded.payload, updated=excluded.updated",
-            (file_name, ikey, width, height, ont, order, payload, now),
+            "payload=excluded.payload, encoding=excluded.encoding, "
+            "updated=excluded.updated",
+            (file_name, ikey, width, height, ont, order, payload, encoding, now),
         )
 
     def record_detect_result(
@@ -847,9 +893,10 @@ class RunStore:
         width = int(image.get("width", 0) or 0)
         height = int(image.get("height", 0) or 0)
         if raw_line is not None:
-            payload = bytes(raw_line).rstrip(b"\r\n")
+            raw = bytes(raw_line).rstrip(b"\r\n")
         else:
-            payload = _compact_dumps(fragment).encode("utf-8")
+            raw = _compact_dumps(fragment).encode("utf-8")
+        payload, encoding = _encode_payload(raw)
         ont = fragment.get("ontology_hash")
         order = fragment.get("ontology_order_hash")
         extra = dict(task_extra)
@@ -866,13 +913,14 @@ class RunStore:
                 )
                 self._conn.execute(
                     "INSERT INTO annotations(file_name, image_key, width, height, "
-                    "ontology_hash, ontology_order_hash, payload, updated) "
-                    "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_name) DO UPDATE SET "
+                    "ontology_hash, ontology_order_hash, payload, encoding, updated) "
+                    "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(file_name) DO UPDATE SET "
                     "image_key=excluded.image_key, width=excluded.width, "
                     "height=excluded.height, ontology_hash=excluded.ontology_hash, "
                     "ontology_order_hash=excluded.ontology_order_hash, "
-                    "payload=excluded.payload, updated=excluded.updated",
-                    (name, key, width, height, ont, order, payload, now),
+                    "payload=excluded.payload, encoding=excluded.encoding, "
+                    "updated=excluded.updated",
+                    (name, key, width, height, ont, order, payload, encoding, now),
                 )
                 self._conn.execute(
                     "INSERT INTO tasks(image_key, task, status, seconds, error, "
@@ -906,9 +954,10 @@ class RunStore:
                     width = int(image.get("width", 0) or 0)
                     height = int(image.get("height", 0) or 0)
                     if raw_line is not None:
-                        payload = bytes(raw_line).rstrip(b"\r\n")
+                        raw = bytes(raw_line).rstrip(b"\r\n")
                     else:
-                        payload = _compact_dumps(fragment).encode("utf-8")
+                        raw = _compact_dumps(fragment).encode("utf-8")
+                    payload, encoding = _encode_payload(raw)
                     ont = fragment.get("ontology_hash")
                     order = fragment.get("ontology_order_hash")
                     extra = dict(task_extra)
@@ -922,13 +971,16 @@ class RunStore:
                     self._conn.execute(
                         "INSERT INTO annotations(file_name, image_key, width, "
                         "height, ontology_hash, ontology_order_hash, payload, "
-                        "updated) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_name) "
-                        "DO UPDATE SET image_key=excluded.image_key, "
-                        "width=excluded.width, height=excluded.height, "
+                        "encoding, updated) VALUES(?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(file_name) DO UPDATE SET "
+                        "image_key=excluded.image_key, width=excluded.width, "
+                        "height=excluded.height, "
                         "ontology_hash=excluded.ontology_hash, "
                         "ontology_order_hash=excluded.ontology_order_hash, "
-                        "payload=excluded.payload, updated=excluded.updated",
-                        (name, key, width, height, ont, order, payload, now),
+                        "payload=excluded.payload, encoding=excluded.encoding, "
+                        "updated=excluded.updated",
+                        (name, key, width, height, ont, order, payload,
+                         encoding, now),
                     )
                     self._conn.execute(
                         "INSERT INTO tasks(image_key, task, status, seconds, "
@@ -988,14 +1040,257 @@ class RunStore:
             pass
 
     def save(self) -> None:
-        """Checkpoint WAL and export legacy manifest.jsonl compatibility view."""
+        """Checkpoint/truncate WAL; SQLite is the sole default persistence.
+
+        Legacy JSON/COCO files are only written on explicit export requests
+        (``export --format coco`` / ``export_manifest`` / ``export_journal``)
+        or when ``compat_exports: true``.
+        """
         try:
             with self._mu:
-                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.Error:
             pass
-        self.export_manifest(self._legacy_out_dir / "manifest.jsonl")
         self._last_save = time.monotonic()
+
+    # -- DB-native read helpers (verify/qa/viz/export/scheduler) -----------
+    def iter_annotations(
+        self,
+        ontology_hash: str | None = None,
+        ontology_order_hash: str | None = None,
+        drop_stale: bool = False,
+        *,
+        chunk_size: int = 64,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Yield ``(file_name, fragment)`` ordered by name, bounded memory."""
+        last = ""
+        chunk = max(1, int(chunk_size))
+        while True:
+            with self._mu:
+                rows = self._conn.execute(
+                    "SELECT file_name, ontology_hash, ontology_order_hash, "
+                    "payload, encoding FROM annotations WHERE file_name > ? "
+                    "ORDER BY file_name LIMIT ?",
+                    (last, chunk),
+                ).fetchall()
+            if not rows:
+                return
+            for name, ont, order, payload, encoding in rows:
+                last = str(name)
+                if drop_stale:
+                    same_ont = ont == ontology_hash
+                    same_order = (
+                        ontology_order_hash is None
+                        or order is None
+                        or order == ontology_order_hash
+                    )
+                    if not (same_ont and same_order):
+                        continue
+                raw = _decode_payload(payload, encoding)
+                yield last, json.loads(raw.decode("utf-8"))
+
+    def get_annotation(self, file_name: str) -> dict[str, Any] | None:
+        with self._mu:
+            row = self._conn.execute(
+                "SELECT payload, encoding FROM annotations WHERE file_name=?",
+                (str(file_name),),
+            ).fetchone()
+        if row is None:
+            return None
+        raw = _decode_payload(row[0], row[1])
+        return json.loads(raw.decode("utf-8"))
+
+    def delete_task(self, image_key: str, task: str) -> bool:
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                cur = self._conn.execute(
+                    "DELETE FROM tasks WHERE image_key=? AND task=?",
+                    (str(image_key), str(task)),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+        return bool(cur.rowcount)
+
+    def integrity_check(self, *, quick: bool = False) -> list[str]:
+        pragma = "PRAGMA quick_check" if quick else "PRAGMA integrity_check"
+        with self._mu:
+            rows = self._conn.execute(pragma).fetchall()
+        return [str(row[0]) for row in rows if str(row[0]).lower() != "ok"]
+
+    def record_phase_stats(self, task: str, processed: int, seconds: float) -> None:
+        if processed <= 0 or seconds <= 0:
+            return
+        now = time.time()
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.execute(
+                    "INSERT INTO phase_stats(task, wall_seconds, images, updated) "
+                    "VALUES(?,?,?,?) ON CONFLICT(task) DO UPDATE SET "
+                    "wall_seconds=excluded.wall_seconds, images=excluded.images, "
+                    "updated=excluded.updated",
+                    (str(task), float(seconds), int(processed), now),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def read_phase_stats(self) -> dict[str, dict[str, float]]:
+        with self._mu:
+            rows = self._conn.execute(
+                "SELECT task, wall_seconds, images FROM phase_stats"
+            ).fetchall()
+        out: dict[str, dict[str, float]] = {}
+        for task, wall, images in rows:
+            if float(images or 0) > 0 and float(wall or 0) > 0:
+                out[str(task)] = {
+                    "processed": float(images),
+                    "seconds": float(wall),
+                }
+        return out
+
+    def export_coco(
+        self,
+        path: str | Path,
+        categories: list[dict[str, Any]],
+        *,
+        ontology_hash: str | None = None,
+        ontology_order_hash: str | None = None,
+        drop_stale: bool = False,
+    ) -> Path:
+        """Materialize a standard header-first COCO file on demand."""
+        from ..io.annotations import coco_write_from_fragments
+
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fragments = self.fragment_view(
+            ontology_hash, ontology_order_hash, drop_stale
+        )
+        coco_write_from_fragments(target, fragments, categories)
+        return target
+
+    def put_annotation(
+        self, fragment: dict[str, Any], image_key: str | None = None
+    ) -> None:
+        name = str((fragment.get("image") or {}).get("file_name") or "")
+        if not name:
+            return
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                self._upsert_annotation_in_tx(name, fragment, image_key)
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def set_categories(self, names: list[str]) -> None:
+        cats = [
+            {"id": i + 1, "name": str(name), "supercategory": ""}
+            for i, name in enumerate(names)
+        ]
+        value = _compact_dumps(cats)
+        with self._mu:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES('categories',?)",
+                (value,),
+            )
+
+    def get_categories(self) -> list[dict[str, Any]]:
+        raw = self._meta("categories")
+        if not raw:
+            return []
+        try:
+            cats = json.loads(raw)
+            return cats if isinstance(cats, list) else []
+        except ValueError:
+            return []
+
+    def list_annotation_images(self) -> list[tuple[str, int, int]]:
+        with self._mu:
+            rows = self._conn.execute(
+                "SELECT file_name, width, height FROM annotations "
+                "ORDER BY file_name"
+            ).fetchall()
+        return [
+            (str(name), int(width or 0), int(height or 0))
+            for name, width, height in rows
+        ]
+
+    def merge_from_store(
+        self,
+        other_path: str | Path,
+        *,
+        ontology_hash: str | None = None,
+        ontology_order_hash: str | None = None,
+        drop_stale: bool = False,
+    ) -> tuple[int, int, int]:
+        """Merge another RunStore (e.g. shard DB) into this one.
+
+        Returns ``(records_merged, annotations_merged)``. Task rows/images are
+        upserted (this store's newer rows win for duplicate keys because shard
+        images are disjoint); annotations are filtered by ontology and stored
+        compressed.
+        """
+        other = RunStore(
+            other_path, lock=False, migrate_legacy=False,
+        )
+        records = 0
+        annotations = 0
+        skipped = 0
+        try:
+            for key, rec in other.records.items():
+                self.upsert_record(key, rec)
+                records += 1
+            with other._mu:
+                rows = other._conn.execute(
+                    "SELECT file_name, image_key, width, height, ontology_hash, "
+                    "ontology_order_hash, payload, encoding, updated "
+                    "FROM annotations ORDER BY file_name"
+                ).fetchall()
+            with self._mu:
+                self._conn.execute("BEGIN")
+                try:
+                    for (name, image_key, width, height, ont, order, payload,
+                         encoding, updated) in rows:
+                        if drop_stale:
+                            same_ont = ont == ontology_hash
+                            same_order = (
+                                ontology_order_hash is None
+                                or order is None
+                                or order == ontology_order_hash
+                            )
+                            if not (same_ont and same_order):
+                                skipped += 1
+                                continue
+                        raw = _decode_payload(payload, encoding)
+                        comp, enc = _encode_payload(raw)
+                        self._conn.execute(
+                            "INSERT INTO annotations(file_name, image_key, width, "
+                            "height, ontology_hash, ontology_order_hash, payload, "
+                            "encoding, updated) VALUES(?,?,?,?,?,?,?,?,?) "
+                            "ON CONFLICT(file_name) DO UPDATE SET "
+                            "image_key=excluded.image_key, width=excluded.width, "
+                            "height=excluded.height, "
+                            "ontology_hash=excluded.ontology_hash, "
+                            "ontology_order_hash=excluded.ontology_order_hash, "
+                            "payload=excluded.payload, encoding=excluded.encoding, "
+                            "updated=excluded.updated",
+                            (name, image_key, width, height, ont, order,
+                             comp, enc, updated),
+                        )
+                        annotations += 1
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    self._conn.execute("ROLLBACK")
+                    raise
+        finally:
+            other.release()
+        return records, annotations, skipped
 
     def export_manifest(self, path: str | Path | None = None) -> Path:
         target = Path(path) if path is not None else (
@@ -1027,14 +1322,14 @@ class RunStore:
         count = 0
         with self._mu:
             rows = self._conn.execute(
-                "SELECT file_name, ontology_hash, ontology_order_hash, payload "
-                "FROM annotations ORDER BY file_name"
+                "SELECT file_name, ontology_hash, ontology_order_hash, payload, "
+                "encoding FROM annotations ORDER BY file_name"
             ).fetchall()
         with atomic_write(
             target, "wb", prefix=".coco_", suffix=".jsonl",
             durable=durable_writes_enabled(),
         ) as f:
-            for _name, ont, order, payload in rows:
+            for _name, ont, order, payload, encoding in rows:
                 if drop_stale:
                     same_ont = ont == ontology_hash
                     same_order = (
@@ -1044,7 +1339,7 @@ class RunStore:
                     )
                     if not (same_ont and same_order):
                         continue
-                raw = bytes(payload)
+                raw = _decode_payload(payload, encoding)
                 if not raw.endswith(b"\n"):
                     raw += b"\n"
                 f.write(raw)

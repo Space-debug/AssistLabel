@@ -217,11 +217,16 @@ def test_verify_quick_skips_annotation_geometry_checks(tmp_path):
     }, sort_keys=False), encoding="utf-8")
     cfg = load_run_config(cfg_path)
     assert run_pipeline(cfg, ["detect"], resume=False).failed == 0
-    coco_path = cfg.dataset.out_dir / "annotations.json"
-    coco = json.loads(coco_path.read_text(encoding="utf-8"))
-    coco["annotations"][0]["bbox"] = [0, 0, 0, 5]
-    coco["annotations"][0]["category_id"] = 999
-    coco_path.write_text(json.dumps(coco), encoding="utf-8")
+    from assistlabel.core.store import RunStore, store_path
+
+    store = RunStore(store_path(cfg.dataset.out_dir))
+    try:
+        frag = store.get_annotation("a.png")
+        frag["annotations"][0]["bbox"] = [0, 0, 0, 5]
+        frag["annotations"][0]["category_id"] = 999
+        store.put_annotation(frag)
+    finally:
+        store.release()
     assert any(i.kind == "invalid" for i in verify_outputs(cfg))
     assert not any(
         i.kind == "invalid" for i in verify_outputs(cfg, quick=True)

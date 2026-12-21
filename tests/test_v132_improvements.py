@@ -230,9 +230,9 @@ def test_download_truncated_safetensors_rejected(tmp_path):
         server.server_close()
 
 
-def test_verify_deep_cross_checks_journal_and_source_dims(tmp_path):
-    from assistlabel.cli import app
+def test_verify_deep_cross_checks_store_payload_and_source_dims(tmp_path):
     from assistlabel.core.config import load_run_config
+    from assistlabel.core.store import RunStore, store_path
     from assistlabel.runner import run_pipeline
     from assistlabel.verify import verify_outputs
 
@@ -251,38 +251,29 @@ def test_verify_deep_cross_checks_journal_and_source_dims(tmp_path):
     assert verify_outputs(cfg, deep=True) == []
 
     out = cfg.dataset.out_dir
-    journal = out / "annotations.jsonl"
-    original_lines = journal.read_text(encoding="utf-8").splitlines(keepends=True)
-    first = json.loads(original_lines[0])
-    first["annotations"][0]["score"] = 0.1234
-    altered = json.dumps(first, ensure_ascii=False, separators=(",", ":")) + "\n"
-    journal.write_text(altered + "".join(original_lines[1:]), encoding="utf-8")
-    issues = verify_outputs(cfg, deep=True)
-    assert any(i.kind == "journal" and "differ from COCO" in i.detail for i in issues)
-    assert not any(i.kind == "journal" for i in verify_outputs(cfg))
-    journal.write_text("".join(original_lines), encoding="utf-8")
-
-    coco_path = out / "annotations.json"
-    original_coco = coco_path.read_text(encoding="utf-8")
-    coco = json.loads(original_coco)
-    coco["images"][0]["width"] += 1
-    coco_path.write_text(json.dumps(coco), encoding="utf-8")
+    store = RunStore(store_path(out))
+    try:
+        frag = store.get_annotation("a.png")
+        frag["image"]["width"] += 1
+        store.put_annotation(frag)
+    finally:
+        store.release()
     issues = verify_outputs(cfg, deep=True)
     assert any(
-        i.kind == "mismatch" and "COCO image size" in i.detail
+        i.kind == "mismatch" and "annotation image size" in i.detail
         and "differs from source" in i.detail
         for i in issues
     )
-    coco_path.write_text(original_coco, encoding="utf-8")
-
-    first = json.loads(original_lines[0])
-    first["image"]["width"] += 1
-    altered = json.dumps(first, ensure_ascii=False, separators=(",", ":")) + "\n"
-    journal.write_text(altered + "".join(original_lines[1:]), encoding="utf-8")
-    issues = verify_outputs(cfg, deep=True)
-    assert any(
-        i.kind == "journal" and "journal image size" in i.detail for i in issues
-    )
+    # default (non-deep) verify only checks internal annotation validity
+    assert not any(i.kind == "mismatch" for i in verify_outputs(cfg))
+    store = RunStore(store_path(out))
+    try:
+        store._conn.execute(
+            "DELETE FROM annotations WHERE file_name=?", ("a.png",)
+        )
+    finally:
+        store.release()
+    assert any(i.kind == "missing" for i in verify_outputs(cfg))
 
 
 def test_compile_fixes_da3_inner_target_and_sam3_cudagraph_safety():

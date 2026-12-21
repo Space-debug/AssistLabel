@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from .core.resources import available_cpu_count
+from .core.store import open_read_store
 
 from .io.annotations import iter_coco
 from .io.dataset import out_paths
@@ -34,6 +35,29 @@ def _manifest_errors(out_dir: Path) -> list[str]:
     Streamed line by line, retaining only images whose latest record has a
     failure (tens/hundreds instead of every manifest record).
     """
+    store = open_read_store(out_dir)
+    if store is not None:
+        store_errors: list[str] = []
+        try:
+            for rec in store.records.values():
+                key = str(rec.get("image", "?"))
+                for task, entry in rec.get("tasks", {}).items():
+                    if isinstance(entry, dict) and entry.get("status") == "failed":
+                        store_errors.append(
+                            f"{Path(key).name} [{task}]: {entry.get('error') or 'failed'}"
+                        )
+                        if len(store_errors) >= 201:
+                            break
+                if len(store_errors) >= 201:
+                    break
+        finally:
+            store.release()
+        if len(store_errors) > 200:
+            extra = len(store_errors) - 200
+            store_errors = store_errors[:200] + [
+                f"... and {extra} more failures (see state.sqlite3)"
+            ]
+        return store_errors
     manifest_path = out_dir / "manifest.jsonl"
     if not manifest_path.exists():
         return []
@@ -84,14 +108,46 @@ def _collect_stats_data(
     coco_path = _coco_path(out_dir)
     files: dict = {}
     min_score: dict[int, float] = {}
-    if coco is None and not coco_path.exists():
+    store = open_read_store(out_dir) if coco is None else None
+    if coco is None and store is None and not coco_path.exists():
         return {
             "images": 0, "class_counts": {}, "score_hist": {},
             "objects_per_image": {"mean": 0, "max": 0, "min": 0},
             "depth_valid_ratio_mean": None, "errors": _manifest_errors(out_dir),
         }, files, min_score
     score_hist: Counter = Counter()
-    if coco is None:
+    if coco is None and store is not None:
+        try:
+            cats = {
+                c.get("id"): c.get("name")
+                for c in store.get_categories() if isinstance(c, dict)
+            }
+            class_counts = Counter()
+            per_image = Counter()
+            image_ids: list = []
+            for name, frag in store.iter_annotations():
+                iid = len(image_ids) + 1
+                image_ids.append(iid)
+                if collect_review:
+                    files[iid] = name
+                anns = frag.get("annotations", [])
+                if not isinstance(anns, list):
+                    anns = []
+                per_image[iid] = len(anns)
+                for ann in anns:
+                    if not isinstance(ann, dict):
+                        continue
+                    cid = ann.get("category_id")
+                    class_counts[cats.get(cid, str(cid))] += 1
+                    score = float(ann.get("score", 1.0))
+                    _add_score_hist(score_hist, score)
+                    if collect_review:
+                        min_score[iid] = min(min_score.get(iid, 1.01), score)
+            n_images = len(image_ids)
+            counts = [per_image.get(iid, 0) for iid in image_ids]
+        finally:
+            store.release()
+    elif coco is None:
         cats: dict = {}
         class_counts_by_id: Counter = Counter()
         per_image = Counter()

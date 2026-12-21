@@ -53,7 +53,7 @@ from .core.geometry import mask_to_coco_segmentation_with_bbox
 from .core.pipeline import STATUS_DONE, STATUS_FAILED, Manifest, RunReport, run_image_tasks
 from .core.resources import available_cpu_count, max_auto_workers
 from .core.scheduler import UnifiedScheduler, build_work_plan
-from .core.store import RunStore, store_path
+from .core.store import RunStore, open_read_store, store_path
 
 from .core.registry import ModelRegistry
 from .engines.mock import MockDepthEngine, MockDetectEngine
@@ -1767,16 +1767,19 @@ def _build_viz(
 
         counts["depth"] = summarize(run_map(one_depth, capped(files)))
 
-    # annotations.json is shared by semantic and detect previews
+    # v2: annotations come from SQLite; legacy jsonl dirs use annotations.json
     coco_path = out_dir / "annotations.json"
     viz_kinds = [k for k in ("semantic", "detect") if k in tasks]
-    if viz_kinds and not coco_path.exists():
-        console.print(
-            f"[yellow]viz: skipped semantic/detect ({coco_path} not found) "
-            f"- run the detect task first[/]"
-        )
-        return counts
     if not viz_kinds:
+        return counts
+    store = None
+    if getattr(cfg, "storage", "sqlite") == "sqlite":
+        store = open_read_store(out_dir)
+    if store is None and not coco_path.exists():
+        console.print(
+            f"[yellow]viz: skipped semantic/detect (state.sqlite3 / "
+            f"{coco_path.name} not found) - run the detect task first[/]"
+        )
         return counts
 
     semantic_dir = out_dir / "semantic_viz"
@@ -1998,6 +2001,64 @@ def _build_viz(
             lambda im: render(im, anns_by_img.get(im.get("id"), [])), wanted
         )
         accumulate(results)
+
+    if store is not None:
+        try:
+            cats = {
+                c["id"]: c["name"] for c in store.get_categories()
+                if isinstance(c, dict)
+            }
+            if not cats:
+                cats = {
+                    i + 1: name
+                    for i, name in enumerate(cfg.detect.classes)
+                }
+            rows = store.list_annotation_images()
+            if limit is not None:
+                rows = rows[:max(0, int(limit))]
+            images = [
+                {"id": idx + 1, "file_name": name, "width": w, "height": h}
+                for idx, (name, w, h) in enumerate(rows)
+            ]
+            check_sources_viz(images, "rendering visualizations")
+            render = make_renderers(cats, max(list(cats), default=0))
+            by_name = {im["file_name"]: im for im in images}
+            done_names: set[str] = set()
+            render_pool = (
+                ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+            )
+            pending_futs: list[Any] = []
+
+            def submit(im: dict[str, Any], anns: list[dict]) -> None:
+                if render_pool is None:
+                    accumulate([render(im, anns)])
+                else:
+                    pending_futs.append(render_pool.submit(render, im, anns))
+                    if len(pending_futs) >= workers * 2:
+                        accumulate([pending_futs.pop(0).result()])
+
+            try:
+                for name, frag in store.iter_annotations():
+                    im = by_name.get(name)
+                    if im is None:
+                        continue
+                    anns = frag.get("annotations", []) if isinstance(frag, dict) else []
+                    if not isinstance(anns, list):
+                        anns = []
+                    done_names.add(name)
+                    submit(im, anns)
+                for im in images:
+                    if im["file_name"] in done_names:
+                        continue
+                    submit(im, [])
+                while pending_futs:
+                    accumulate([pending_futs.pop(0).result()])
+            finally:
+                if render_pool is not None:
+                    render_pool.shutdown(wait=True)
+        finally:
+            store.release()
+        return counts
 
     header = coco_header_streamable(coco_path)
     if header is None:
@@ -3123,10 +3184,11 @@ class _DetectPhase:
     def _persist_coco(self) -> None:
         """Export canonical annotations (SQLite) or merge journal (legacy)."""
         if self.store is not None:
-            _export_store_detect(
-                self.cfg, self.store,
-                drop_stale_ontology=self.drop_stale_ontology,
-            )
+            if getattr(self.cfg, "compat_exports", False):
+                _export_store_detect(
+                    self.cfg, self.store,
+                    drop_stale_ontology=self.drop_stale_ontology,
+                )
             return
         self.journal_writer.close()
         if not self.drop_stale_ontology and self.coco_path.exists():
@@ -3767,7 +3829,19 @@ _PHASE_STATS_LOCK = threading.Lock()
 
 
 def _read_phase_stats(out_dir: str | Path) -> dict[str, dict[str, float]]:
-    """Read ``run_stats.json`` (per-task processed/seconds from recent runs)."""
+    """Read phase stats from SQLite store when present, else run_stats.json."""
+    db = store_path(out_dir)
+    if db.exists():
+        try:
+            store = RunStore(db, lock=False, migrate_legacy=False)
+            try:
+                stats = store.read_phase_stats()
+            finally:
+                store.release()
+            if stats:
+                return stats
+        except Exception:  # noqa: BLE001 - fall back to legacy file
+            pass
     path = Path(out_dir) / _PHASE_STATS_FILE
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -3818,6 +3892,20 @@ def record_phase_stats(
     """
     if processed <= 0 or seconds <= 0:
         return
+    if store_path(out_dir).exists():
+        try:
+            store = RunStore(
+                store_path(out_dir), lock=False, migrate_legacy=False
+            )
+            try:
+                store.record_phase_stats(
+                    str(task), int(processed), round(float(seconds), 4)
+                )
+            finally:
+                store.release()
+            return
+        except Exception:  # noqa: BLE001 - fall back to legacy stats file
+            pass
     with _PHASE_STATS_LOCK:
         tasks = _read_phase_stats(out_dir)
         tasks[str(task)] = {
@@ -3845,6 +3933,21 @@ def _merge_phase_stats(shard_dirs: list[Path], root: Path) -> None:
             acc["seconds"] += entry["seconds"]
     if totals:
         # Replace (not accumulate) so re-running merge-shards stays idempotent.
+        if store_path(root).exists():
+            try:
+                store = RunStore(
+                    store_path(root), lock=False, migrate_legacy=False
+                )
+                try:
+                    for task, entry in totals.items():
+                        store.record_phase_stats(
+                            task, int(entry["processed"]), entry["seconds"]
+                        )
+                finally:
+                    store.release()
+                return
+            except Exception:  # noqa: BLE001
+                pass
         with _PHASE_STATS_LOCK:
             _write_phase_stats(root, totals)
 
@@ -3952,6 +4055,8 @@ def run_pipeline(
             lock=True,
             lock_timeout=lock_timeout,
         )
+    if "detect" in tasks and hasattr(manifest, "set_categories"):
+        manifest.set_categories(list(cfg.detect.classes))
     report = RunReport(total=len(images))
 
     # P1-7: --redo-detect clears detect statuses so resume re-runs them
@@ -4236,9 +4341,12 @@ def run_pipeline(
         for task in tasks:
             pending = pending_by_task.get(task, [])
             if not pending:
-                if task == "detect":
-                    # a previous run may have journaled labels but died before
-                    # merging them into annotations.json
+                if task == "detect" and (
+                    getattr(cfg, "compat_exports", False)
+                    or not hasattr(manifest, "export_coco")
+                ):
+                    # legacy/compat mode: materialize annotations.json from
+                    # journal or store after an interrupted merge
                     rebuild_detect_coco(
                         cfg, drop_stale_ontology=("detect" in redo)
                     )
@@ -4339,6 +4447,24 @@ def run_pipeline(
             preload_thread = None
         try:
             manifest.save()  # never lose resume state, even on Ctrl+C
+            if (
+                getattr(cfg, "compat_exports", False)
+                and hasattr(manifest, "export_manifest")
+            ):
+                manifest.export_manifest(
+                    Path(cfg.dataset.out_dir) / "manifest.jsonl"
+                )
+                if (
+                    "detect" in tasks
+                    and manifest.annotation_count() > 0
+                    and not (
+                        Path(cfg.dataset.out_dir) / "annotations.json"
+                    ).exists()
+                ):
+                    _export_store_detect(
+                        cfg, manifest,
+                        drop_stale_ontology=("detect" in redo),
+                    )
         finally:
             manifest.release()
             report.seconds = time.perf_counter() - started
@@ -4421,7 +4547,7 @@ def _estimate_merge_output_bytes(dirs: list[Path], root: Path) -> int:
     payload = 0
     for shard in dirs:
         sizes = []
-        for name in ("annotations.jsonl", "annotations.json"):
+        for name in ("annotations.jsonl", "annotations.json", "state.sqlite3"):
             try:
                 sizes.append((shard / name).stat().st_size)
             except OSError:
@@ -4429,7 +4555,7 @@ def _estimate_merge_output_bytes(dirs: list[Path], root: Path) -> int:
         if sizes:
             payload += max(sizes)
     root_sizes = []
-    for name in ("annotations.jsonl", "annotations.json"):
+    for name in ("annotations.jsonl", "annotations.json", "state.sqlite3"):
         try:
             root_sizes.append((root / name).stat().st_size)
         except OSError:
@@ -4437,6 +4563,104 @@ def _estimate_merge_output_bytes(dirs: list[Path], root: Path) -> int:
     if root_sizes:
         payload += max(root_sizes)
     return int(payload) * 2
+
+
+def _merge_shards_sqlite(
+    cfg: RunConfig,
+    dirs: list[Path],
+    root: Path,
+    lock_timeout: float = 0.0,
+    cleanup: bool = False,
+) -> dict:
+    current_hash = _ontology_hash(cfg)
+    current_order = _ontology_order_hash(cfg)
+    store = RunStore(
+        store_path(root), lock=True, lock_timeout=lock_timeout,
+        legacy_out_dir=root,
+    )
+    merged_manifest = 0
+    skipped_stale = 0
+    depth_merged = 0
+    try:
+        if "detect" in cfg.tasks or cfg.detect.classes:
+            store.set_categories(list(cfg.detect.classes))
+        for shard in dirs:
+            db = store_path(shard)
+            if db.exists():
+                recs, _anns, skipped = store.merge_from_store(
+                    db, ontology_hash=current_hash,
+                    ontology_order_hash=current_order, drop_stale=True,
+                )
+                merged_manifest += recs
+                skipped_stale += skipped
+            else:
+                # legacy shard fallback: import manifest + journal/COCO files
+                mpath = shard / "manifest.jsonl"
+                if mpath.exists():
+                    with open(mpath, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                rec = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(rec, dict) and "image" in rec:
+                                store.upsert_record(str(rec["image"]), rec)
+                                merged_manifest += 1
+                frags = _shard_fragments(shard)
+                for name, frag in frags.items():
+                    ont = frag.get("ontology_hash")
+                    order = frag.get("ontology_order_hash")
+                    if not (
+                        ont in (None, current_hash)
+                        and (order is None or order == current_order)
+                    ):
+                        skipped_stale += 1
+                        continue
+                    store.put_annotation(frag, image_key=None)
+        _merge_phase_stats(dirs, root)
+        depth_dst = root / "depth"
+        for shard in dirs:
+            sdep = shard / "depth"
+            if not sdep.is_dir():
+                continue
+            for png in sorted(sdep.glob("*.png")):
+                depth_dst.mkdir(parents=True, exist_ok=True)
+                dst = depth_dst / png.name
+                if dst.exists():
+                    dst.unlink()
+                try:
+                    os.link(png, dst)
+                except OSError:
+                    shutil.copy2(png, dst)
+                depth_merged += 1
+        if cfg.detect.classes:
+            _write_classes_txt(cfg)
+        if getattr(cfg, "compat_exports", False):
+            store.export_manifest(root / "manifest.jsonl")
+            if store.annotation_count() > 0:
+                _export_store_detect(cfg, store, drop_stale_ontology=True)
+        store.save()
+        detect_images = store.annotation_count()
+    finally:
+        store.release()
+    if cleanup:
+        for shard in dirs:
+            shutil.rmtree(shard, ignore_errors=True)
+        try:
+            (root / "shards").rmdir()
+        except OSError:
+            pass
+    return {
+        "shards": len(dirs),
+        "manifest_images": merged_manifest,
+        "detect_images": detect_images,
+        "depth_pngs": depth_merged,
+        "skipped_stale_fragments": skipped_stale,
+        "cleaned": len(dirs) if cleanup else 0,
+    }
 
 
 def merge_shards(
@@ -4485,6 +4709,12 @@ def merge_shards(
                 f"{free / 1e9:.1f} GB free at {root} (shard files remain until "
                 "merge succeeds). Free space or rerun with --force."
             )
+    if getattr(cfg, "storage", "sqlite") == "sqlite" and any(
+        store_path(shard).exists() for shard in dirs
+    ):
+        return _merge_shards_sqlite(
+            cfg, dirs, root, lock_timeout=lock_timeout, cleanup=cleanup
+        )
     manifest_path = out_paths(root, "x")["manifest"]
     manifest = Manifest(manifest_path, lock=True, lock_timeout=lock_timeout)
     merged_manifest = 0

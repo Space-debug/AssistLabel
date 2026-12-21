@@ -269,18 +269,24 @@ def test_run_stats_recorded_and_status_uses_wall_rate(tmp_path):
         "depth": {"model": "mock-depth", "device": "cpu"},
         "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
     })
+    from assistlabel.core.store import RunStore, store_path
+
     assert run_pipeline(cfg, ["depth", "detect"], resume=False).failed == 0
-    stats_path = cfg.dataset.out_dir / "run_stats.json"
-    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    store = RunStore(store_path(cfg.dataset.out_dir))
+    try:
+        stats = {"tasks": store.read_phase_stats()}
+    finally:
+        store.release()
     for task in ("depth", "detect"):
         assert stats["tasks"][task]["processed"] == 2
         assert stats["tasks"][task]["seconds"] > 0
 
     # Simulate a slow wall-clock phase and one pending image.
-    stats_path.write_text(json.dumps({
-        "version": 1,
-        "tasks": {"depth": {"processed": 2, "seconds": 20.0}},
-    }), encoding="utf-8")
+    store = RunStore(store_path(cfg.dataset.out_dir))
+    try:
+        store.record_phase_stats("depth", 2, 20.0)
+    finally:
+        store.release()
     cv2.imwrite(str(raw / "img2.png"), np.zeros((20, 24, 3), np.uint8))
     res = CliRunner().invoke(app, ["status", "-c", str(tmp_path / "run.yaml"), "--json"])
     assert res.exit_code == 0, res.output

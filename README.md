@@ -117,7 +117,8 @@ dataset:
   out_dir: "data/labeled"                     # 输出根目录
   patterns: ["*.jpg", "*.jpeg", "*.png", "*.bmp"]  # 图像文件匹配模式
 
-# storage: sqlite             # v2 默认：WAL state.sqlite3（结束/阶段导出兼容 manifest.jsonl/annotations.jsonl/.json）；jsonl 为 v1 旧存储
+# storage: sqlite             # v2 默认：WAL state.sqlite3 唯一默认存储（按需导出 COCO 等）；jsonl 为 v1 旧存储
+# compat_exports: false       # true = 运行后额外写 manifest.jsonl/annotations.jsonl/annotations.json（旧工具兼容）
 tasks: [depth, detect]          # 要执行的任务（任意子集: depth / detect）
 # parallel_tasks: auto         # depth/detect 并发（需 fuse_depth=false；auto=显存足够时自动开启，也可 true/false）
 # png_backend: auto            # PNG 后端：auto（已装 imagecodecs 则用，否则 opencv）/ opencv / imagecodecs
@@ -171,12 +172,16 @@ detect:
 
 ```
 out_dir/
-├── state.sqlite3       # v2 主存储：SQLite WAL（task 状态 + 每图 COCO fragment + 图像元数据；崩溃安全事务）
-├── manifest.jsonl      # 兼容导出视图：每图一行任务状态/耗时（由 state.sqlite3 在保存时刷新）
-├── run_stats.json      # 最近一次各阶段实测吞吐（status 用它估算 ETA，含解码/写盘等真实耗时）
-├── annotations.json    # 兼容导出 COCO：polygon/RLE 实例掩码 + bbox + score
-├── annotations.jsonl   # 兼容导出 journal：每图一行（由 SQLite 记录流水线导出，verify --deep 可读）
+├── state.sqlite3       # v2 唯一默认存储：SQLite WAL（task 状态 + zlib 压缩的每图 COCO fragment +
+│                       #   图像元数据 + 阶段统计 + 类别；崩溃安全事务）
 ├── classes.txt         # 类别索引 -> 类别名（0=background）
+├── report.html / review_list.txt   # validate 产物
+│
+│   # 以下旧格式文件默认不再生成，按需导出/显式开启 compat_exports: true 时才出现：
+├── annotations.json    # assistlabel export --format coco（标准 COCO，polygon/RLE + bbox + score）
+├── annotations.jsonl   # 显式 journal 导出（旧工具/旧验证流程）
+├── manifest.jsonl      # 显式兼容导出（每图一行任务状态/耗时）
+├── run_stats.json      # 仅 storage: jsonl 旧模式产物；SQLite 模式阶段统计存于 state.sqlite3
 ├── depth/
 │   └── xxx.png         # 16-bit PNG，uint16 毫米，depth_m = pixel/1000，无效=0
 ├── detect_viz/         # 检测叠加图（实例掩码半透明 + 框 + 类别/分数）
@@ -188,9 +193,11 @@ out_dir/
 （按需导出：`assistlabel export --format yolo` 生成 ultralytics 训练布局）
 ```
 
-`annotations.json` 为标准 COCO 格式（polygon 实例分割 + bbox），ultralytics
-官方 `convert_coco` 工具或 pycocotools 均可直接读取；`depth/` 为像素级对齐的
-深度真值。语义掩码信息已包含在 COCO 的 RLE 分割字段中，无需单独文件。
+`state.sqlite3` 是默认唯一存储；需要标准 COCO 时执行
+`assistlabel export -c run.yaml --format coco`（可加 `--output path.json`）按需生成，
+ultralytics/pycocotools 可直接读取；`depth/` 为像素级对齐的深度真值随 run 直接产出。
+`viz`/`validate`/`verify`/`status`/`yolo`/`labelme` 导出均直接读取 SQLite，无需先生成
+`annotations.json` 或 `manifest.jsonl`。
 
 ---
 
@@ -304,14 +311,18 @@ detect 参数或 depth 模型/`process_res`/`half` 在标注后变更，会提�
 ### 3.4 export — 导出训练格式
 
 ```
+assistlabel export -c run.yaml --format coco [--output PATH]              # 按需生成标准 COCO JSON
 assistlabel export -c run.yaml --format yolo [--split 0.75] [--seed 0] [--workers N]      # 检测框
 assistlabel export -c run.yaml --format yolo-seg [--split 0.75] [--simplify 0.002] [--workers N]
 assistlabel export -c run.yaml --format labelme [--workers N]               # X-AnyLabeling 互操作
 ```
 
-`--workers N` 按图并行写出（省略或传 `0` 时按 CPU 核数自动）。
+`--workers N` 按图并行写出（省略或传 `0` 时按 CPU 核数自动）。v2 默认直接从
+`state.sqlite3` 读取标注（yolo/yolo-seg/labelme 使用临时 COCO 中转，不在 out_dir 留下
+`annotations.json`）；只有 `--format coco` 才会把标准 COCO 写到指定路径（默认
+`<out_dir>/annotations.json`）。
 
-从 `annotations.json` 派生 ultralytics 训练布局
+从 SQLite 标注派生 ultralytics 训练布局
 （`images/ labels/ train/val + data.yaml`）。`yolo` 写检测框，
 `yolo-seg` 写 YOLO 分割多边形（同时支持 COCO polygon 与 RLE 掩码，缺失掩码时
 回退为 bbox 矩形；`--simplify` 可选 Douglas-Peucker 简化，减少顶点数）。
@@ -397,27 +408,33 @@ assistlabel help models download  # 多级子命令
 
 ### 2.x v2 架构：SQLite/WAL + 统一调度
 
-- **主状态/标注存储**：`out_dir/state.sqlite3`（SQLite WAL）。
+- **主状态/标注存储**：`out_dir/state.sqlite3`（SQLite WAL）是默认唯一持久化存储，不再自动复制
+  `annotations.json`/`annotations.jsonl`/`manifest.jsonl` 三份文件。
   - 表：`images`（图像元数据/`total_objects`）、`tasks`（逐图逐任务状态、耗时、错误与扩展 JSON）、
-    `annotations`（每图 COCO fragment，按 `file_name` 唯一）、`phase_stats`、`meta`（schema/兼容导出 stamp）。
+    `annotations`（每图 COCO fragment，按 `file_name` 唯一；`payload` 使用 zlib level 1 压缩并带
+    `encoding` 标记，压缩率不高时保留原始字节，读取兼容旧未压缩行）、`phase_stats`、`meta`（schema/类别/stamp）。
   - 每个 detect 结果与 `detect=done` 状态在同一事务提交；depth 任务 `mark` 也是独立 WAL 事务；
     崩溃后由 SQLite 恢复，`--resume` 不再扫描/压缩 JSONL 日志。批量 detect 写入使用单事务
-    `record_detect_batch`。
-  - 兼容导出：阶段/运行结束会把 SQLite 内容流式导出为 `manifest.jsonl`、`annotations.jsonl`、
-    `annotations.json`（以及 `run_stats.json` 保持旧格式），供 `verify/viz/validate/export` 及旧工具使用；
-    若外部修改了兼容 `manifest.jsonl`/`annotations.jsonl`，下次打开 store 会按 mtime/size 自动同步回 SQLite
-    （兼容 v1 手工修复/测试流程）。
+    `record_detect_batch`；WAL 配置 `journal_size_limit`、`wal_autocheckpoint`，`save()` 执行
+    `wal_checkpoint(TRUNCATE)` 回收 WAL。
+  - 磁盘占用：128 图真实 SAM3 标注（raw journal 19.3MB）zlib 压缩后约 6.1MB（3.15×）；8 图真实
+    v2.0 三文件共 4.5MB → v2.1 单 `state.sqlite3` 约 524KB（约 8.6× 减少）。
+  - 按需导出：`status`/`verify`/`validate`/`viz`/`export --format yolo|yolo-seg|labelme` 直接读 SQLite；
+    需要标准 COCO 时执行 `assistlabel export --format coco`；需要旧三文件时设 `compat_exports: true`
+    或在代码里调用 `RunStore.export_manifest/export_journal/export_coco`。
   - 旧输出目录首次用 v2 打开且无 `state.sqlite3` 时自动从 legacy `manifest.jsonl`/`annotations.jsonl`
-    （或 `annotations.json`）迁移；也可显式配置 `storage: jsonl` 继续使用 v1 三文件存储。
+    （或 `annotations.json`）迁移；也可显式配置 `storage: jsonl` 继续使用 v1 三文件存储；
+    旧兼容文件存在且被外部修改时仍会在打开时按 mtime/size 同步回 SQLite。
 - **统一调度器**：`core/scheduler.py`
   - `build_work_plan(cfg, state, tasks, images, resume, can_parallel=...)` 统一计算各任务 pending、
     skipped、活动任务和 depth/detect 并行策略（基于 SQLite/legacy 状态，不再各处重复实现）。
   - `UnifiedScheduler` 统一管理并发 CPU 预算（并行时各半）、共享解码/阶段执行、
     sibling 取消（任一阶段异常/Ctrl+C 立即通知另一阶段优雅退出）和失败计数汇总；
     `run_pipeline` 的并行分支与单任务分支均消费同一 `WorkPlan`。
-- **兼容性**：`storage: sqlite` 为 v2 默认；`storage: jsonl` 保留 v1 行为。分片 shard 同样写 SQLite 并导出
-  兼容文件，`merge-shards` 后可被 v2 自动迁移/续跑。SQLite busy timeout + 独立连接锁（`manifest.jsonl.lock`）
-  继续防止并发 run 互相覆盖。
+- **兼容性与分片**：`storage: sqlite` 为 v2 默认；`storage: jsonl` 保留 v1 行为。分片 shard 写各自
+  `state.sqlite3`，`merge-shards` 直接合并 SQLite（`merge_from_store`，过滤过期 ontology 并保留压缩
+  payload），不再依赖 legacy 文件中转；`compat_exports: true` 时才额外导出旧文件。SQLite busy timeout +
+  独立连接锁（`manifest.jsonl.lock`）继续防止并发 run 互相覆盖。
 
 ---
 
@@ -614,8 +631,10 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > - 本轮 PNG 后端与 depth-only 降分辨率 JPEG：见上方性能段实测（PNG 写盘约 2×；
 >   深度 PNG 读约 -7%；depth-only 64 图含加载 -6.5%；降分辨率 JPEG 深度误差 ~1%）。
 > - v2 SQLite/WAL 存储：2000 次 `mark` 顺序写入 0.63s（约 0.32ms/次，含 fsync/WAL 事务），
->   4 线程并发 1000 次 0.32s；detect 批量结果走单事务 `record_detect_batch`。legacy JSONL
->   仍可用于对照/兼容。
+>   4 线程并发 1000 次 0.32s；detect 批量结果走单事务 `record_detect_batch`。压缩与去掉自动
+>   兼容副本后，8 图真实标注三文件 4.5MB → 单 `state.sqlite3` 524KB（约 8.6×）；128 图真实
+>   journal 19.3MB zlib level1 压缩到 6.1MB（3.15×）。默认不写 `annotations.json` 等副本，
+>   需要时 `assistlabel export --format coco` 生成。
 > - `manifest.save()`（50k 记录）：序列化移出锁后并发 `mark()` 最大阻塞 186ms→约 50ms，
 >   顺序保存因浅拷贝 228ms→284ms（每阶段一次，换写线程不卡顿）。
 > - depth-only JPEG 降分辨率解码评估：1080p JPEG full 6.28ms → half 3.91ms
@@ -665,7 +684,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 320 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 323 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

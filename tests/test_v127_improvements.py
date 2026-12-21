@@ -240,13 +240,20 @@ def test_verify_catches_malformed_annotations_and_suspicious_depth(tmp_path):
     assert run_pipeline(cfg, ["depth", "detect"], resume=False).failed == 0
     assert verify_outputs(cfg) == []
 
-    coco_path = cfg.dataset.out_dir / "annotations.json"
-    coco = json.loads(coco_path.read_text(encoding="utf-8"))
-    bad = coco["annotations"][0]
-    bad["category_id"] = 999
-    bad["bbox"] = [0, 0, 0, 5]
-    bad["segmentation"] = {"bad": 1}
-    coco_path.write_text(json.dumps(coco), encoding="utf-8")
+    from assistlabel.core.store import RunStore, store_path
+    from assistlabel.io.dataset import relative_image_name
+
+    store = RunStore(store_path(cfg.dataset.out_dir))
+    try:
+        rel = relative_image_name(str(scan_images(raw)[0]), cfg.dataset.image_dir)
+        frag = store.get_annotation(rel)
+        bad = frag["annotations"][0]
+        bad["category_id"] = 999
+        bad["bbox"] = [0, 0, 0, 5]
+        bad["segmentation"] = {"bad": 1}
+        store.put_annotation(frag)
+    finally:
+        store.release()
 
     image = scan_images(raw)[0]
     depth_path = out_paths(cfg.dataset.out_dir, image, cfg.dataset.image_dir)["depth_png"]

@@ -124,8 +124,13 @@ def test_depth_params_change_requires_redo_depth(tmp_path):
         "depth": {"model": "mock-depth", "device": "cpu"},
     })
     assert run_pipeline(cfg, ["depth"], resume=False).failed == 0
-    manifest = Manifest(out_paths(cfg.dataset.out_dir, "x")["manifest"])
-    first = next(iter(manifest.records.values()))
+    from assistlabel.core.store import open_read_store
+    store = open_read_store(cfg.dataset.out_dir)
+    assert store is not None
+    try:
+        first = next(iter(store.records.values()))
+    finally:
+        store.release()
     assert first["tasks"]["depth"]["depth_params_hash"]
 
     cfg2 = _write_cfg(tmp_path, {

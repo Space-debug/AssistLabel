@@ -32,6 +32,7 @@ def project(tmp_path):
         yaml.safe_dump(
             {
                 "dataset": {"image_dir": "data/raw", "out_dir": "out"},
+                "compat_exports": True,
                 "tasks": ["depth"],
                 "depth": {
                     "model": "mock-depth",
@@ -75,6 +76,7 @@ def test_corrupt_image_isolated(tmp_path):
         yaml.safe_dump(
             {
                 "dataset": {"image_dir": "raw", "out_dir": "out"},
+                "compat_exports": True,
                 "tasks": ["depth"],
                 "depth": {"model": "mock-depth", "device": "cpu", "batch_size": 4},
             },
@@ -111,8 +113,14 @@ def test_verify_detects_torn_write_and_repairs(project):
     n = repair(project, issues)
     # two issues (corrupt png + missing meta) on the same image reset ONE entry
     assert n == len({(i.image, i.task) for i in issues}) == 1
-    manifest = Manifest(out_paths(project.dataset.out_dir, "x")["manifest"])
-    assert not manifest.is_done(str(images[1]), "depth")
+    from assistlabel.core.store import open_read_store
+
+    store = open_read_store(project.dataset.out_dir)
+    assert store is not None
+    try:
+        assert not store.is_done(str(images[1]), "depth")
+    finally:
+        store.release()
 
     # reprocess repaired entry; everything passes verification now
     run_pipeline(project, ["depth"], resume=True)

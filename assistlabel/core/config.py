@@ -315,6 +315,14 @@ class RunConfig(BaseModel):
         "state.sqlite3 with legacy JSON/COCO compatibility exports) or jsonl "
         "(v1 manifest.jsonl + annotations.jsonl + annotations.json)",
     )
+    compat_exports: bool = Field(
+        default=False,
+        description="Also write legacy manifest.jsonl / annotations.jsonl / "
+        "annotations.json files after/in the run (v1 compatibility). Default "
+        "false: state.sqlite3 is the sole default store; use "
+        "'assistlabel export --format coco' or export_manifest to materialize "
+        "legacy files on demand.",
+    )
     png_backend: str = Field(
         default="auto",
         description="PNG backend for depth encode/source decode: auto "

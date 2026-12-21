@@ -227,7 +227,7 @@ def test_apply_fragments_drop_names_removes_old_images_and_annotations():
     assert coco["annotations"] == []
 
 
-def _detect_project(tmp_path: Path, classes: dict | None = None):
+def _detect_project(tmp_path: Path, classes: dict | None = None, storage: str = "sqlite"):
     raw = tmp_path / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(11)
@@ -236,6 +236,7 @@ def _detect_project(tmp_path: Path, classes: dict | None = None):
     run_yaml = tmp_path / "run.yaml"
     cfg_data = {
         "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "storage": storage,
         "tasks": ["detect"],
         "detect": {
             "model": "mock-detect",
@@ -248,7 +249,7 @@ def _detect_project(tmp_path: Path, classes: dict | None = None):
 
 
 def test_rebuild_updates_classes_and_drops_stale_after_redo(tmp_path):
-    cfg, run_yaml = _detect_project(tmp_path, {"car": "car"})
+    cfg, run_yaml = _detect_project(tmp_path, {"car": "car"}, storage="jsonl")
     assert run_pipeline(cfg, ["detect"], resume=False).failed == 0
 
     # simulate an interrupted --redo-detect after an ontology change:
@@ -280,19 +281,24 @@ def test_rebuild_updates_classes_and_drops_stale_after_redo(tmp_path):
 
 # -- verify per-image checks ------------------------------------------------
 def test_verify_catches_missing_image_and_count_mismatch(tmp_path):
+    from assistlabel.core.store import RunStore, store_path
+
     cfg, _ = _detect_project(tmp_path)
     assert run_pipeline(cfg, ["detect"], resume=False).failed == 0
     assert verify_outputs(cfg) == []
 
-    coco_path = cfg.dataset.out_dir / "annotations.json"
-    coco = json.loads(coco_path.read_text(encoding="utf-8"))
-    drop_id = coco["images"][0]["id"]
-    keep_im = coco["images"][1]
-    # remove first image entirely; drop annotations of second but keep its image entry
-    coco["images"] = [im for im in coco["images"] if im["id"] != drop_id]
-    coco["annotations"] = [a for a in coco["annotations"] if a["image_id"] != drop_id and a["image_id"] != keep_im["id"]]
-    coco_path.write_text(json.dumps(coco), encoding="utf-8")
-
+    store = RunStore(store_path(cfg.dataset.out_dir))
+    try:
+        store._conn.execute(
+            "DELETE FROM annotations WHERE file_name=?", ("img0.png",)
+        )
+        key1 = next(
+            rec["image"] for rec in store.records.values()
+            if Path(rec["image"]).name == "img1.png"
+        )
+        store.mark(key1, "detect", "done", n_objects=0)
+    finally:
+        store.release()
     issues = verify_outputs(cfg)
     kinds = {(Path(i.image).name, i.kind) for i in issues}
     assert ("img0.png", "missing") in kinds
@@ -368,17 +374,26 @@ def test_run_pipeline_rejects_stale_ontology_and_recovers_with_redo(tmp_path):
 
     report = run_pipeline(cfg2, ["detect"], resume=True, redo_tasks=["detect"])
     assert report.failed == 0
-    coco = json.loads((cfg2.dataset.out_dir / "annotations.json").read_text(encoding="utf-8"))
-    assert len(coco["images"]) == 2
-    assert [c["name"] for c in coco["categories"]] == ["pedestrian"]
-    assert all(a["category_id"] == 1 for a in coco["annotations"])
+    from assistlabel.core.store import open_read_store
+    store = open_read_store(cfg2.dataset.out_dir)
+    assert store is not None
+    try:
+        assert len(store.list_annotation_images()) == 2
+        assert [c["name"] for c in store.get_categories()] == ["pedestrian"]
+        frags = list(store.iter_annotations())
+        assert all(
+            a["category_id"] == 1
+            for _name, frag in frags for a in frag["annotations"]
+        )
+    finally:
+        store.release()
     assert (cfg2.dataset.out_dir / "classes.txt").read_text(encoding="utf-8") == "pedestrian\n"
 
 
 def test_verify_loads_coco_once(tmp_path, monkeypatch):
     import assistlabel.verify as verify_mod
 
-    cfg, _ = _detect_project(tmp_path)
+    cfg, _ = _detect_project(tmp_path, storage="jsonl")
     assert run_pipeline(cfg, ["detect"], resume=False).failed == 0
     calls = []
     orig = verify_mod.iter_coco

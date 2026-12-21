@@ -68,8 +68,15 @@ def test_sqlite_store_wal_lock_rollback_and_exports(tmp_path):
         assert rec["tasks"]["detect"]["n_objects"] == 1
         assert store.annotation_count() == 1
         store.save()
-        assert (out / "manifest.jsonl").is_file()
+        assert not (out / "manifest.jsonl").exists()  # DB-only default
+        assert store.export_manifest(out / "manifest.jsonl").is_file()
         assert store.export_journal(out / "annotations.jsonl") == 1
+        # payload is compressed in the DB and decodes exactly
+        enc, size = store._conn.execute(
+            "SELECT encoding, length(payload) FROM annotations"
+        ).fetchone()
+        assert enc == 1
+        assert store.get_annotation("a.png")["annotations"][0]["score"] == 0.9
     finally:
         store.release()
 
@@ -110,9 +117,9 @@ def test_v2_sqlite_default_exports_resume_and_scheduler(tmp_path, monkeypatch):
     assert calls == [["depth", "detect"]]
     out = cfg.dataset.out_dir
     assert store_path(out).is_file()
-    assert (out / "manifest.jsonl").is_file()
-    assert (out / "annotations.jsonl").is_file()
-    assert (out / "annotations.json").is_file()
+    assert not (out / "manifest.jsonl").exists()
+    assert not (out / "annotations.jsonl").exists()
+    assert not (out / "annotations.json").exists()
     assert verify_outputs(cfg) == []
     assert verify_outputs(cfg, deep=True) == []
 
@@ -121,10 +128,24 @@ def test_v2_sqlite_default_exports_resume_and_scheduler(tmp_path, monkeypatch):
         assert store.summary()["tasks"]["depth"]["done"] == 2
         assert store.summary()["tasks"]["detect"]["done"] == 2
         assert store.annotation_count() == 2
+        assert store.get_categories() == [
+            {"id": 1, "name": "car", "supercategory": ""}
+        ]
     finally:
         store.release()
     report2 = run_pipeline(cfg, ["depth", "detect"], resume=True)
     assert report2.skipped == 2 and report2.processed == 0
+
+    # on-demand compatibility exports only when requested
+    from assistlabel.cli import app
+    from typer.testing import CliRunner
+
+    res = CliRunner().invoke(
+        app, ["export", "-c", str(tmp_path / "run.yaml"), "--format", "coco"]
+    )
+    assert res.exit_code == 0, res.output
+    coco = json.loads((out / "annotations.json").read_text(encoding="utf-8"))
+    assert len(coco["images"]) == 2 and len(coco["annotations"]) == 2
 
 
 def test_v2_jsonl_storage_still_supported_then_migrates(tmp_path):
@@ -155,8 +176,9 @@ def test_v2_jsonl_storage_still_supported_then_migrates(tmp_path):
 
 
 def test_v2_external_legacy_edit_syncs_into_store(tmp_path):
-    cfg, _ = _project(tmp_path, tasks=["depth"])
+    cfg, _ = _project(tmp_path, tasks=["depth"], compat_exports=True)
     run_pipeline(cfg, ["depth"], resume=False)
+    assert (cfg.dataset.out_dir / "manifest.jsonl").is_file()
     out_dir = cfg.dataset.out_dir
     images = scan_images(cfg.dataset.image_dir)
     manifest = Manifest(out_paths(out_dir, images[0])["manifest"])
@@ -252,3 +274,131 @@ def test_unified_scheduler_plan_parallel_and_cancellation(tmp_path):
     )
     assert isinstance(res2.first_exception, RuntimeError)
     assert res2.failures["detect"] == 0
+
+
+def test_v2_db_only_tools_work_without_legacy_files(tmp_path):
+    from typer.testing import CliRunner
+    from assistlabel.cli import app
+    from assistlabel.core.store import open_read_store
+    from assistlabel.qa import collect_stats
+    from assistlabel.runner import build_viz
+
+    cfg, cfg_path = _project(tmp_path)
+    report = run_pipeline(cfg, ["depth", "detect"], resume=False)
+    assert report.failed == 0
+    out = cfg.dataset.out_dir
+    assert not (out / "annotations.json").exists()
+    assert not (out / "annotations.jsonl").exists()
+    assert not (out / "manifest.jsonl").exists()
+    assert (out / "state.sqlite3").is_file()
+
+    counts = build_viz(cfg, ["semantic", "detect"])
+    assert counts["semantic"] == 2 and counts["detect"] == 2
+    stats = collect_stats(out)
+    assert stats["images"] == 2 and stats["class_counts"] == {"car": 2}
+    assert verify_outputs(cfg, deep=True) == []
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["status", "-c", str(cfg_path), "--json"])
+    assert res.exit_code == 0, res.output
+    res = runner.invoke(app, ["validate", "-c", str(cfg_path), "--sample", "2"])
+    assert res.exit_code == 0, res.output
+    # yolo-seg / labelme export from DB without materializing COCO
+    res = runner.invoke(app, ["export", "-c", str(cfg_path), "--format", "yolo-seg"])
+    assert res.exit_code == 0, res.output
+    assert (out / "ultralytics" / "data.yaml").is_file()
+    res = runner.invoke(app, ["export", "-c", str(cfg_path), "--format", "labelme"])
+    assert res.exit_code == 0, res.output
+    assert list((out / "labelme").glob("*.json"))
+    assert not (out / "annotations.json").exists()
+    # COCO materializes only when explicitly requested
+    res = runner.invoke(
+        app, ["export", "-c", str(cfg_path), "--format", "coco", "--output",
+              str(tmp_path / "custom_coco.json")]
+    )
+    assert res.exit_code == 0, res.output
+    coco = json.loads((tmp_path / "custom_coco.json").read_text(encoding="utf-8"))
+    assert len(coco["images"]) == 2 and len(coco["annotations"]) == 2
+
+
+def test_v2_payload_compression_and_compat_exports_opt_in(tmp_path):
+    from assistlabel.core.store import open_read_store
+
+    assert RunConfig.model_validate({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "depth": {},
+    }).compat_exports is False
+
+    cfg, _ = _project(tmp_path, compat_exports=True)
+    report = run_pipeline(cfg, ["depth", "detect"], resume=False)
+    assert report.failed == 0
+    out = cfg.dataset.out_dir
+    assert (out / "manifest.jsonl").is_file()
+    assert (out / "annotations.jsonl").is_file()
+    assert (out / "annotations.json").is_file()
+    store = open_read_store(out)
+    assert store is not None
+    try:
+        enc, raw_len, comp_len = store._conn.execute(
+            "SELECT encoding, length(payload), "
+            "length(payload) FROM annotations LIMIT 1"
+        ).fetchone()
+        assert enc in (0, 1)
+        # repetitive large annotations always compress
+        big = {
+            "image": {"file_name": "big.png", "width": 100, "height": 100},
+            "ontology_hash": "h",
+            "annotations": [{
+                "category_id": 1, "bbox": [1, 1, 20, 20],
+                "segmentation": [[1.0, 1.0] * 200],
+                "score": 0.9,
+            }],
+        }
+        store.put_annotation(big)
+        row = store._conn.execute(
+            "SELECT encoding, length(payload) FROM annotations "
+            "WHERE file_name='big.png'"
+        ).fetchone()
+        assert row[0] == 1
+        assert store.get_annotation("big.png") == big
+    finally:
+        store.release()
+
+
+def test_v2_sqlite_shards_merge_without_legacy_files(tmp_path):
+    from typer.testing import CliRunner
+    from assistlabel.cli import app
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(4):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth", "detect"],
+        "depth": {"model": "mock-depth", "device": "cpu"},
+        "detect": {
+            "model": "mock-detect", "device": "cpu",
+            "classes": {"car": "car"},
+        },
+    }, sort_keys=False), encoding="utf-8")
+    runner = CliRunner()
+    for i in range(2):
+        res = runner.invoke(app, [
+            "run", "-c", str(cfg_path),
+            "--shard-index", str(i), "--shard-count", "2",
+        ])
+        assert res.exit_code == 0, res.output
+    out = tmp_path / "out"
+    assert store_path(out / "shards" / "shard_0").is_file()
+    assert not (out / "shards" / "shard_0" / "manifest.jsonl").exists()
+    res = runner.invoke(app, ["merge-shards", "-c", str(cfg_path)])
+    assert res.exit_code == 0, res.output
+    assert store_path(out).is_file()
+    assert not (out / "annotations.json").exists()
+    assert not (out / "manifest.jsonl").exists()
+    cfg = load_run_config(cfg_path)
+    assert verify_outputs(cfg, deep=True) == []
+    report = run_pipeline(cfg, ["depth", "detect"], resume=True)
+    assert report.skipped == 4 and report.processed == 0

@@ -98,6 +98,7 @@ def _viz_project(tmp_path, nested: bool = False):
     cfg_path = tmp_path / "run.yaml"
     cfg_path.write_text(yaml.safe_dump({
         "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "compat_exports": True,
         "tasks": ["depth", "detect"],
         "depth": {"model": "mock-depth", "device": "cpu"},
         "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
@@ -337,6 +338,7 @@ def test_shard_limit_is_global(tmp_path):
     cfg_path = tmp_path / "run.yaml"
     cfg_path.write_text(yaml.safe_dump({
         "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "compat_exports": True,
         "tasks": ["detect"],
         "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
     }, sort_keys=False), encoding="utf-8")
@@ -662,6 +664,7 @@ def test_cli_run_batch_multiple_configs(tmp_path):
         cfg = d / "run.yaml"
         cfg.write_text(yaml.safe_dump({
             "dataset": {"image_dir": "raw", "out_dir": "out"},
+            "compat_exports": True,
             "tasks": ["detect"],
             "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},
         }, sort_keys=False), encoding="utf-8")
@@ -716,6 +719,7 @@ def test_verify_deep_catches_missing_journal_fragment(tmp_path):
     from assistlabel.verify import verify_outputs
 
     cfg, _ = _viz_project(tmp_path)
+    cfg.storage = "jsonl"
     runner_mod.run_pipeline(cfg, ["detect"], resume=False)
     assert verify_outputs(cfg, deep=True) == []
     journal = cfg.dataset.out_dir / "annotations.jsonl"
@@ -737,6 +741,7 @@ def test_cli_shards_and_merge(tmp_path):
     cfg_path = tmp_path / "run.yaml"
     cfg_path.write_text(yaml.safe_dump({
         "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "compat_exports": True,
         "tasks": ["depth", "detect"],
         "depth": {"model": "mock-depth", "device": "cpu"},
         "detect": {"model": "mock-detect", "device": "cpu", "classes": {"car": "car"}},

@@ -21,6 +21,7 @@ from rich.table import Table
 from . import __version__
 from .core.pipeline import ManifestLockedError
 from .core.resources import available_cpu_count, max_auto_workers
+from .core.store import open_read_store, store_path
 from .core.registry import ModelRegistry
 from .io.dataset import out_paths, scan_images
 
@@ -55,7 +56,8 @@ dataset:
   out_dir: "data/labeled"
   patterns: ["*.jpg", "*.jpeg", "*.png", "*.bmp"]
 
-# storage: sqlite             # v2 default WAL state.sqlite3 (+ legacy JSON/COCO exports); or jsonl (v1)
+# storage: sqlite             # v2 default WAL state.sqlite3 (sole store; exports on demand); or jsonl (v1)
+# compat_exports: false       # true = also write manifest.jsonl/annotations.jsonl/annotations.json after run
 tasks: [depth, detect]          # any of: depth / detect
 # parallel_tasks: auto         # depth/detect concurrency; auto = when CUDA has enough free VRAM
 # png_backend: auto            # PNG backend: auto (imagecodecs if installed, else opencv) / opencv / imagecodecs
@@ -684,7 +686,12 @@ def status(
         cfg.dataset.image_dir, cfg.dataset.patterns,
         exclude_dir=cfg.dataset.out_dir,
     )
-    manifest = Manifest(out_paths(cfg.dataset.out_dir, "x")["manifest"])
+    manifest = open_read_store(cfg.dataset.out_dir)
+    if manifest is None:
+        manifest = Manifest(out_paths(cfg.dataset.out_dir, "x")["manifest"])
+    elif getattr(cfg, "storage", "sqlite") == "jsonl":
+        manifest.release()
+        manifest = Manifest(out_paths(cfg.dataset.out_dir, "x")["manifest"])
     task_list = _parse_task_list(tasks, cfg.tasks)
     current = {str(im) for im in images}
     warnings: list[str] = []
@@ -777,7 +784,9 @@ def status(
         except Exception:  # noqa: BLE001
             assigned_sets = None
     for sd, s_idx in zip(sorted_shards, indices):
-        sm = Manifest(sd / "manifest.jsonl")
+        sm = open_read_store(sd)
+        if sm is None:
+            sm = Manifest(sd / "manifest.jsonl")
         meta_assigned: int | None = None
         meta_path = sd / "shard_meta.json"
         if meta_path.exists():
@@ -839,7 +848,11 @@ def status(
             ),
             "tasks": counts,
         })
+        if hasattr(sm, "release"):
+            sm.release()
 
+    if hasattr(manifest, "release"):
+        manifest.release()
     if as_json:
         typer.echo(json.dumps({
             "images": len(images),
@@ -938,7 +951,7 @@ def detect_config_changed(cfg: "RunConfig", manifest: "Manifest") -> bool:
 
 
 
-@app.command(help="Export labels: yolo=boxes, yolo-seg=segmentation polygons, labelme=X-AnyLabeling interop")
+@app.command(help="Export labels: coco=COCO JSON, yolo=boxes, yolo-seg=polygons, labelme=X-AnyLabeling")
 def export(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     fmt: str = typer.Option("yolo", "--format", help="yolo (boxes) | yolo-seg (polygons)"),
@@ -952,8 +965,12 @@ def export(
         0, "--workers",
         help="Parallel worker threads for exporting (0 = auto from CPU cores).",
     ),
+    output: Path = typer.Option(
+        None, "--output",
+        help="Output path for --format coco (default: <out_dir>/annotations.json).",
+    ),
 ):
-    """从 detect 的 COCO 标注导出 ultralytics 训练布局。
+    """从 SQLite 标注导出 COCO/ultralytics/labelme（COCO 仅在请求时生成）。
 
     detect/annotations.json 本身就是标准 COCO，可直接用 pycocotools 读取；
     yolo / yolo-seg 布局按需从此派生。
@@ -961,10 +978,9 @@ def export(
     from .io.annotations import export_ultralytics
 
     cfg = _load_cfg(config)
-    if fmt not in ("yolo", "yolo-seg", "labelme"):
+    if fmt not in ("coco", "yolo", "yolo-seg", "labelme"):
         err_console.print(
-            f"Unknown format: {fmt} (valid: yolo, yolo-seg, labelme; COCO "
-            "annotations and depth are produced natively by run)"
+            f"Unknown format: {fmt} (valid: coco, yolo, yolo-seg, labelme)"
         )
         raise typer.Exit(code=2)
     if simplify < 0 or simplify > 0.5:
@@ -975,42 +991,85 @@ def export(
         raise typer.Exit(code=2)
     n_workers = _auto_workers(workers)
 
-    coco_json = Path(cfg.dataset.out_dir) / "annotations.json"
-    if not coco_json.exists():
-        shard_dirs = _unmerged_shard_dirs(cfg)
-        if shard_dirs:
-            err_console.print(
-                f"{coco_json} not found; {len(shard_dirs)} unmerged shard(s) exist - "
-                f"run 'assistlabel merge-shards -c {config}' first"
-            )
-        else:
-            err_console.print(f"{coco_json} not found - run the detect task first")
-        raise typer.Exit(code=1)
-
     root_out = Path(cfg.dataset.out_dir)
-    if fmt == "labelme":
-        from .io.annotations import export_labelme
+    store = open_read_store(root_out)
+    categories = [
+        {"id": i + 1, "name": name, "supercategory": ""}
+        for i, name in enumerate(cfg.detect.classes)
+    ]
+    if fmt == "coco":
+        target = Path(output) if output is not None else (
+            root_out / "annotations.json"
+        )
+        if store is not None:
+            try:
+                store.export_coco(target, categories)
+            finally:
+                store.release()
+        elif (root_out / "annotations.json").exists():
+            if target.resolve() != (root_out / "annotations.json").resolve():
+                target.write_bytes((root_out / "annotations.json").read_bytes())
+        else:
+            err_console.print(
+                "No SQLite store or annotations.json found - run the detect task first"
+            )
+            raise typer.Exit(code=1)
+        console.print(f"COCO -> [cyan]{target}[/]")
+        return
 
-        out_dir = root_out / "labelme"
-        stats = export_labelme(
-            coco_json, out_dir, image_dir=cfg.dataset.image_dir,
+    import tempfile
+
+    temp_ctx = None
+    if store is not None:
+        temp_ctx = tempfile.TemporaryDirectory(prefix="assistlabel_export_")
+        coco_json = Path(temp_ctx.name) / "annotations.json"
+        try:
+            store.export_coco(coco_json, categories)
+        except Exception as exc:  # noqa: BLE001
+            temp_ctx.cleanup()
+            err_console.print(f"COCO export failed: {exc}")
+            raise typer.Exit(code=1) from exc
+        finally:
+            store.release()
+    else:
+        coco_json = root_out / "annotations.json"
+        if not coco_json.exists():
+            shard_dirs = _unmerged_shard_dirs(cfg)
+            if shard_dirs:
+                err_console.print(
+                    f"{coco_json} not found; {len(shard_dirs)} unmerged shard(s) exist - "
+                    f"run 'assistlabel merge-shards -c {config}' first"
+                )
+            else:
+                err_console.print(f"{coco_json} not found - run the detect task first")
+            raise typer.Exit(code=1)
+    try:
+        if fmt == "labelme":
+            from .io.annotations import export_labelme
+
+            out_dir = root_out / "labelme"
+            stats = export_labelme(
+                coco_json, out_dir, image_dir=cfg.dataset.image_dir,
+                workers=n_workers,
+            )
+            console.print(
+                f"LabelMe -> [cyan]{out_dir}[/]: images={stats['images']} "
+                f"shapes={stats['shapes']}"
+            )
+            return
+        out_dir = root_out / "ultralytics"
+        stats = export_ultralytics(
+            coco_json, out_dir, image_dir=cfg.dataset.image_dir, split=split,
+            seed=seed, segmentation=(fmt == "yolo-seg"), simplify=simplify,
             workers=n_workers,
         )
         console.print(
-            f"LabelMe -> [cyan]{out_dir}[/]: images={stats['images']} "
-            f"shapes={stats['shapes']}"
+            f"{fmt.upper()} -> [cyan]{out_dir}[/]: train={stats['train']} val={stats['val']} "
+            "(images/ labels/ data.yaml)"
         )
-        return
-    out_dir = root_out / "ultralytics"
-    stats = export_ultralytics(
-        coco_json, out_dir, image_dir=cfg.dataset.image_dir, split=split,
-        seed=seed, segmentation=(fmt == "yolo-seg"), simplify=simplify,
-        workers=n_workers,
-    )
-    console.print(
-        f"{fmt.upper()} -> [cyan]{out_dir}[/]: train={stats['train']} val={stats['val']} "
-        "(images/ labels/ data.yaml)"
-    )
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
 
 
 @app.command("viz", help="Generate/refresh viz (depth_viz/detect_viz/semantic_viz) from existing labels, no re-inference.")
@@ -1068,7 +1127,8 @@ def validate(
 
     cfg = _load_cfg(config)
     out_dir = Path(cfg.dataset.out_dir)
-    if _unmerged_shard_dirs(cfg) and not (out_dir / "annotations.json").exists():
+    has_store = store_path(out_dir).exists() and getattr(cfg, "storage", "sqlite") == "sqlite"
+    if _unmerged_shard_dirs(cfg) and not has_store and not (out_dir / "annotations.json").exists():
         console.print(
             f"[yellow]Unmerged shard outputs found under {out_dir / 'shards'}; "
             f"run 'assistlabel merge-shards -c {config}' before validate.[/]"
@@ -1107,7 +1167,7 @@ def verify(
     config: Path = typer.Option(Path("run.yaml"), "--config", "-c"),
     repair: bool = typer.Option(False, "--repair", help="Reset broken manifest entries for reprocessing."),
     as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
-    deep: bool = typer.Option(False, "--deep", help="Also cross-check annotations.jsonl journal fragments."),
+    deep: bool = typer.Option(False, "--deep", help="Also check SQLite integrity, payload/task consistency and source dimensions."),
     quick: bool = typer.Option(
         False, "--quick",
         help="Skip per-annotation geometry/structure checks (faster on large COCO files).",

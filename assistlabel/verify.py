@@ -25,6 +25,7 @@ from .io.annotations import fragment_store_iter, fragment_store_path, iter_coco
 from .io.dataset import (
     file_hash, image_dimensions, out_paths, relative_image_name,
 )
+from .core.store import open_read_store
 from .io.depth_io import imread_unchanged
 
 
@@ -43,6 +44,16 @@ def _manifest(cfg: RunConfig) -> Manifest:
 def verify_outputs(
     cfg: RunConfig, deep: bool = False, workers: int = 1, quick: bool = False
 ) -> list[Issue]:
+    store = None
+    if getattr(cfg, "storage", "sqlite") == "sqlite":
+        store = open_read_store(cfg.dataset.out_dir)
+    if store is not None:
+        try:
+            return _verify_outputs_store(
+                cfg, store, deep=deep, workers=workers, quick=quick
+            )
+        finally:
+            store.release()
     manifest = _manifest(cfg)
     issues: list[Issue] = []
     detect_done: list[tuple[str, dict]] = []
@@ -69,6 +80,189 @@ def verify_outputs(
         ))
         if deep:
             issues.extend(_verify_journal(cfg, detect_done, workers=workers))
+    return issues
+
+
+def _verify_outputs_store(
+    cfg: RunConfig, store, *, deep: bool = False, workers: int = 1,
+    quick: bool = False,
+) -> list[Issue]:
+    issues: list[Issue] = []
+    detect_done: list[tuple[str, dict]] = []
+    depth_done: list[tuple[str, dict]] = []
+    for rec in store.records.values():
+        tasks = rec.get("tasks", {})
+        if tasks.get("depth", {}).get("status") == STATUS_DONE:
+            depth_done.append((rec["image"], rec))
+        if tasks.get("detect", {}).get("status") == STATUS_DONE:
+            detect_done.append((rec["image"], rec))
+    workers = max(1, int(workers))
+    if depth_done:
+        if workers > 1 and len(depth_done) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for res in pool.map(lambda item: _verify_depth(cfg, *item), depth_done):
+                    issues.extend(res)
+        else:
+            for key, rec in depth_done:
+                issues.extend(_verify_depth(cfg, key, rec))
+    if detect_done:
+        issues.extend(_verify_detect_store(
+            cfg, store, detect_done, workers=workers,
+            validate_annotations=not quick, deep=deep,
+        ))
+    return issues
+
+
+def _verify_detect_store(
+    cfg: RunConfig, store, records: list[tuple[str, dict]],
+    *, workers: int = 1, validate_annotations: bool = True,
+    deep: bool = False,
+) -> list[Issue]:
+    issues: list[Issue] = []
+    builtin_cats = list(cfg.detect.classes)
+    stored_cats = store.get_categories()
+    if builtin_cats:
+        category_ids = set(range(1, len(builtin_cats) + 1))
+    else:
+        category_ids = {
+            c.get("id") for c in stored_cats if isinstance(c, dict)
+        }
+    hash_tasks: list[tuple[int, str, str]] = []
+    dims_tasks: list[tuple[int, str, Path, tuple[int, int]]] = []
+    prepared = []
+    for i, (key, rec) in enumerate(records):
+        entry = rec.get("tasks", {}).get("detect", {})
+        rel = relative_image_name(key, cfg.dataset.image_dir)
+        frag = None
+        try:
+            frag = store.get_annotation(rel)
+        except Exception as exc:  # noqa: BLE001 - corrupt compressed/JSON payload
+            issues.append(Issue(
+                key, "detect", "corrupt",
+                f"annotation payload unreadable: {exc}",
+            ))
+            continue
+        if frag is None:
+            issues.append(Issue(
+                key, "detect", "missing",
+                f"annotation fragment {rel} not found in state store",
+            ))
+            continue
+        expected = entry.get("n_objects")
+        stored_hash = entry.get("source_image_hash")
+        prepared.append((i, key, rel, frag, entry, expected))
+        source = Path(key)
+        if stored_hash and source.exists():
+            hash_tasks.append((i, key, stored_hash))
+        if deep:
+            dims_tasks.append((i, key, source, (
+                int((frag.get("image") or {}).get("width", 0) or 0),
+                int((frag.get("image") or {}).get("height", 0) or 0),
+            )))
+
+    stale_by_idx: dict[int, Issue] = {}
+
+    def _check_stale(task: tuple[int, str, str]) -> None:
+        idx, key, stored_hash = task
+        try:
+            changed = file_hash(key) != stored_hash
+        except OSError:
+            changed = False
+        if changed:
+            stale_by_idx[idx] = Issue(
+                key, "detect", "stale", "source image changed since labeling",
+            )
+
+    if hash_tasks:
+        if workers > 1 and len(hash_tasks) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_check_stale, hash_tasks))
+        else:
+            for task in hash_tasks:
+                _check_stale(task)
+
+    dims_by_idx: dict[int, Issue] = {}
+
+    def _check_dims(task) -> None:
+        idx, key, source, (w, h) = task
+        if w <= 0 or h <= 0 or not source.exists():
+            return
+        dims = image_dimensions(source)
+        if dims is None:
+            return
+        sw, sh = dims
+        if (sw, sh) != (w, h):
+            dims_by_idx[idx] = Issue(
+                key, "detect", "mismatch",
+                f"annotation image size {w}x{h} differs from source {sw}x{sh}",
+            )
+
+    if dims_tasks:
+        if workers > 1 and len(dims_tasks) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_check_dims, dims_tasks))
+        else:
+            for task in dims_tasks:
+                _check_dims(task)
+
+    if deep:
+        try:
+            problems = store.integrity_check(quick=True)
+        except Exception as exc:  # noqa: BLE001
+            problems = [str(exc)]
+        if problems:
+            issues.append(Issue(
+                records[0][0], "detect", "corrupt",
+                "SQLite integrity check failed: " + "; ".join(problems[:3]),
+            ))
+
+    for i, key, rel, frag, entry, expected in prepared:
+        anns = frag.get("annotations")
+        if not isinstance(anns, list):
+            issues.append(Issue(
+                key, "detect", "invalid", "fragment annotations is not a list"
+            ))
+            anns = []
+        if isinstance(expected, int) and len(anns) != expected:
+            issues.append(Issue(
+                key, "detect", "mismatch",
+                f"manifest n_objects={expected} but store fragment has {len(anns)}",
+            ))
+        if validate_annotations:
+            image = frag.get("image") or {}
+            dims = (
+                int(image.get("width", 0) or 0),
+                int(image.get("height", 0) or 0),
+            )
+            invalid: list[str] = []
+            for ann in anns:
+                if not isinstance(ann, dict):
+                    invalid.append("annotation entry is not an object")
+                    continue
+                for problem in _annotation_problems(ann, category_ids, dims):
+                    if len(invalid) < 4:
+                        invalid.append(problem)
+            if invalid:
+                extra = len(invalid) - 3
+                detail = "; ".join(invalid[:3])
+                if extra > 0:
+                    detail += f"; ... (+{extra} more)"
+                issues.append(Issue(key, "detect", "invalid", detail))
+        stale = stale_by_idx.get(i)
+        if stale is not None:
+            issues.append(stale)
+        dims_issue = dims_by_idx.get(i)
+        if dims_issue is not None:
+            issues.append(dims_issue)
+        if deep:
+            for field in ("ontology_hash", "ontology_order_hash"):
+                h_entry = entry.get(field)
+                h_frag = frag.get(field)
+                if h_entry and h_frag and h_entry != h_frag:
+                    issues.append(Issue(
+                        key, "detect", "mismatch",
+                        f"task {field} differs from annotation fragment",
+                    ))
     return issues
 
 
@@ -517,12 +711,24 @@ def _verify_detect_all(
 
 
 def repair(cfg: RunConfig, issues: list[Issue]) -> int:
-    """Clear broken manifest entries; returns how many were reset.
+    """Clear broken task entries; returns how many were reset.
 
     Cleared tasks are re-executed by the next ``assistlabel run --resume``.
     """
     if not issues:
         return 0
+    if getattr(cfg, "storage", "sqlite") == "sqlite":
+        store = open_read_store(cfg.dataset.out_dir)
+        if store is not None:
+            try:
+                changed = 0
+                for issue in issues:
+                    if store.delete_task(issue.image, issue.task):
+                        changed += 1
+                store.save()
+                return changed
+            finally:
+                store.release()
     manifest = _manifest(cfg)
     changed = 0
     for issue in issues:

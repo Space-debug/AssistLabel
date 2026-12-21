@@ -30,6 +30,7 @@ def _project(tmp_path):
     run_yaml.write_text(
         yaml.safe_dump({
             "dataset": {"image_dir": "raw", "out_dir": "out"},
+            "storage": "jsonl",
             "tasks": ["detect"],
             "detect": {"model": "mock-detect", "device": "cpu",
                        "classes": {"car": "car"}},

@@ -47,6 +47,7 @@ def test_e2e_nested_dataset_no_collision(tmp_path):
     run_yaml = tmp_path / "run.yaml"
     run_yaml.write_text(yaml.safe_dump({
         "dataset": {"image_dir": "data/raw", "out_dir": "out"},
+        "compat_exports": True,
         "tasks": ["depth"],
         "depth": {"model": "mock-depth", "device": "cpu"},
     }), encoding="utf-8")
