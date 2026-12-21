@@ -1205,17 +1205,27 @@ def make_depth_writer(
 def _depth_write_worker(
     write: Callable[..., dict[str, Any]], manifest: Manifest,
     image_path: Path, result: dict[str, Any],
-) -> tuple[str, bool, str | None]:
-    """Runs inside the write pool: write outputs, then mark the manifest."""
+):
+    """Runs inside the write pool: write outputs, then mark the manifest.
+
+    With the SQLite store the manifest mark is returned to ``_DepthPhase`` and
+    applied via one batched transaction per collected group (``mark_many``);
+    legacy JSONL manifests are marked immediately as before.
+    """
+    deferred = hasattr(manifest, "mark_many")
     try:
         extra = write(image_path, result)
         if isinstance(result, dict) and "_seconds" in result:
             extra.setdefault("seconds", result["_seconds"])
+        if deferred:
+            return str(image_path), True, None, extra
         manifest.mark(str(image_path), "depth", STATUS_DONE, **extra)
         return str(image_path), True, None
     except Exception as exc:  # noqa: BLE001
         if _is_disk_full_error(exc):
             raise
+        if deferred:
+            return str(image_path), False, str(exc), None
         manifest.mark(str(image_path), "depth", STATUS_FAILED, error=str(exc))
         return str(image_path), False, str(exc)
 
@@ -1337,14 +1347,36 @@ class _DepthPhase:
     def _collect(self, futs: list[Future]) -> None:
         """Wait for a batch's writes, absorb outcomes, persist the manifest."""
         n = 0
+        deferred_marks: list[tuple[str, bool, str | None, dict | None]] = []
         for f in futs:
-            path, ok, err = f.result()
+            item = f.result()
+            if len(item) == 4:
+                path, ok, err, extra = item
+                deferred_marks.append((path, ok, err, extra))
+            else:
+                path, ok, err = item
             n += 1
             if ok:
                 self.report.processed += 1
             else:
                 self.phase_failed += 1
                 _add_failure(self.report, "depth", path, err)
+        if deferred_marks:
+            marks = [
+                (
+                    path, "depth",
+                    STATUS_DONE if ok else STATUS_FAILED,
+                    extra if ok else {"error": err},
+                )
+                for path, ok, err, extra in deferred_marks
+            ]
+            try:
+                self.manifest.mark_many(marks)
+            except Exception:
+                # Batch transaction failed: fall back to individual marks so
+                # non-fatal bookkeeping errors do not hide a good output file.
+                for path, task, status, extra in marks:
+                    self.manifest.mark(path, task, status, **extra)
         self.progress.advance(self.pid, n)
         if self.phase_failed:
             self.progress.update(

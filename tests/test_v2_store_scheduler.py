@@ -402,3 +402,27 @@ def test_v2_sqlite_shards_merge_without_legacy_files(tmp_path):
     assert verify_outputs(cfg, deep=True) == []
     report = run_pipeline(cfg, ["depth", "detect"], resume=True)
     assert report.skipped == 4 and report.processed == 0
+
+
+def test_store_mark_many_batches_and_rolls_back(tmp_path):
+    db = tmp_path / "state.sqlite3"
+    store = RunStore(db)
+    try:
+        n = store.mark_many([
+            ("/x/a.png", "depth", "done", {"seconds": 0.2, "depth_width": 24}),
+            ("/x/b.png", "depth", "done", {"seconds": 0.3, "depth_width": 24}),
+            ("/x/c.png", "depth", "failed", {"error": "boom"}),
+        ])
+        assert n == 3
+        assert store.is_done("/x/a.png", "depth")
+        assert store.is_done("/x/b.png", "depth")
+        assert store.task_status("/x/c.png", "depth") == "failed"
+        with pytest.raises(TypeError):
+            store.mark_many([
+                ("/x/d.png", "depth", "done", {"seconds": 0.1}),
+                ("/x/e.png", "depth", "done", {"bad": {1, 2}}),
+            ])
+        assert not store.is_done("/x/d.png", "depth")
+        assert not store.is_done("/x/e.png", "depth")
+    finally:
+        store.release()

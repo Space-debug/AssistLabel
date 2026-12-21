@@ -749,6 +749,53 @@ class RunStore:
             entry["error"] = error
         return entry
 
+    def mark_many(
+        self, items: list[tuple[str, str, str, dict[str, Any]]]
+    ) -> int:
+        """Apply multiple task marks in one SQLite transaction.
+
+        ``items`` is ``[(image_key, task, status, extra_dict), ...]``. Used by
+        the depth write phase to amortize WAL/fsync overhead across a batch of
+        completed writes.
+        """
+        if not items:
+            return 0
+        now = time.time()
+        prepared = []
+        for image_key, task, status, extra in items:
+            extra_copy = dict(extra or {})
+            seconds, error, extras_json = self._split_extra(extra_copy)
+            prepared.append((
+                str(image_key), str(task), str(status),
+                seconds, error, extras_json,
+            ))
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                for key, task, status, seconds, error, extras_json in prepared:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO images(key, file_name, updated) "
+                        "VALUES(?, ?, ?)",
+                        (key, Path(key).name, now),
+                    )
+                    self._conn.execute(
+                        "INSERT INTO tasks(image_key, task, status, seconds, error, "
+                        "extras, updated) VALUES(?,?,?,?,?,?,?) "
+                        "ON CONFLICT(image_key, task) DO UPDATE SET "
+                        "status=excluded.status, seconds=excluded.seconds, "
+                        "error=excluded.error, extras=excluded.extras, "
+                        "updated=excluded.updated",
+                        (key, task, status, seconds, error, extras_json, now),
+                    )
+                    self._conn.execute(
+                        "UPDATE images SET updated=? WHERE key=?", (now, key)
+                    )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+        return len(prepared)
+
     def get_record(self, image_key: str) -> dict[str, Any] | None:
         key = str(image_key)
         with self._mu:

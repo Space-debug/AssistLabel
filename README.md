@@ -413,10 +413,10 @@ assistlabel help models download  # 多级子命令
   - 表：`images`（图像元数据/`total_objects`）、`tasks`（逐图逐任务状态、耗时、错误与扩展 JSON）、
     `annotations`（每图 COCO fragment，按 `file_name` 唯一；`payload` 使用 zlib level 1 压缩并带
     `encoding` 标记，压缩率不高时保留原始字节，读取兼容旧未压缩行）、`phase_stats`、`meta`（schema/类别/stamp）。
-  - 每个 detect 结果与 `detect=done` 状态在同一事务提交；depth 任务 `mark` 也是独立 WAL 事务；
-    崩溃后由 SQLite 恢复，`--resume` 不再扫描/压缩 JSONL 日志。批量 detect 写入使用单事务
-    `record_detect_batch`；WAL 配置 `journal_size_limit`、`wal_autocheckpoint`，`save()` 执行
-    `wal_checkpoint(TRUNCATE)` 回收 WAL。
+  - 每个 detect 结果与 `detect=done` 状态在同一事务提交；depth 写盘批次通过
+    `mark_many` 合并为单事务（legacy manifest 仍逐条 mark）；崩溃后由 SQLite 恢复，
+    `--resume` 不再扫描/压缩 JSONL 日志。WAL 配置 `journal_size_limit`、`wal_autocheckpoint`，
+    `save()` 执行 `wal_checkpoint(TRUNCATE)` 回收 WAL。
   - 磁盘占用：128 图真实 SAM3 标注（raw journal 19.3MB）zlib 压缩后约 6.1MB（3.15×）；8 图真实
     v2.0 三文件共 4.5MB → v2.1 单 `state.sqlite3` 约 524KB（约 8.6× 减少）。
   - 按需导出：`status`/`verify`/`validate`/`viz`/`export --format yolo|yolo-seg|labelme` 直接读 SQLite；
@@ -684,7 +684,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 323 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 324 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
