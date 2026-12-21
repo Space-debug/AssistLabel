@@ -45,6 +45,34 @@ REQUIRED_FILES = [
 ]
 
 
+def _clear_sam3_transformers_caches() -> None:
+    """Clear transformers SAM3's module-level lru caches.
+
+    ``Sam3SinePositionEmbedding.build_sine_position_embedding`` and
+    ``Sam3DetrDecoder._get_coords`` cache device tensors (hundreds of MB of
+    GPU memory after a few batch shapes) globally; they survive
+    ``model = None`` and keep the memory allocated across engine unloads.
+    """
+    try:
+        from transformers.models.sam3 import modeling_sam3 as m
+    except Exception:  # noqa: BLE001 - optional/older transformers
+        return
+    for name in dir(m):
+        obj = getattr(m, name)
+        if not isinstance(obj, type) or getattr(obj, "__module__", "") != m.__name__:
+            continue
+        for val in list(getattr(obj, "__dict__", {}).values()):
+            candidate = val.__func__ if isinstance(val, (staticmethod, classmethod)) else val
+            for cell in getattr(candidate, "__closure__", ()) or ():
+                try:
+                    content = cell.cell_contents
+                except ValueError:
+                    continue
+                clear = getattr(content, "cache_clear", None)
+                if callable(clear):
+                    clear()
+
+
 def _compile_enabled() -> bool:
     """Opt-in torch.compile acceleration (``ASSISTLABEL_COMPILE=1``)."""
     value = os.environ.get("ASSISTLABEL_COMPILE", "").strip().lower()
@@ -409,6 +437,7 @@ class Sam3Engine(BaseEngine):
         self._fast_vision_repeat = False
         self._text_cache.clear()
         self._text_batch_cache.clear()
+        _clear_sam3_transformers_caches()
         # The monkeypatched bound methods (and optionally torch.compile)
         # form reference cycles; collect them before returning GPU memory to
         # the driver so a subsequent model load sees the freed VRAM.
@@ -593,6 +622,7 @@ class Sam3Engine(BaseEngine):
                 max_images = max(1, decode_batch // m_prompt)
                 for g_start in range(0, n_img, max_images):
                     g_end = min(g_start + max_images, n_img)
+                    group = range(g_start, g_end)
                     n_group = g_end - g_start
                     combined_vision = self._group_vision(
                         vision, g_start, g_end, m_prompt
