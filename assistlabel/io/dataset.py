@@ -116,17 +116,45 @@ def scan_images(
     excl_resolved = Path(exclude_dir).resolve() if exclude_dir is not None else None
     pats = [p.lower() for p in patterns] if patterns else None
     found: list[Path] = []
-    for p in root.rglob("*"):
-        if p.suffix.lower() not in IMAGE_SUFFIXES or not p.is_file():
-            continue
-        if pats is not None:
-            name = p.name.lower()
-            rel = p.relative_to(root).as_posix().lower()
-            if not any(fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel, pat) for pat in pats):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dir_path = Path(dirpath)
+        if excl_resolved is not None:
+            # prune excluded subtrees at directory level so generated outputs
+            # under image_dir are never walked (they can be huge)
+            try:
+                dir_res = dir_path.resolve()
+            except OSError:
+                dir_res = dir_path
+            if dir_res == excl_resolved or excl_resolved in dir_res.parents:
+                dirnames[:] = []
                 continue
-        if excl_resolved is not None and _is_under_resolved(p, excl_resolved):
-            continue
-        found.append(p)
+            keep = []
+            for d in dirnames:
+                child = dir_path / d
+                try:
+                    child_res = child.resolve()
+                except OSError:
+                    child_res = child
+                if child_res == excl_resolved or excl_resolved in child_res.parents:
+                    continue
+                keep.append(d)
+            dirnames[:] = keep
+        for name in filenames:
+            p = dir_path / name
+            if p.suffix.lower() not in IMAGE_SUFFIXES:
+                continue
+            if pats is not None:
+                nm = name.lower()
+                rel = p.relative_to(root).as_posix().lower()
+                if not any(fnmatch.fnmatch(nm, pat) or fnmatch.fnmatch(rel, pat) for pat in pats):
+                    continue
+            if not p.is_file():
+                continue
+            # directory pruning above handles normal subtrees; symlinked files
+            # pointing into the excluded tree are still filtered here
+            if excl_resolved is not None and p.is_symlink() and _is_under_resolved(p, excl_resolved):
+                continue
+            found.append(p)
     return sorted(found, key=lambda p: str(p).lower())
 
 
