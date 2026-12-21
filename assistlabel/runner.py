@@ -3643,6 +3643,34 @@ class _NullProgress:
         return None
 
 
+class _RichProgressAdapter:
+    """Map phase task descriptions onto rich Progress task ids with totals."""
+
+    def __init__(self, progress: Any, totals: dict[str, int]):
+        self._progress = progress
+        self._totals = dict(totals)
+
+    def add_task(
+        self, description: str, total: int | None = None, **kwargs: Any
+    ) -> Any:
+        key = str(description)
+        if total is None and key in self._totals:
+            total = int(self._totals[key])
+        return self._progress.add_task(description, total=total, **kwargs)
+
+    def advance(self, task_id: Any = 0, advance: int = 1) -> None:
+        self._progress.advance(task_id, advance)
+
+    def update(self, task_id: Any = 0, **kwargs: Any) -> None:
+        self._progress.update(task_id, **kwargs)
+
+    def remove_task(self, task_id: Any = 0) -> None:
+        try:
+            self._progress.remove_task(task_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class _NullProducer:
     """Placeholder producer for phase objects driven by the fused pipeline."""
 
@@ -3679,13 +3707,14 @@ class _ImageCentricPipeline:
         tasks: list[str],
         *,
         drop_stale_ontology: bool = False,
+        progress: Any | None = None,
     ):
         self.cfg = cfg
         self.manifest = manifest
         self.report = report
         self.engines = dict(engines)
         self.tasks = [t for t in tasks if t in self.engines]
-        self.progress = _NullProgress()
+        self.progress = progress if progress is not None else _NullProgress()
         self._producer = _NullProducer()
         self.depth_phase: _DepthPhase | None = None
         self.detect_phase: _DetectPhase | None = None
@@ -3787,6 +3816,16 @@ class _ImageCentricPipeline:
         self.report.failures.append(
             {"image": image_key, "task": task, "error": error}
         )
+        phase = (
+            self.depth_phase if task == "depth"
+            else self.detect_phase if task == "detect"
+            else None
+        )
+        if phase is not None:
+            try:
+                self.progress.advance(phase.pid, 1)
+            except Exception:  # noqa: BLE001 - progress is best effort
+                pass
 
     def _decode_one(
         self, path: Path, need_depth: bool = False
@@ -4287,6 +4326,8 @@ def _load_task_engine(
     registry: ModelRegistry,
     task: str,
     pending_images: int,
+    *,
+    announce: bool = False,
 ) -> BaseEngine:
     if task == "depth":
         return _load_engine(
@@ -4297,7 +4338,7 @@ def _load_task_engine(
                 "compile": cfg.depth.compile,
                 "compile_mode": cfg.depth.compile_mode,
             },
-            announce=False,
+            announce=announce,
             pending_images=pending_images,
         )
     if task == "detect":
@@ -4313,10 +4354,132 @@ def _load_task_engine(
                 "compile_mode": cfg.detect.compile_mode,
                 "validate_prompts": list(cfg.detect.class_prompts.values()),
             },
-            announce=False,
+            announce=announce,
             pending_images=pending_images,
         )
     raise EngineError(f"Unknown task: {task}")
+
+
+def _should_use_fused_pipeline(
+    cfg: RunConfig,
+    tasks: list[str],
+    pending_by_task: dict[str, list[Path]],
+    shard_count: int,
+    manifest: Any,
+) -> bool:
+    """Resolve single-process ``pipeline: auto/phased/fused`` policy."""
+    mode = str(getattr(cfg, "pipeline", "auto") or "auto").strip().lower()
+    if not any(pending_by_task.get(t) for t in tasks):
+        return False
+    sqlite_ok = (
+        getattr(cfg, "storage", "sqlite") == "sqlite"
+        and shard_count == 1
+        and hasattr(manifest, "replace_work_items")
+    )
+    if mode == "fused":
+        if not sqlite_ok:
+            raise EngineError(
+                "pipeline: fused requires storage: sqlite and shard_count=1"
+            )
+        return True
+    if mode != "auto":
+        return False
+    if not sqlite_ok:
+        return False
+    # Explicit parallel_tasks true/false keeps the existing phase-bridge or
+    # serial behavior for backward compatibility/tests.
+    if getattr(cfg, "parallel_tasks", "auto") != "auto":
+        return False
+    if not (pending_by_task.get("depth") and pending_by_task.get("detect")):
+        return False
+    if not (
+        _is_cuda_device(cfg.depth.device)
+        and _is_cuda_device(cfg.detect.device)
+    ):
+        return False
+    return _can_load_both_engines(cfg, ["depth", "detect"])
+
+
+def _run_single_process_fused(
+    cfg: RunConfig,
+    tasks: list[str],
+    pending_by_task: dict[str, list[Path]],
+    manifest: RunStore,
+    report: RunReport,
+    registry: ModelRegistry,
+    unload_engines: bool,
+    columns: tuple,
+) -> None:
+    """Run the v3 image-centric fused pipeline in the current process."""
+    active_tasks = [t for t in tasks if pending_by_task.get(t)]
+    if not active_tasks:
+        return
+    if "detect" in active_tasks and cfg.detect.seg_format == "rle":
+        _check_rle_dependency()
+    engines: dict[str, BaseEngine] = {}
+    queue_created = False
+    phase_elapsed = 0.0
+    try:
+        for task in active_tasks:
+            engines[task] = _load_task_engine(
+                cfg, registry, task, len(pending_by_task[task]),
+                announce=True,
+            )
+        _log_effective_phase(
+            cfg,
+            depth_engine=engines.get("depth"),
+            detect_engine=engines.get("detect"),
+            images=pending_by_task.get("depth") or None,
+        )
+        items = [
+            (str(im), task, _shard_weight(im))
+            for task in active_tasks for im in pending_by_task[task]
+        ]
+        manifest.replace_work_items(items)
+        queue_created = True
+        totals = {task: len(pending_by_task[task]) for task in active_tasks}
+        phase_t0 = time.perf_counter()
+        with Progress(*columns, console=console) as progress:
+            adapter = _RichProgressAdapter(progress, totals)
+            pipeline = _ImageCentricPipeline(
+                cfg, manifest, report, engines, active_tasks,
+                progress=adapter,
+            )
+            try:
+                pipeline.run(
+                    manifest, f"local-{os.getpid()}",
+                    claim_task=None if len(active_tasks) == 2 else active_tasks[0],
+                    lease_seconds=300.0,
+                )
+            finally:
+                phase_elapsed = time.perf_counter() - phase_t0
+        if phase_elapsed > 0:
+            try:
+                with manifest._mu:
+                    rows = manifest._conn.execute(
+                        "SELECT wi.task, COUNT(*) FROM work_items wi "
+                        "JOIN tasks t ON t.image_key=wi.image_key "
+                        "AND t.task=wi.task WHERE t.status=? GROUP BY wi.task",
+                        (STATUS_DONE,),
+                    ).fetchall()
+                for task_name, count in rows:
+                    if int(count or 0) > 0:
+                        manifest.record_phase_stats(
+                            str(task_name), int(count), round(phase_elapsed, 4)
+                        )
+            except Exception:  # noqa: BLE001 - stats best effort
+                pass
+    finally:
+        if queue_created:
+            try:
+                manifest.clear_work_items()
+            except Exception:  # noqa: BLE001
+                pass
+        if unload_engines:
+            try:
+                unload_all_engines()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def run_dynamic_worker(
@@ -4949,11 +5112,32 @@ def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> No
         fragment_store_rewrite(journal_path, fragments)
 
 
+def _task_extras_dict(extras_json: str) -> dict[str, Any]:
+    try:
+        data = json.loads(extras_json or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def ontology_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
     """Detect records whose labels predate an ontology change."""
     current = _ontology_hash(cfg)
     current_order = _ontology_order_hash(cfg)
     count = 0
+    if hasattr(manifest, "iter_task_rows"):
+        rows = manifest.iter_task_rows(["detect"])
+        for _key, _task, status, _sec, _err, extras_json in rows:
+            if status != STATUS_DONE:
+                continue
+            entry = _task_extras_dict(extras_json)
+            if entry.get("ontology_hash") not in (None, current):
+                count += 1
+                continue
+            stored_order = entry.get("ontology_order_hash")
+            if stored_order is not None and stored_order != current_order:
+                count += 1
+        return count
     for rec in manifest.records.values():
         entry = rec.get("tasks", {}).get("detect", {})
         if entry.get("status") != STATUS_DONE:
@@ -4986,6 +5170,15 @@ def depth_params_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
     """Done depth records produced with a different depth model/process_res/half."""
     current = _depth_params_hash(cfg)
     count = 0
+    if hasattr(manifest, "iter_task_rows"):
+        rows = manifest.iter_task_rows(["depth"])
+        for _key, _task, status, _sec, _err, extras_json in rows:
+            if status != STATUS_DONE:
+                continue
+            entry = _task_extras_dict(extras_json)
+            if entry.get("depth_params_hash") not in (None, current):
+                count += 1
+        return count
     for rec in manifest.records.values():
         entry = rec.get("tasks", {}).get("depth", {})
         if entry.get("status") != STATUS_DONE:
@@ -5042,6 +5235,19 @@ def detect_params_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
     current = _detect_params_hash(cfg)
     current_geometry = _detect_geometry_hash(cfg)
     count = 0
+    if hasattr(manifest, "iter_task_rows"):
+        rows = manifest.iter_task_rows(["detect"])
+        for _key, _task, status, _sec, _err, extras_json in rows:
+            if status != STATUS_DONE:
+                continue
+            entry = _task_extras_dict(extras_json)
+            if entry.get("detect_params_hash") not in (None, current):
+                count += 1
+                continue
+            stored_geometry = entry.get("detect_geometry_hash")
+            if stored_geometry is not None and stored_geometry != current_geometry:
+                count += 1
+        return count
     for rec in manifest.records.values():
         entry = rec.get("tasks", {}).get("detect", {})
         if entry.get("status") != STATUS_DONE:
@@ -5239,6 +5445,16 @@ def run_pipeline(
         raise ValueError(
             f"Invalid shard {shard_index}/{shard_count}: need 0 <= index < count"
         )
+    if (
+        str(getattr(cfg, "pipeline", "auto") or "auto").strip().lower() == "fused"
+        and (
+            shard_count > 1
+            or getattr(cfg, "storage", "sqlite") != "sqlite"
+        )
+    ):
+        raise EngineError(
+            "pipeline: fused requires storage: sqlite and shard_count=1"
+        )
     registry = ModelRegistry.load()
     images = scan_images(
         cfg.dataset.image_dir, cfg.dataset.patterns,
@@ -5388,6 +5604,14 @@ def run_pipeline(
                     + " to refresh them consistently."
                 )
                 raise RuntimeError(msg)
+        if _should_use_fused_pipeline(
+            cfg, tasks, pending_by_task, shard_count, manifest
+        ):
+            _run_single_process_fused(
+                cfg, tasks, pending_by_task, manifest, report,
+                registry, unload_engines, columns,
+            )
+            return report
         detect_pending = bool(pending_by_task.get("detect"))
         preload_ok = (
             "depth" in tasks and detect_pending

@@ -241,6 +241,11 @@ assistlabel run -c run.yaml [选项]
 | `--shard-index I --shard-count N` | 手动分片（兼容/大批量离线）：按像素数/格式代价估算贪心均衡处理第 I/N 份图像，写入 `out_dir/shards/shard_I`，完成后用 `merge-shards` 合并；`--gpus` 已不再使用静态分片 |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
+单进程 `pipeline: auto`（默认）：真实 CUDA 且 depth/detect 双模型可同时驻留时自动走
+v3 image-centric 融合流水线（每图只解码/哈希一次、后台预取下一批、`fuse_depth` 内存深度
+直接融合，按 `uint16` 毫米量化语义对齐；进度与 `phase_stats` 与阶段式一致）；显存不足、
+单任务或显式 `parallel_tasks: true/false` 时仍走原阶段/并行桥路径。可设 `pipeline: fused`
+强制融合（要求 `storage: sqlite` 且非手动分片），或 `phased` 固定原阶段式。
 `parallel_tasks: auto`（默认）在 CUDA 显存充足时自动并发（同卡需总显存 ≥24GB
 且空闲 ≥16GB；分卡需每卡 ≥12GB 且空闲 ≥8GB；CPU/mock 配置不启用），
 也可显式写 `true/false` 或用 `--parallel-tasks` 强制开启。
@@ -323,10 +328,13 @@ assistlabel status -c run.yaml [--tasks depth,detect] [--json]
 ```
 
 按任务显示 done / failed / pending、平均耗时、实测 wall 耗时与 ETA（wall 速率
-来自 `run_stats.json`，包含解码/写盘等真实阶段耗时；旧项目没有该文件时回退到
-manifest 平均推理耗时）；存在未合并 shard 时显示各 shard 进度、剩余待处理量与 ETA；若类别定义、
-detect 参数或 depth 模型/`process_res`/`half` 在标注后变更，会提示用
-`--redo-detect` / `--redo-depth` 重刷。`--json` 输出机器可读进度（含警告与失败原因摘要）。
+来自 SQLite `phase_stats` / `run_stats.json`，包含解码/写盘等真实阶段耗时，v3 动态池也已
+写入；旧项目没有该文件时回退到 manifest 平均推理耗时）；SQLite 模式通过
+`(image_key, task)` keyset 分块流式读取 `tasks` 表（不再加载完整记录 dict），参数一致性
+检查也复用同一流式扫描，百万级记录内存保持常数级。存在未合并 shard 时显示各 shard 进度、
+剩余待处理量与 ETA；若类别定义、detect 参数或 depth 模型/`process_res`/`half` 在标注后
+变更，会提示用 `--redo-detect` / `--redo-depth` 重刷。`--json` 输出机器可读进度
+（含警告与失败原因摘要）。
 `verify` 同样支持 `--json`。
 
 ### 3.4 export — 导出训练格式
@@ -687,6 +695,11 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 >   逐位一致（score/box/mask 最大差异 0）；共享 GPU 环境多轮中位延迟约
 >   1230→1105ms（约 -10%，最佳 1096→1073ms），profile 中每批同步阻塞约 0.39s
 >   降至 0；`torch.compile` 路径已验证正常编译运行。
+> - v3.1 单进程融合与 status 流式聚合：普通单进程 `run`（无 `--gpus`）在 CUDA 显存满足
+>   双模型驻留时默认 `pipeline: auto` 进入 image-centric 融合流水线；真实 A100 4 图 × 8 提示
+>   单进程融合验证 `verify` 通过、`phase_stats` wall 0.57s/img（4 图实测，不含模型加载）；
+>   `iter_task_rows` keyset 流式扫描 100k task 行约 135ms，status/参数一致性检查不再反复
+>   构造完整 record dict。
 > - v3.0.1 动态队列/融合流水线修复：v3 200k `work_items` 行下 `claim_work_items` 约
 >   201ms→0.6~1.2ms，`work_status(task)` 约 13.7ms→0.04ms（物化计数器）；
 >   resume 会重试上次 failed 任务；DA3 预处理移入并行解码 worker（真实 1080p 约
@@ -748,7 +761,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 354 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 358 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

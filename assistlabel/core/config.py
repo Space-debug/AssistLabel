@@ -346,6 +346,23 @@ class RunConfig(BaseModel):
         if name not in ("auto", "opencv", "imagecodecs"):
             raise ValueError("png_backend must be auto, opencv, or imagecodecs")
         return name
+    pipeline: str = Field(
+        default="auto",
+        description="Single-process execution pipeline: auto (CUDA depth+detect "
+        "with both models fitting VRAM uses the v3 image-centric fused "
+        "pipeline; otherwise phased), phased (existing phase pipeline), or "
+        "fused (force image-centric fused; requires storage: sqlite and no "
+        "manual sharding).",
+    )
+
+    @field_validator("pipeline")
+    @classmethod
+    def _check_pipeline(cls, v: str) -> str:
+        name = str(v).strip().lower()
+        if name not in ("auto", "phased", "fused"):
+            raise ValueError("pipeline must be auto, phased, or fused")
+        return name
+
     parallel_tasks: bool | Literal["auto"] = Field(
         default="auto",
         description="Run depth and detect phases concurrently when both tasks "

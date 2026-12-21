@@ -59,7 +59,8 @@ dataset:
 # storage: sqlite             # v2 default WAL state.sqlite3 (sole store; exports on demand); or jsonl (v1)
 # compat_exports: false       # true = also write manifest.jsonl/annotations.jsonl/annotations.json after run
 tasks: [depth, detect]          # any of: depth / detect
-# parallel_tasks: auto         # 单进程 depth/detect 并发；auto = CUDA 空闲显存充足时开启
+# pipeline: auto               # 单进程执行管线：auto=CUDA 双模型可驻留时用 image-centric 融合；phased/fused 可强制
+# parallel_tasks: auto         # 单进程 depth/detect 阶段并发（pipeline=phased 或显式 true/false 时生效；auto 同上）
 #                              # 多卡动态池用 CLI --gpus N（自动选择 image-centric 融合/阶段回退）
 # png_backend: auto            # PNG backend: auto (imagecodecs if installed, else opencv) / opencv / imagecodecs
 
@@ -929,27 +930,58 @@ def status(
     wall_by_task = load_phase_wall_seconds(cfg.dataset.out_dir)
     rows = []
     failures: list[dict] = []
-    for task in task_list:
-        done = failed = 0
-        seconds = []
+    agg = {
+        task: {"done": 0, "failed": 0, "sec_sum": 0.0, "sec_n": 0}
+        for task in task_list
+    }
+    if hasattr(manifest, "iter_task_rows"):
+        # Single streaming SQL pass over task rows (no full record dicts).
+        for key, task, status, seconds, error, _extras in manifest.iter_task_rows(
+            task_list
+        ):
+            if key not in current:
+                continue
+            bucket = agg.get(task)
+            if bucket is None:
+                continue
+            if status == "done":
+                bucket["done"] += 1
+                if seconds is not None:
+                    bucket["sec_sum"] += float(seconds)
+                    bucket["sec_n"] += 1
+            elif status == "failed":
+                bucket["failed"] += 1
+                if len(failures) < 50:
+                    failures.append({
+                        "image": key, "task": task, "error": error,
+                    })
+    else:
         for rec in manifest.records.values():
             if rec.get("image") not in current:
                 continue
-            entry = rec.get("tasks", {}).get(task, {})
-            if entry.get("status") == "done":
-                done += 1
-                if entry.get("seconds") is not None:
-                    seconds.append(float(entry["seconds"]))
-            elif entry.get("status") == "failed":
-                failed += 1
-                if len(failures) < 50:
-                    failures.append({
-                        "image": rec.get("image"),
-                        "task": task,
-                        "error": entry.get("error"),
-                    })
+            entries = rec.get("tasks", {})
+            for task in task_list:
+                entry = entries.get(task, {})
+                bucket = agg[task]
+                if entry.get("status") == "done":
+                    bucket["done"] += 1
+                    if entry.get("seconds") is not None:
+                        bucket["sec_sum"] += float(entry["seconds"])
+                        bucket["sec_n"] += 1
+                elif entry.get("status") == "failed":
+                    bucket["failed"] += 1
+                    if len(failures) < 50:
+                        failures.append({
+                            "image": rec.get("image"),
+                            "task": task,
+                            "error": entry.get("error"),
+                        })
+    for task in task_list:
+        bucket = agg[task]
+        done = bucket["done"]
+        failed = bucket["failed"]
         pending = max(len(images) - done - failed, 0)
-        avg = sum(seconds) / len(seconds) if seconds else None
+        avg = bucket["sec_sum"] / bucket["sec_n"] if bucket["sec_n"] else None
         wall = wall_by_task.get(task)
         eta_rate = wall if wall is not None else avg
         eta = (
@@ -1131,12 +1163,28 @@ def detect_config_changed(cfg: "RunConfig", manifest: "Manifest") -> bool:
         _detect_params_hash,
         _ontology_hash,
         _ontology_order_hash,
+        _task_extras_dict,
     )
 
     current_ont = _ontology_hash(cfg)
     current_order = _ontology_order_hash(cfg)
     current_params = _detect_params_hash(cfg)
     current_geometry = _detect_geometry_hash(cfg)
+    if hasattr(manifest, "iter_task_rows"):
+        rows = manifest.iter_task_rows(["detect"])
+        for _key, _task, status, _sec, _err, extras_json in rows:
+            if status != "done":
+                continue
+            entry = _task_extras_dict(extras_json)
+            if entry.get("ontology_hash") not in (None, current_ont):
+                return True
+            if entry.get("ontology_order_hash") not in (None, current_order):
+                return True
+            if entry.get("detect_params_hash") not in (None, current_params):
+                return True
+            if entry.get("detect_geometry_hash") not in (None, current_geometry):
+                return True
+        return False
     for rec in manifest.records.values():
         entry = rec.get("tasks", {}).get("detect", {})
         if entry.get("status") != "done":

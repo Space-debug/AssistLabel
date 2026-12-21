@@ -1045,6 +1045,41 @@ class RunStore:
     def is_done(self, image_key: str, task: str) -> bool:
         return self.task_status(image_key, task) == STATUS_DONE
 
+    def iter_task_rows(
+        self, tasks: list[str] | set[str] | None = None,
+        *, chunk_size: int = 1024,
+    ) -> Iterator[tuple[str, str, str, float | None, str | None, str]]:
+        """Stream task status rows ``(image_key, task, status, seconds, error, extras)``.
+
+        Uses a ``(image_key, task)`` keyset cursor so status/parameter checks do
+        not materialize full per-image record dicts or rescan the images table;
+        memory stays O(chunk_size) even for million-image stores.
+        """
+        wanted = None if tasks is None else {str(t) for t in tasks}
+        chunk = max(1, int(chunk_size))
+        last_key = ""
+        last_task = ""
+        while True:
+            with self._mu:
+                rows = self._conn.execute(
+                    "SELECT image_key, task, status, seconds, error, extras "
+                    "FROM tasks WHERE (image_key, task) > (?, ?) "
+                    "ORDER BY image_key, task LIMIT ?",
+                    (last_key, last_task, chunk),
+                ).fetchall()
+            if not rows:
+                return
+            last_key = str(rows[-1][0])
+            last_task = str(rows[-1][1])
+            for key, task, status, seconds, error, extras in rows:
+                task_s = str(task)
+                if wanted is not None and task_s not in wanted:
+                    continue
+                yield (
+                    str(key), task_s, str(status), seconds, error,
+                    str(extras or "{}"),
+                )
+
     def summary(self) -> dict[str, Any]:
         with self._mu:
             images = int(
