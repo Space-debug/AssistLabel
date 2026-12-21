@@ -158,9 +158,14 @@ def unload_all_engines() -> None:
 
 
 def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device: str,
-                 half: bool, source: str, extra_params: dict | None = None) -> BaseEngine:
+                 half: bool, source: str, extra_params: dict | None = None,
+                 announce: bool = True) -> BaseEngine:
     """engine.load with a one-line status; reuses an already-loaded identical
-    checkpoint (e.g. consecutive configs in ``run-batch``)."""
+    checkpoint (e.g. consecutive configs in ``run-batch``).
+
+    ``announce=False`` suppresses status prints (used when preloading from a
+    background thread while another phase owns the progress bar).
+    """
     quiet_progress()  # before build_engine: engine module import reads env vars
     spec = registry.get(model_key)
     params = _engine_params(spec)
@@ -169,15 +174,18 @@ def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device
     engine = build_engine(spec.provider, spec.hf_id, params)
     sig = (str(device), bool(half), str(source))
     if _engine_loaded(engine) and getattr(engine, "_loaded_sig", None) == sig:
-        console.print(f"Reusing loaded model [cyan]{model_key}[/] ({spec.hf_id})")
+        if announce:
+            console.print(f"Reusing loaded model [cyan]{model_key}[/] ({spec.hf_id})")
         return engine
     if _engine_loaded(engine):
         _unload_engine(engine)
-    console.print(f"Loading model [cyan]{model_key}[/] ({spec.hf_id})...")
+    if announce:
+        console.print(f"Loading model [cyan]{model_key}[/] ({spec.hf_id})...")
     t0 = time.perf_counter()
     engine.load(device=device, half=half, source=source)
     engine._loaded_sig = sig
-    console.print(f"Model [cyan]{model_key}[/] loaded in {time.perf_counter() - t0:.1f}s")
+    if announce:
+        console.print(f"Model [cyan]{model_key}[/] loaded in {time.perf_counter() - t0:.1f}s")
     return engine
 
 
@@ -1514,6 +1522,9 @@ def run_pipeline(
             1 for im in images if all(manifest.is_done(str(im), t) for t in tasks)
         )
 
+    preload_thread: threading.Thread | None = None
+    preload_state: dict[str, Any] = {}
+
     try:
         # P2-2: cheap disk-space precheck, counting only images that still have
         # work to do so resuming a nearly-finished huge dataset is not blocked
@@ -1550,6 +1561,28 @@ def run_pipeline(
                     "; ".join(reasons) + " in run.yaml. "
                     "Rerun with --redo-detect to refresh them consistently."
                 )
+        def _preload_detect_engine() -> None:
+            try:
+                preload_state["engine"] = _load_engine(
+                    cfg, registry, cfg.detect.model, cfg.detect.device,
+                    cfg.detect.half, cfg.download.source,
+                    extra_params={
+                        "prompt_batch": cfg.detect.prompt_batch,
+                        "validate_prompts": list(cfg.detect.class_prompts.values()),
+                    },
+                    announce=False,
+                )
+            except Exception as exc:  # noqa: BLE001 - normal detect task retries/reports
+                preload_state["error"] = exc
+
+        detect_pending = (
+            "detect" in tasks
+            and any(not (resume and manifest.is_done(str(im), "detect")) for im in images)
+        )
+        preload_ok = (
+            "depth" in tasks and detect_pending
+            and tasks.index("depth") < tasks.index("detect")
+        )
         for task in tasks:
             pending = [im for im in images if not (resume and manifest.is_done(str(im), task))]
             if not pending:
@@ -1568,6 +1601,21 @@ def run_pipeline(
                     cfg.depth.half, cfg.download.source,
                     extra_params={"process_res": cfg.depth.process_res},
                 )
+                # High-VRAM cards can hold both models: overlap detect model
+                # loading with the depth phase instead of paying ~2s serially.
+                if (
+                    preload_ok
+                    and preload_thread is None
+                    and (_device_memory_gb(engine) or 0.0) >= 20.0
+                ):
+                    if cfg.detect.seg_format == "rle":
+                        _check_rle_dependency()
+                    preload_state.clear()
+                    preload_thread = threading.Thread(
+                        target=_preload_detect_engine, daemon=True,
+                        name="assistlabel-preload-detect",
+                    )
+                    preload_thread.start()
             elif task == "detect":
                 if cfg.detect.seg_format == "rle":
                     _check_rle_dependency()  # fail before loading the model
@@ -1599,9 +1647,21 @@ def run_pipeline(
                     progress.update(pid, description=f"{task} · {phase_failed} failed")
             # unload phase engines so the next phase can take the GPU (unless
             # the caller is a multi-config batch reusing loaded weights)
+            preloaded_detect = False
+            if preload_thread is not None:
+                preload_thread.join()
+                preload_thread = None
+                preloaded_detect = preload_state.get("engine") is not None
             if unload_engines:
-                unload_all_engines()
+                if preloaded_detect:
+                    # keep the preloaded detect engine for the next phase
+                    _unload_engine(engine)
+                else:
+                    unload_all_engines()
     finally:
+        if preload_thread is not None:
+            preload_thread.join()
+            preload_thread = None
         try:
             manifest.save()  # never lose resume state, even on Ctrl+C
         finally:

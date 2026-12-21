@@ -18,6 +18,7 @@ import errno
 import io
 import json
 import os
+import threading
 import types
 from pathlib import Path
 
@@ -1470,3 +1471,24 @@ def test_auto_detect_batching_prompt_and_decode_defaults(tmp_path):
     e_exp = engine(80, {"prompt_batch": 6})
     _auto_detect_batching(cfg, e_exp, 22)
     assert e_exp.params["prompt_batch"] == 6 and e_exp.params["decode_batch"] == 64
+
+
+def test_run_pipeline_preloads_detect_in_background_on_high_vram(tmp_path, monkeypatch):
+    cfg, _ = _viz_project(tmp_path)
+    calls = []
+    orig_load = runner_mod._load_engine
+
+    def spy_load(cfg_, registry, model_key, *args, **kwargs):
+        calls.append((model_key, kwargs.get("announce", True), threading.current_thread().name))
+        return orig_load(cfg_, registry, model_key, *args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "_load_engine", spy_load)
+    monkeypatch.setattr(runner_mod, "_device_memory_gb", lambda _engine: 80.0)
+    report = runner_mod.run_pipeline(cfg, ["depth", "detect"], resume=False)
+    assert report.failed == 0 and report.processed == 4
+    # detect engine was preloaded (quietly, off the main thread) during depth
+    preloads = [c for c in calls if c[0] == "mock-detect" and c[1] is False]
+    assert preloads and preloads[0][2] != "MainThread"
+    # depth model is unloaded before detect phase, detect results still complete
+    coco = json.loads((cfg.dataset.out_dir / "annotations.json").read_text(encoding="utf-8"))
+    assert len(coco["images"]) == 2 and len(coco["annotations"]) == 2
