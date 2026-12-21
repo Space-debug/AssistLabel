@@ -77,7 +77,7 @@ class DepthAnythingEngine(BaseEngine):
             self.device == "cuda"
             and next(self._model.parameters()).dtype == torch.bfloat16
         )
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16), torch.no_grad():
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             outputs = self._model(**inputs)
             pred = outputs.predicted_depth  # (B, h', w') or (h', w') for B=1
             if pred.ndim == 2:

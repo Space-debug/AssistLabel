@@ -225,7 +225,7 @@ class Sam3Engine(BaseEngine):
         out: list[Detection] = []
         errors: list[str] = []
         target = (image_rgb.shape[0], image_rgb.shape[1])
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
             try:
                 vision = self._vision_embedding(image_rgb)
             except Exception as exc:  # noqa: BLE001 - e.g. vision encoder OOM
@@ -288,11 +288,11 @@ class Sam3Engine(BaseEngine):
 
         torch = self._torch
         out: list[list[Detection]] = [[] for _ in images_rgb]
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
             inputs = self._processor(
                 images=list(images_rgb), return_tensors="pt"
             ).to(self.device)
-            with torch.no_grad():
+            with torch.inference_mode():
                 vision = self._model.get_vision_features(
                     pixel_values=inputs["pixel_values"]
                 )
@@ -331,7 +331,7 @@ class Sam3Engine(BaseEngine):
                     mask_rep = text_mask.repeat(
                         (n_group,) + (1,) * (text_mask.dim() - 1)
                     )
-                    with torch.no_grad():
+                    with torch.inference_mode():
                         outputs = self._model(
                             vision_embeds=combined_vision,
                             text_embeds=types.SimpleNamespace(pooler_output=pooled),
@@ -398,7 +398,7 @@ class Sam3Engine(BaseEngine):
 
         torch = self._torch
         out: list[list[Detection]] = []
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(self.device == "cuda")):
             i = 0
             while i < len(images_rgb):
                 # consecutive pairs on the same array share one vision encoding
@@ -433,7 +433,7 @@ class Sam3Engine(BaseEngine):
                 self._decode_one(vision, p, target, conf_thres, max_objects, nms_iou)
                 for p in chunk
             ]
-        with self._torch.no_grad():
+        with self._torch.inference_mode():
             outputs = self._model(
                 vision_embeds=self._repeat_vision(vision, len(chunk)),
                 text_embeds=text_embeds,
@@ -459,7 +459,7 @@ class Sam3Engine(BaseEngine):
     def _vision_embedding(self, image_rgb: np.ndarray) -> Any:
         """Run the vision encoder once for one image (the expensive part)."""
         inputs = self._processor(images=[image_rgb], return_tensors="pt").to(self.device)
-        with self._torch.no_grad():
+        with self._torch.inference_mode():
             return self._model.get_vision_features(pixel_values=inputs["pixel_values"])
 
     def _text_embedding(self, prompt: str) -> tuple:
@@ -468,7 +468,7 @@ class Sam3Engine(BaseEngine):
         if cached is None:
             inputs = self._processor(text=[prompt], return_tensors="pt").to(self.device)
             try:
-                with self._torch.no_grad():
+                with self._torch.inference_mode():
                     embeds = self._model.get_text_features(
                         input_ids=inputs["input_ids"],
                         attention_mask=inputs.get("attention_mask"),
@@ -550,7 +550,7 @@ class Sam3Engine(BaseEngine):
         conf_thres: float, max_objects: int, nms_iou: float,
     ) -> list[Detection]:
         text_embeds, text_mask = self._text_embedding(prompt)
-        with self._torch.no_grad():
+        with self._torch.inference_mode():
             outputs = self._model(
                 vision_embeds=vision,
                 text_embeds=text_embeds,
