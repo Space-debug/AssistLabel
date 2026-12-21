@@ -117,6 +117,7 @@ depth:
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
   # png_strategy: auto           # auto/default/filtered/rle/huffman/fixed（auto 按深度图平滑度自适应）
   # compile: false               # torch.compile（None=读 ASSISTLABEL_COMPILE 环境变量；缓存持久化）
+  # compile_mode: default      # torch.compile 模式（ASSISTLABEL_COMPILE_MODE；如 reduce-overhead）
 
 detect:
   model: "sam3"                  # 检测引擎
@@ -134,6 +135,7 @@ detect:
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false       # 可选 cv2 快速预处理（4K 约 7x 提速；启用前先核对检测 IoU）
   # compile: false               # torch.compile vision+model（None=环境变量；缓存持久化）
+  # compile_mode: default      # torch.compile 模式（ASSISTLABEL_COMPILE_MODE；如 reduce-overhead）
   prefetch: 2                    # 解码预取队列深度
   # prefetch_workers: 2          # 并行解码线程数；省略时按 CPU/内存自动（最多 16）
   # write_workers: 2             # COCO 片段编码/RLE 线程（默认 2；线程过多会与推理争用 CPU）
@@ -455,21 +457,26 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > 后台预加载 detect 模型，隐藏约 1~2s 的模型加载时间。detect 阶段的图像预处理
 > （processor）在后台预取线程中与上一批 GPU 推理重叠执行（双缓冲流水线），
 > mask 后处理按字节预算批量 D2H 传输（4K 按 96MB 临时显存预算动态缩小上采样
-> chunk；裁剪模式对面积 ≤25% 的 ROI 直接做 ROI-only 双线性插值，不再生成整张
-> 全分辨率 float/bool 掩码，阈值为 0.5 的掩码与全图插值逐像素一致）；
-> A100 22 类 128 图单卡全流程实测 38.9s → 37.9s。
+> chunk；裁剪模式对面积 ≤50% 的 ROI 做 ROI-only 双线性插值（大于 1024² 时按
+> 1024² 分块），不再生成整张全分辨率 float/bool 掩码；更大 ROI 单掩码回退全图
+> 插值，阈值 0.5 的掩码与全图插值逐像素一致）；A100 22 类 128 图单卡全流程实测
+> 38.9s → 37.9s。
 > 可选 `ASSISTLABEL_GPU_JPEG=1`：使用 torchvision/nvJPEG 在 GPU 上解码 JPEG
 > （A100 4K JPEG 解码+D2H 约 25ms vs CPU 约 70ms；首张有 CUDA 初始化开销，
 > nvJPEG 与 libjpeg-turbo 像素可能有少量差异，失败自动回退 CPU）。
 > depth PNG 编码 `png_strategy: auto` 按深度图平滑度自适应（平滑图 default/filtered
 > 比 RLE 更快且文件更小，高熵噪声图 RLE 更快）；并行任务共享解码现在也支持
 > 两阶段待处理列表部分重叠（resume 场景），并通过独立 mailbox 解耦队列背压；
-> 多 GPU 分片按像素数与 JPEG/PNG 格式代价加权；标注 journal 的 JSON 序列化已下沉
-> 到写线程池（ingest 线程只做顺序 append+fsync），可选 orjson 进一步加速。
+> 多 GPU 分片按像素数与 JPEG/PNG 格式代价加权，shard 写入 `shard_meta.json`
+> 记录实际 assigned 数量（`--limit` 下 status 的 shard ETA 仍准确）；detect 解码
+> 按预计代价大图优先调度；标注 journal 的 JSON 序列化已下沉到写线程池
+> （ingest 线程只做顺序 append+fsync），manifest 增量保存序列化移到锁外，
+> 可选 orjson 进一步加速。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
 > 计算 mask）；如需进一步启用内核融合，可在 run.yaml 设 `depth.compile: true` /
 > `detect.compile: true`（或 `ASSISTLABEL_COMPILE=1` 全局开关）使用
-> `torch.compile`，编译缓存默认持久化到 `~/.cache/assistlabel/torchinductor`
+> `torch.compile`，可用 `compile_mode` / `ASSISTLABEL_COMPILE_MODE` 指定
+> `reduce-overhead`/`max-autotune` 等模式，编译缓存默认持久化到 `~/.cache/assistlabel/torchinductor`
 > （可用 `TORCHINDUCTOR_CACHE_DIR` 覆盖）；SAM3 视觉编码器与 decoder、DA3 均只对首个完整 batch shape 做
 > 静态编译，约 30~60s；末尾不足一批或提示分块变化自动走 eager，编译失败自动回退
 > eager，避免反复重编译；实测 SAM3 视觉编码 8 图 410ms→280ms，约 -32%）；
@@ -525,7 +532,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 287 passed, 8 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 292 passed, 8 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

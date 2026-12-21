@@ -71,6 +71,7 @@ depth:
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
   # png_strategy: auto         # auto/default/filtered/rle/huffman/fixed (auto adapts to depth smoothness)
   # compile: false              # torch.compile (None = ASSISTLABEL_COMPILE env; cached under ~/.cache/assistlabel)
+  # compile_mode: default      # torch.compile mode (ASSISTLABEL_COMPILE_MODE env; e.g. reduce-overhead)
 
 detect:
   model: "{detect_model}"
@@ -88,6 +89,7 @@ detect:
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false     # optional cv2 SAM3 preprocessing (~7x faster on 4K; verify IoU first)
   # compile: false              # torch.compile vision+model (None = ASSISTLABEL_COMPILE env; cached)
+  # compile_mode: default      # torch.compile mode (ASSISTLABEL_COMPILE_MODE env; e.g. reduce-overhead)
   prefetch: 2                  # decoded images kept ready ahead of the GPU
   # prefetch_workers: 2        # parallel decode threads; omitted = auto (up to 16 by CPU/RAM)
   # write_workers: 2           # COCO fragment/RLE write threads (default 2; higher contends with inference)
@@ -695,9 +697,20 @@ def status(
             assigned_sets = None
     for sd, s_idx in zip(sorted_shards, indices):
         sm = Manifest(sd / "manifest.jsonl")
+        meta_assigned: int | None = None
+        meta_path = sd / "shard_meta.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                val = meta.get("assigned")
+                if isinstance(val, int) and val >= 0:
+                    meta_assigned = val
+            except (OSError, json.JSONDecodeError, AttributeError):
+                meta_assigned = None
         assigned = (
             assigned_sets[s_idx]
-            if assigned_sets is not None and s_idx is not None else None
+            if meta_assigned is None and assigned_sets is not None
+            and s_idx is not None else None
         )
         wall_map = load_phase_wall_seconds(sd)
         counts = {}
@@ -715,10 +728,12 @@ def status(
                         seconds.append(float(entry["seconds"]))
                 elif st == "failed":
                     failed += 1
-            pending = (
-                max(len(assigned) - done - failed, 0)
-                if assigned is not None else 0
-            )
+            if meta_assigned is not None:
+                pending = max(meta_assigned - done - failed, 0)
+            elif assigned is not None:
+                pending = max(len(assigned) - done - failed, 0)
+            else:
+                pending = 0
             avg = sum(seconds) / len(seconds) if seconds else None
             wall = wall_map.get(task)
             eta_rate = wall if wall is not None else avg
@@ -737,7 +752,10 @@ def status(
         shard_rows.append({
             "shard": sd.name,
             "images": len(sm.records),
-            "assigned": len(assigned) if assigned is not None else None,
+            "assigned": (
+                meta_assigned if meta_assigned is not None
+                else (len(assigned) if assigned is not None else None)
+            ),
             "tasks": counts,
         })
 

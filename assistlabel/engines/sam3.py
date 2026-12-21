@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 
 from ..core.engine import (
-    BaseEngine, Detection, EngineError, compile_setting,
+    BaseEngine, Detection, EngineError, compile_mode_setting, compile_setting,
     configure_compile_cache, weight_dtype,
 )
 from ..core.geometry import nms_boxes
@@ -113,9 +113,10 @@ class _ShapeBucketCompiledModel:
     surprising recompilation stalls on tail batches.
     """
 
-    def __init__(self, model: Any, compile_fn: Any):
+    def __init__(self, model: Any, compile_fn: Any, mode: str = "default"):
         self._model = model
         self._compile_fn = compile_fn
+        self._mode = mode
         self._compiled = None
         self._compiled_shape = None
         self._disabled = False
@@ -146,7 +147,7 @@ class _ShapeBucketCompiledModel:
         if not self._disabled and self._compiled_shape is None:
             try:
                 compiled = self._compile_fn(
-                    self._model, dynamic=False, mode="default"
+                    self._model, dynamic=False, mode=self._mode
                 )
                 result = compiled(**call_kwargs)
                 self._compiled = compiled
@@ -165,9 +166,10 @@ class _ShapeBucketCompiledCall:
     encoding (410ms -> 280ms for 8 images), with failures falling back eager.
     """
 
-    def __init__(self, fn: Any, compile_fn: Any):
+    def __init__(self, fn: Any, compile_fn: Any, mode: str = "default"):
         self._fn = fn
         self._compile_fn = compile_fn
+        self._mode = mode
         self._compiled = None
         self._compiled_shape = None
         self._disabled = False
@@ -193,7 +195,7 @@ class _ShapeBucketCompiledCall:
             if self._compiled is None:
                 try:
                     compiled = self._compile_fn(
-                        self._fn, dynamic=False, mode="default"
+                        self._fn, dynamic=False, mode=self._mode
                     )
                     result = compiled(*args, **kwargs)
                     self._compiled = compiled
@@ -338,10 +340,13 @@ class Sam3Engine(BaseEngine):
             configure_compile_cache()
             compiler = getattr(torch, "compile", None)
             if compiler is not None:
+                mode = compile_mode_setting(self.params)
                 self._vision_features = _ShapeBucketCompiledCall(
-                    raw_vision_fn, compiler
+                    raw_vision_fn, compiler, mode=mode
                 )
-                self._model = _ShapeBucketCompiledModel(self._model, compiler)
+                self._model = _ShapeBucketCompiledModel(
+                    self._model, compiler, mode=mode
+                )
 
     def _install_fast_mask_decoder(self) -> bool:
         """Replace ``Sam3MaskDecoder._embed_pixels`` with a broadcast version.
@@ -1494,44 +1499,66 @@ class Sam3Engine(BaseEngine):
         bot = v10 * (1 - wx) + v11 * wx
         return top * (1 - wy) + bot * wy
 
+    def _roi_mask_tiled(
+        self, probs_j: Any, h: int, w: int,
+        bbox: tuple[int, int, int, int],
+    ) -> Any:
+        """Thresholded ROI bool mask via tiled ROI-only interpolation (<1024² tiles)."""
+        x0, y0, x1, y1 = bbox
+        rh, rw = max(0, y1 - y0), max(0, x1 - x0)
+        if rh == 0 or rw == 0:
+            return self._torch.zeros((0, 0), dtype=self._torch.bool,
+                                     device=probs_j.device)
+        tile = 1024
+        if rh <= tile and rw <= tile:
+            return self._roi_bilinear(probs_j, h, w, y0, y1, x0, x1) > 0.5
+        out = self._torch.empty(
+            (rh, rw), dtype=self._torch.bool, device=probs_j.device
+        )
+        for ty in range(y0, y1, tile):
+            ey = min(ty + tile, y1)
+            for tx in range(x0, x1, tile):
+                ex = min(tx + tile, x1)
+                out[ty - y0:ey - y0, tx - x0:ex - x0] = (
+                    self._roi_bilinear(
+                        probs_j, h, w, ty, ey, tx, ex
+                    ) > 0.5
+                )
+        return out
+
     def _mask_rois_from_probs(
         self, probs: Any, h: int, w: int,
         bboxes: list[tuple[int, int, int, int] | None],
     ) -> list[tuple[Any, tuple[int, int, int, int]]]:
-        """Build cropped bool masks, using ROI-only interpolation for small ROIs.
+        """Build cropped bool masks, using ROI-only interpolation where possible.
 
-        Large ROIs (close-up objects covering most of the frame) fall back to
-        the regular full-frame F.interpolate path because four gathered ROI
-        tensors would use more memory than one full float mask.
+        ROIs up to half the frame use ROI-only (tiled above 1024²) so no full
+        float mask is materialized; close-up masks covering most of the frame
+        use one full F.interpolate per mask (still bounded to a single mask
+        instead of the old whole-chunk intermediate).
         """
-        torch = self._torch
         m = int(probs.shape[0])
         results: list[tuple[Any, tuple[int, int, int, int]]] = [
             (None, (0, 0, 0, 0)) for _ in range(m)
         ]
-        large: list[tuple[int, tuple[int, int, int, int]]] = []
         full_px = max(1, int(h) * int(w))
         for j, bbox in enumerate(bboxes):
             if bbox is None:
                 continue
             x0, y0, x1, y1 = bbox
-            roi_px = max(0, x1 - x0) * max(0, y1 - y0)
-            if roi_px * 4 <= full_px:
-                roi = self._roi_bilinear(
-                    probs[j], h, w, y0, y1, x0, x1
-                ) > 0.5
-                results[j] = (roi, bbox)
+            rw, rh = max(0, x1 - x0), max(0, y1 - y0)
+            if rw == 0 or rh == 0:
+                continue
+            if rw * rh * 2 <= full_px:
+                mask = self._roi_mask_tiled(probs[j], h, w, bbox)
             else:
-                large.append((j, bbox))
-        if large:
-            idx = [j for j, _bbox in large]
-            ups = torch.nn.functional.interpolate(
-                probs[idx][:, None], size=(h, w),
-                mode="bilinear", align_corners=False,
-            )[:, 0]
-            for pos, (j, bbox) in enumerate(large):
-                x0, y0, x1, y1 = bbox
-                results[j] = (ups[pos, y0:y1, x0:x1] > 0.5, bbox)
+                ups = self._torch.nn.functional.interpolate(
+                    probs[j:j + 1, None], size=(h, w),
+                    mode="bilinear", align_corners=False,
+                )[0, 0]
+                mask = ups[y0:y1, x0:x1] > 0.5
+                del ups
+            results[j] = (mask, bbox)
         return results
 
     def _postprocess(

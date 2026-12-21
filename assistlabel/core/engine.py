@@ -134,6 +134,14 @@ def compile_setting(params: dict | None, env_default: bool) -> bool:
     return bool(env_default)
 
 
+def compile_mode_setting(params: dict | None, env_default: str = "default") -> str:
+    """Explicit engine ``compile_mode`` > ASSISTLABEL_COMPILE_MODE > default."""
+    if isinstance(params, dict) and params.get("compile_mode"):
+        return str(params["compile_mode"]).strip() or env_default
+    value = os.environ.get("ASSISTLABEL_COMPILE_MODE", "").strip()
+    return value or env_default
+
+
 def weight_dtype(torch, device: str, half: bool):
     """Model weight dtype for the requested precision.
 

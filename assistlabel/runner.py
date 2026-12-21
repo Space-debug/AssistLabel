@@ -289,6 +289,23 @@ def _depth_batch_key_from_size(engine: Any, h: int, w: int) -> tuple[int, int]:
     return int(h), int(w)
 
 
+def _schedule_detect_images(images: list[Path]) -> list[Path]:
+    """Order detect inputs largest-cost first to minimize tail latency.
+
+    Detect has no shape-bucketing constraint (the processor resizes every
+    image to 1008²), so processing the most expensive images first keeps the
+    decode pool busy and leaves only cheap images for the pipeline tail.
+    Equal-cost images keep their original order.
+    """
+    if len(images) <= 1:
+        return list(images)
+    keyed = []
+    for idx, p in enumerate(images):
+        keyed.append((-max(1, _shard_weight(p)), idx, p))
+    keyed.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in keyed]
+
+
 def _schedule_depth_images(images: list[Path], engine: Any) -> list[Path]:
     """Order depth inputs by processed-shape bucket, largest images first.
 
@@ -457,7 +474,13 @@ def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device
     if compile_flag is None:
         env_val = os.environ.get("ASSISTLABEL_COMPILE", "").strip().lower()
         compile_flag = env_val not in ("", "0", "false", "no", "off")
-    sig = (str(device), bool(half), str(source), bool(compile_flag))
+    compile_mode = params.get("compile_mode")
+    if not compile_mode:
+        compile_mode = os.environ.get("ASSISTLABEL_COMPILE_MODE", "").strip() or "default"
+    sig = (
+        str(device), bool(half), str(source), bool(compile_flag),
+        str(compile_mode) if compile_flag else "",
+    )
     if _engine_loaded(engine) and getattr(engine, "_loaded_sig", None) == sig:
         if announce:
             console.print(f"Reusing loaded model [cyan]{model_key}[/] ({spec.hf_id})")
@@ -2608,7 +2631,8 @@ class _DetectPhase:
         self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
         if producer is None:
             self.producer = _DecodeProducer(
-                images, self.prefetch, self.prefetch_workers,
+                _schedule_detect_images(images),
+                self.prefetch, self.prefetch_workers,
                 decode_override=_make_gpu_jpeg_decoder(getattr(engine, "device", "")),
             )
         else:
@@ -3532,6 +3556,19 @@ def run_pipeline(
     )
     if shard_count > 1:
         images = _balanced_shard(images, shard_index, shard_count)
+        try:
+            with atomic_write(
+                Path(cfg.dataset.out_dir) / "shard_meta.json",
+                prefix=".shard_", suffix=".json",
+            ) as f:
+                json.dump(
+                    {"shard_index": int(shard_index),
+                     "shard_count": int(shard_count),
+                     "assigned": len(images)},
+                    f, ensure_ascii=False, separators=(",", ":"),
+                )
+        except OSError:
+            pass
 
     manifest = Manifest(
         out_paths(cfg.dataset.out_dir, images[0])["manifest"],
@@ -3641,6 +3678,7 @@ def run_pipeline(
                         "prompt_batch": cfg.detect.prompt_batch,
                         "fast_preprocess": cfg.detect.fast_preprocess,
                         "compile": cfg.detect.compile,
+                        "compile_mode": cfg.detect.compile_mode,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
                     announce=False,
@@ -3683,6 +3721,7 @@ def run_pipeline(
                 extra_params={
                     "process_res": cfg.depth.process_res,
                     "compile": cfg.depth.compile,
+                    "compile_mode": cfg.depth.compile_mode,
                 },
             )
             try:
@@ -3693,6 +3732,7 @@ def run_pipeline(
                         "prompt_batch": cfg.detect.prompt_batch,
                         "fast_preprocess": cfg.detect.fast_preprocess,
                         "compile": cfg.detect.compile,
+                        "compile_mode": cfg.detect.compile_mode,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
                 )
@@ -3869,6 +3909,7 @@ def run_pipeline(
                     extra_params={
                         "process_res": cfg.depth.process_res,
                         "compile": cfg.depth.compile,
+                        "compile_mode": cfg.depth.compile_mode,
                     },
                 )
                 # High-VRAM cards can hold both models: overlap detect model
@@ -3899,6 +3940,7 @@ def run_pipeline(
                         "prompt_batch": cfg.detect.prompt_batch,
                         "fast_preprocess": cfg.detect.fast_preprocess,
                         "compile": cfg.detect.compile,
+                        "compile_mode": cfg.detect.compile_mode,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
                 )

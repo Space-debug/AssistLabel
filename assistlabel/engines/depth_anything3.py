@@ -23,8 +23,8 @@ import types
 import numpy as np
 
 from ..core.engine import (
-    BaseEngine, DepthResult, EngineError, compile_setting,
-    configure_compile_cache,
+    BaseEngine, DepthResult, EngineError, compile_mode_setting,
+    compile_setting, configure_compile_cache,
 )
 
 INSTALL_HINT = (
@@ -102,9 +102,10 @@ class _ShapeBucketCompiledForward:
     keeping the speedup for almost all work; any failure stays eager.
     """
 
-    def __init__(self, fn, compile_fn):
+    def __init__(self, fn, compile_fn, mode: str = "default"):
         self._fn = fn
         self._compile_fn = compile_fn
+        self._mode = mode
         self._compiled = None
         self._compiled_shape = None
         self._disabled = False
@@ -141,7 +142,7 @@ class _ShapeBucketCompiledForward:
             if self._compiled is None:
                 try:
                     compiled = self._compile_fn(
-                        self._fn, dynamic=False, mode="default"
+                        self._fn, dynamic=False, mode=self._mode
                     )
                     result = compiled(*args, **kwargs)
                     self._compiled = compiled
@@ -217,7 +218,8 @@ class DepthAnything3Engine(BaseEngine):
             compiler = getattr(torch, "compile", None)
             if compiler is not None:
                 self._forward = _ShapeBucketCompiledForward(
-                    self._model.forward, compiler
+                    self._model.forward, compiler,
+                    mode=compile_mode_setting(self.params),
                 )
 
     def _use_inline_preprocess(self) -> None:

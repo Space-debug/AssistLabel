@@ -101,6 +101,8 @@ class Manifest:
         self._mu = threading.RLock()
         # serialize file writes between concurrent phases' maybe_save()
         self._file_lock = threading.Lock()
+        # serialize concurrent maybe_save() callers (parallel depth+detect)
+        self._maybe_save_lock = threading.Lock()
         if lock:
             self._acquire(timeout=lock_timeout)
         self.load()
@@ -251,29 +253,41 @@ class Manifest:
         Losing the last few seconds of status after a crash is harmless —
         affected images are simply reprocessed on resume.
         """
-        now = time.monotonic()
-        if now - self._last_save < interval:
-            return
-        with self._mu:
-            if not self._dirty:
-                self._last_save = now
+        with self._maybe_save_lock:
+            now = time.monotonic()
+            if now - self._last_save < interval:
                 return
-            dirty_paths = sorted(self._dirty)
-            lines = [
-                json.dumps(
-                    self.records[p], ensure_ascii=False, separators=(",", ":")
-                )
-                for p in dirty_paths if p in self.records
-            ]
-            self._dirty.clear()
-        try:
-            with self._file_lock:
-                self._append_dirty(lines)
-        except BaseException:
             with self._mu:
-                self._dirty.update(dirty_paths)
-            raise
-        self._last_save = now
+                if not self._dirty:
+                    self._last_save = now
+                    return
+                dirty_paths = sorted(self._dirty)
+                # Shallow-copy records (and their tasks dict): mark() replaces
+                # entry dicts under _mu, so serialization can run outside the
+                # lock without blocking writer threads.
+                snapshots = []
+                for p in dirty_paths:
+                    rec = self.records.get(p)
+                    if rec is None:
+                        continue
+                    snap = dict(rec)
+                    tasks = rec.get("tasks")
+                    if isinstance(tasks, dict):
+                        snap["tasks"] = dict(tasks)
+                    snapshots.append(snap)
+                self._dirty.clear()
+            try:
+                lines = [
+                    json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+                    for rec in snapshots
+                ]
+                with self._file_lock:
+                    self._append_dirty(lines)
+            except BaseException:
+                with self._mu:
+                    self._dirty.update(dirty_paths)
+                raise
+            self._last_save = now
 
     # -- record access -----------------------------------------------------
     def get(self, image_path: str) -> ManifestRecord:

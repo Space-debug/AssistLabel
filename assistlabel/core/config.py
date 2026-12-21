@@ -95,6 +95,11 @@ class DepthCfg(BaseModel):
         "default off; first shape compiles ~30-60s, cache persists under "
         "~/.cache/assistlabel/torchinductor)",
     )
+    compile_mode: str | None = Field(
+        default=None,
+        description="torch.compile mode (None = ASSISTLABEL_COMPILE_MODE env or "
+        "'default'; e.g. 'reduce-overhead' / 'max-autotune')",
+    )
 
 
 class DetectClassSpec(BaseModel):
@@ -173,6 +178,11 @@ class DetectCfg(BaseModel):
         description="torch.compile the SAM3 vision encoder and model "
         "(None = ASSISTLABEL_COMPILE env, default off; first shape compiles "
         "~30-60s, cache persists under ~/.cache/assistlabel/torchinductor)",
+    )
+    compile_mode: str | None = Field(
+        default=None,
+        description="torch.compile mode (None = ASSISTLABEL_COMPILE_MODE env or "
+        "'default'; e.g. 'reduce-overhead' / 'max-autotune')",
     )
     prefetch: int = Field(default=2, ge=1, description="Decoded images kept ahead of the GPU")
     prefetch_workers: int = Field(
