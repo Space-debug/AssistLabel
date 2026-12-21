@@ -218,6 +218,7 @@ depth/detect 且 `fuse_depth=false` 时并发执行两阶段：depth 的 CPU 解
 与 detect 的 GPU 推理重叠；两个模型会同时驻留显存（建议显存 ≥16GB，或分别配置在
 不同 CUDA 设备上）。两阶段待处理图像列表相同时共享一次解码与内容哈希（每张源图
 只读/解码一次，depth 预处理仍在解码线程完成并 fanout 给 detect 原始 RGB）；
+并发时两阶段自动各使用一半 CPU 线程预算（预取/写盘 worker 自动值减半，显式配置不受影响）；
 任一阶段异常或 Ctrl+C 会触发另一阶段优雅停止。
 关键元数据（manifest / COCO / journal）默认执行 fsync 落盘；journal 按写入批次合并
 为一次 append+fsync，避免单图同步开销。若使用慢速网络盘等可设环境变量
@@ -307,7 +308,8 @@ assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N] [--worker
 适合在 `run` 之后按需生成，也可随时重刷；`--workers N` 可用多线程并行渲染，
 省略或传 `0` 时按 CPU 核数自动（`min(16, max(2, cpu//2))`）；`--skip-empty`
 在 semantic/detect 渲染中跳过零标注图像；`--max-side N` 把预览图等比缩小到最长边 ≤N
-（只影响 viz 预览，不改变 COCO/深度真值）。
+（只影响 viz 预览，不改变 COCO/深度真值；polygon 标注在 semantic/detect 中直接按目标
+分辨率缩放坐标并渲染，不再先生成全分辨率大图再缩小）。
 
 ### 3.6 validate — QA 质检
 
@@ -330,7 +332,8 @@ assistlabel verify -c run.yaml [--repair] [--json] [--deep] [--quick] [--workers
 逐项检查 "done" 产物的完整性：深度 PNG 可读/uint16/有效率（>95% 无效像素标
 suspicious）/尺寸一致、COCO 可解析与逐图标注数量、标注结构/几何（category_id
 是否属于当前类别、bbox 是否越界/尺寸非正、segmentation RLE/polygon 形状、
-score/area 类型）、源图内容是否变更（stale）。`--deep` 额外交叉
+RLE 尺寸与图像一致/counts 合法、polygon 坐标数值有限、score/area 类型）、
+源图内容是否变更（stale）。`--deep` 额外交叉
 校验 `annotations.jsonl` 与 manifest 的 fragment 一致性；`--quick` 跳过逐条标注结构/几何
 校验以加速大 COCO；`--workers N` 并行读取深度 PNG / 源图哈希（省略或传 `0` 时按 CPU 核数自动）；
 `--json` 输出机器可读结果。`--repair` 把损坏条目
@@ -431,7 +434,8 @@ RLE 计算，单图写盘 CPU 开销约降 8 倍。write 线程按批合并 jour
 detect 阶段不再把所有 fragment 常驻内存；仅在存在重复/过期/损坏行时才压缩重写
 journal（全新运行唯一行时跳过末尾重写）。`detect.conf_thres` 调高可进一步减少
 候选与写盘量。`viz` 的 semantic 渲染对 polygon 直接栅格化到类别画布，不再为每个
-对象分配整图 mask；QA manifest 错误汇总也改为流式只保留失败记录；
+对象分配整图 mask（`--max-side` 时 semantic/detect 直接按预览分辨率缩放坐标并渲染，
+避免先生成全分辨率大图再缩小）；QA manifest 错误汇总也改为流式只保留失败记录；
 `validate` 统计与复核清单合并为单次 COCO 流式解析。
 JSON 落盘（annotations.json / annotations.jsonl / manifest.jsonl）使用紧凑分隔符，
 polygon 密集文件约小 13%；流式解析复用 `JSONDecoder` 并对超长单条 token 自动扩大
@@ -458,9 +462,9 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > 后台预加载 detect 模型，隐藏约 1~2s 的模型加载时间。detect 阶段的图像预处理
 > （processor）在后台预取线程中与上一批 GPU 推理重叠执行（双缓冲流水线），
 > mask 后处理按字节预算批量 D2H 传输（4K 按 96MB 临时显存预算动态缩小上采样
-> chunk；裁剪模式对面积 ≤50% 的 ROI 做 ROI-only 双线性插值（大于 1024² 时按
-> 1024² 分块），不再生成整张全分辨率 float/bool 掩码；更大 ROI 单掩码回退全图
-> 插值，阈值 0.5 的掩码与全图插值逐像素一致）；A100 22 类 128 图单卡全流程实测
+> chunk；裁剪模式所有 ROI（含覆盖全图的大目标）都直接按 ROI 做双线性插值
+> （大于 1024² 时按 1024² 分块），不再生成整张全分辨率 float/bool 掩码；
+> 阈值 0.5 的掩码与全图插值逐像素一致）；A100 22 类 128 图单卡全流程实测
 > 38.9s → 37.9s。
 > 可选 `ASSISTLABEL_GPU_JPEG=1`：使用 torchvision/nvJPEG 在 GPU 上解码 JPEG
 > （A100 4K JPEG 解码+D2H 约 25ms vs CPU 约 70ms；首张有 CUDA 初始化开销，
@@ -535,7 +539,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 295 passed, 8 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 298 passed, 8 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

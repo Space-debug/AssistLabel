@@ -184,11 +184,36 @@ def _annotation_problems(
             and isinstance(counts, (str, list))
         ):
             problems.append("invalid RLE segmentation")
+        else:
+            try:
+                rle_h, rle_w = (int(size[0]), int(size[1]))
+            except (TypeError, ValueError):
+                rle_h = rle_w = -1
+            if rle_h <= 0 or rle_w <= 0:
+                problems.append("invalid RLE size")
+            elif dims is not None and dims[0] > 0 and dims[1] > 0:
+                w, h = dims
+                if (rle_h, rle_w) != (h, w):
+                    problems.append(
+                        f"RLE size {rle_w}x{rle_h} does not match image {w}x{h}"
+                    )
+            if isinstance(counts, list) and any(
+                not isinstance(v, (int, np.integer)) or v < 0 for v in counts
+            ):
+                problems.append("RLE counts contain invalid values")
     elif isinstance(seg, list):
         if seg:
             for poly in seg:
                 if not isinstance(poly, list) or len(poly) < 6 or len(poly) % 2:
                     problems.append("invalid polygon segmentation")
+                    break
+                try:
+                    vals = np.asarray(poly, dtype=np.float64)
+                except (TypeError, ValueError):
+                    problems.append("polygon coordinates are not numeric")
+                    break
+                if not np.isfinite(vals).all():
+                    problems.append("polygon contains non-finite coordinates")
                     break
         # empty list is tolerated for legacy/box-only entries
     else:

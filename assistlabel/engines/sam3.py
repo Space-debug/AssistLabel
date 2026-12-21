@@ -1530,35 +1530,23 @@ class Sam3Engine(BaseEngine):
         self, probs: Any, h: int, w: int,
         bboxes: list[tuple[int, int, int, int] | None],
     ) -> list[tuple[Any, tuple[int, int, int, int]]]:
-        """Build cropped bool masks, using ROI-only interpolation where possible.
+        """Build cropped bool masks with tiled ROI-only interpolation.
 
-        ROIs up to half the frame use ROI-only (tiled above 1024²) so no full
-        float mask is materialized; close-up masks covering most of the frame
-        use one full F.interpolate per mask (still bounded to a single mask
-        instead of the old whole-chunk intermediate).
+        Every ROI (including close-up masks covering most of the frame) is
+        interpolated directly into its tight ROI in ≤1024² tiles, so no
+        full-resolution float/bool intermediate is ever materialized.
         """
         m = int(probs.shape[0])
         results: list[tuple[Any, tuple[int, int, int, int]]] = [
             (None, (0, 0, 0, 0)) for _ in range(m)
         ]
-        full_px = max(1, int(h) * int(w))
         for j, bbox in enumerate(bboxes):
             if bbox is None:
                 continue
             x0, y0, x1, y1 = bbox
-            rw, rh = max(0, x1 - x0), max(0, y1 - y0)
-            if rw == 0 or rh == 0:
+            if x1 <= x0 or y1 <= y0:
                 continue
-            if rw * rh * 2 <= full_px:
-                mask = self._roi_mask_tiled(probs[j], h, w, bbox)
-            else:
-                ups = self._torch.nn.functional.interpolate(
-                    probs[j:j + 1, None], size=(h, w),
-                    mode="bilinear", align_corners=False,
-                )[0, 0]
-                mask = ups[y0:y1, x0:x1] > 0.5
-                del ups
-            results[j] = (mask, bbox)
+            results[j] = (self._roi_mask_tiled(probs[j], h, w, bbox), bbox)
         return results
 
     def _postprocess(

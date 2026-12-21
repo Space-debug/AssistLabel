@@ -41,8 +41,8 @@ def test_tiled_roi_mask_matches_full_interpolate():
         probs[:, None], size=(h, w), mode="bilinear", align_corners=False
     )[:, 0] > 0.5
 
-    # medium ROI (<50%) uses tiled ROI interpolation; large ROI (>50%) uses
-    # single-mask full interpolate fallback. Both must match the full result.
+    # Every ROI (medium and full-frame) uses tiled ROI interpolation and must
+    # match the full-frame result exactly.
     bboxes = [(10, 8, 70, 52), (0, 0, 160, 128)]
     rois = engine._mask_rois_from_probs(probs, h, w, bboxes)
     for j, (mask, bbox) in enumerate(rois):

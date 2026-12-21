@@ -16,7 +16,13 @@ from assistlabel.cli import app
 from assistlabel.core.config import RunConfig
 from assistlabel.io.annotations import rle_encode, rle_encode_roi
 from assistlabel.io.depth_io import save_depth_png
-from assistlabel.runner import build_viz
+from assistlabel.runner import (
+    _cpu_budget,
+    _effective_depth_prefetch,
+    _effective_detect_prefetch,
+    _effective_write_workers,
+    build_viz,
+)
 
 
 def test_rle_encode_roi_matches_full_mask_random_and_edges():
@@ -103,3 +109,116 @@ def test_viz_depth_max_side_resizes_before_pseudocolor(tmp_path):
     )
     assert out_img is not None
     assert max(out_img.shape[:2]) <= 20
+
+
+def test_cpu_budget_shared_between_parallel_phases(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("os.cpu_count", lambda: 64)
+    monkeypatch.delenv("ASSISTLABEL_CPU_SHARDS", raising=False)
+    depth_cfg = SimpleNamespace(
+        model_fields_set=set(), prefetch=4, prefetch_workers=2, write_workers=4
+    )
+    detect_cfg = SimpleNamespace(
+        model_fields_set=set(), prefetch=2, prefetch_workers=2, write_workers=2
+    )
+    assert _cpu_budget() == 64
+    assert _cpu_budget(2.0) == 32
+    # Parallel phases each get half the CPU budget for auto worker sizing.
+    assert _effective_depth_prefetch(depth_cfg, True)[1] == 16
+    assert _effective_depth_prefetch(depth_cfg, True, cpu_divisor=2.0)[1] == 8
+    assert _effective_detect_prefetch(detect_cfg)[1] == 16
+    assert _effective_detect_prefetch(detect_cfg, cpu_divisor=2.0)[1] == 8
+    assert _effective_write_workers(depth_cfg) == 16
+    # Explicit values always win, and multi-GPU shards still divide the budget.
+    explicit = SimpleNamespace(
+        model_fields_set={"prefetch_workers", "write_workers"},
+        prefetch=4, prefetch_workers=5, write_workers=7,
+    )
+    assert _effective_depth_prefetch(
+        explicit, True, cpu_divisor=2.0
+    )[1] == 5
+    assert _effective_write_workers(explicit, cpu_divisor=2.0) == 7
+    monkeypatch.setenv("ASSISTLABEL_CPU_SHARDS", "4")
+    assert _cpu_budget() == 16
+    assert _cpu_budget(2.0) == 8
+
+
+def test_viz_preview_renders_at_scaled_resolution(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    cv2.imwrite(str(raw / "poly.png"), np.zeros((60, 80, 3), np.uint8))
+    cv2.imwrite(str(raw / "rle.png"), np.zeros((60, 80, 3), np.uint8))
+    from assistlabel.io.annotations import (
+        coco_empty_store, coco_save, coco_upsert_image, rle_encode,
+    )
+
+    coco = coco_empty_store(["car"])
+    iid = coco_upsert_image(coco, "poly.png", 80, 60)
+    coco["annotations"].append({
+        "id": 1, "image_id": iid, "category_id": 1,
+        "segmentation": [[10.0, 10.0, 70.0, 10.0, 70.0, 50.0, 10.0, 50.0]],
+        "bbox": [10.0, 10.0, 60.0, 40.0], "area": 2400.0,
+        "iscrowd": 0, "score": 0.9,
+    })
+    iid2 = coco_upsert_image(coco, "rle.png", 80, 60)
+    mask = np.zeros((60, 80), dtype=np.uint8)
+    mask[10:50, 10:70] = 1
+    coco["annotations"].append({
+        "id": 2, "image_id": iid2, "category_id": 1,
+        "segmentation": rle_encode(mask.astype(bool)),
+        "bbox": [10.0, 10.0, 60.0, 40.0], "area": 2400.0,
+        "iscrowd": 0, "score": 0.9,
+    })
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(raw), "out_dir": str(tmp_path / "out")},
+        "tasks": ["detect"],
+        "depth": {"model": "mock-depth", "device": "cpu"},
+        "detect": {"model": "mock-detect", "device": "cpu",
+                   "classes": {"car": "car"}},
+    })
+    cfg.dataset.out_dir.mkdir(parents=True)
+    coco_save(coco, cfg.dataset.out_dir / "annotations.json")
+    counts = build_viz(cfg, ["semantic", "detect"], max_side=20)
+    assert counts == {"depth": 0, "detect": 2, "semantic": 2}
+    for sub in ("semantic_viz", "detect_viz"):
+        for name in ("poly.jpg", "rle.jpg"):
+            out = cv2.imread(str(cfg.dataset.out_dir / sub / name))
+            assert out is not None
+            # 80x60 -> max side 20 => 20x15 (width x height), aspect kept
+            assert out.shape[:2] == (15, 20), (sub, name, out.shape)
+            assert int(out.max()) > 0
+
+
+def test_verify_annotation_structure_rejects_bad_polygon_and_rle():
+    from assistlabel.verify import _annotation_problems
+
+    base = {
+        "category_id": 1, "bbox": [1, 1, 4, 4], "area": 16, "score": 0.9,
+    }
+    poly_ok = dict(base, segmentation=[[1, 1, 5, 1, 5, 5, 1, 5]])
+    assert _annotation_problems(poly_ok, {1}, (10, 8)) == []
+    poly_bad = dict(base, segmentation=[[1, 1, "x", 1, 5, 5, 1, 5]])
+    assert any("not numeric" in p for p in _annotation_problems(
+        poly_bad, {1}, (10, 8)
+    ))
+    poly_nan = dict(base, segmentation=[[1, 1, 5, float("nan"), 5, 5, 1, 5]])
+    assert any("non-finite" in p for p in _annotation_problems(
+        poly_nan, {1}, (10, 8)
+    ))
+    rle_ok = dict(base, segmentation={
+        "size": [8, 10], "counts": [0, 16, 144],
+    })
+    assert _annotation_problems(rle_ok, {1}, (10, 8)) == []
+    rle_wrong_size = dict(base, segmentation={
+        "size": [10, 8], "counts": [0, 16, 144],
+    })
+    assert any("does not match" in p for p in _annotation_problems(
+        rle_wrong_size, {1}, (10, 8)
+    ))
+    rle_bad_counts = dict(base, segmentation={
+        "size": [8, 10], "counts": [0, -1, 144],
+    })
+    assert any("counts" in p for p in _annotation_problems(
+        rle_bad_counts, {1}, (10, 8)
+    ))

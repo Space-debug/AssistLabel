@@ -123,7 +123,14 @@ def _cpu_shards() -> int:
         return 1
 
 
-def _effective_write_workers(depth_or_detect_cfg: Any, *, detect: bool = False) -> int:
+def _cpu_budget(cpu_divisor: float = 1.0) -> int:
+    raw = (os.cpu_count() or 4) / max(1.0, float(cpu_divisor))
+    return max(1, int(raw // max(1, _cpu_shards())))
+
+
+def _effective_write_workers(
+    depth_or_detect_cfg: Any, *, detect: bool = False, cpu_divisor: float = 1.0
+) -> int:
     """Explicit write_workers wins; otherwise scale with CPU cores.
 
     Depth PNG encoding is CPU-bound and benefits from many cores (cap 16,
@@ -137,7 +144,7 @@ def _effective_write_workers(depth_or_detect_cfg: Any, *, detect: bool = False) 
         return max(1, int(depth_or_detect_cfg.write_workers))
     if detect:
         return max(1, int(depth_or_detect_cfg.write_workers))
-    cpu = max(1, (os.cpu_count() or 4) // _cpu_shards())
+    cpu = _cpu_budget(cpu_divisor)
     return max(2, min(16, cpu // 2))
 
 
@@ -229,7 +236,8 @@ def _decode_worker_memory_cap(
 
 
 def _effective_depth_prefetch(
-    depth_cfg: Any, preprocess_mode: bool, images: list[Path] | None = None
+    depth_cfg: Any, preprocess_mode: bool, images: list[Path] | None = None,
+    cpu_divisor: float = 1.0,
 ) -> tuple[int, int]:
     """Effective (prefetch, prefetch_workers) for the depth phase.
 
@@ -244,7 +252,7 @@ def _effective_depth_prefetch(
     if not preprocess_mode:
         return prefetch, workers
     fields = getattr(depth_cfg, "model_fields_set", set())
-    cpu = max(1, (os.cpu_count() or 4) // _cpu_shards())
+    cpu = _cpu_budget(cpu_divisor)
     if cpu >= 16:
         if "prefetch_workers" not in fields:
             desired = min(16, max(4, cpu // 4))
@@ -258,7 +266,8 @@ def _effective_depth_prefetch(
 
 
 def _effective_detect_prefetch(
-    detect_cfg: Any, images: list[Path] | None = None
+    detect_cfg: Any, images: list[Path] | None = None,
+    cpu_divisor: float = 1.0,
 ) -> tuple[int, int]:
     """Effective (prefetch, prefetch_workers) for the detect phase.
 
@@ -270,7 +279,7 @@ def _effective_detect_prefetch(
     workers = max(1, int(detect_cfg.prefetch_workers))
     fields = getattr(detect_cfg, "model_fields_set", set())
     if "prefetch_workers" not in fields:
-        cpu = max(1, (os.cpu_count() or 4) // _cpu_shards())
+        cpu = _cpu_budget(cpu_divisor)
         desired = min(16, max(2, cpu // 4))
         cap = _decode_worker_memory_cap(images, prefetch, transient_only=False)
         if cap is not None:
@@ -1111,6 +1120,7 @@ class _DepthPhase:
         pid,
         cancel_event: threading.Event | None = None,
         producer: Any | None = None,
+        cpu_divisor: float = 1.0,
     ):
         self.cfg = cfg
         self.engine = engine
@@ -1135,9 +1145,11 @@ class _DepthPhase:
         self.batch_size = _effective_depth_batch_size(
             cfg.depth, engine, self.preprocess_mode
         )
-        self.write_workers = _effective_write_workers(cfg.depth)
+        self.write_workers = _effective_write_workers(
+            cfg.depth, cpu_divisor=cpu_divisor
+        )
         self.prefetch, self.prefetch_workers = _effective_depth_prefetch(
-            cfg.depth, self.preprocess_mode, images
+            cfg.depth, self.preprocess_mode, images, cpu_divisor=cpu_divisor
         )
         concurrent = self.write_workers > 1 or self.prefetch_workers > 1
         self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
@@ -1416,10 +1428,12 @@ def _run_depth_phase(
     pid,
     cancel_event: threading.Event | None = None,
     producer: Any | None = None,
+    cpu_divisor: float = 1.0,
 ) -> int:
     return _DepthPhase(
         cfg, engine, images, manifest, report, progress, pid,
         cancel_event=cancel_event, producer=producer,
+        cpu_divisor=cpu_divisor,
     ).run()
 
 
@@ -1632,38 +1646,74 @@ def _build_viz(
             if cid >= len(palette_state[0]):
                 palette_state[0] = _semantic_palette(cid + 1)
 
+        def scale_seg(seg: list, sx: float, sy: float) -> list:
+            scaled = []
+            for poly in seg:
+                pts = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
+                if not pts.size:
+                    continue
+                out = pts.copy()
+                out[:, 0] *= sx
+                out[:, 1] *= sy
+                scaled.append(np.rint(out).astype(np.int32))
+            return scaled
+
         def one_semantic(im: dict[str, Any], anns: list[dict]) -> tuple[bool, str | None]:
             try:
                 h, w = im.get("height", 0), im.get("width", 0)
                 if h <= 0 or w <= 0:
                     return False, None
-                canvas = np.zeros((h, w), dtype=np.uint8)
-                for ann in anns:
-                    cid = ann.get("category_id", 0)
-                    ensure_cid(cid)
-                    if not (0 <= cid < len(palette_state[0])):
-                        continue
-                    seg = ann.get("segmentation")
-                    if isinstance(seg, list) and seg:
-                        # Rasterize polygons straight into the class canvas:
-                        # avoids a full-resolution mask allocation per object.
-                        for poly in seg:
-                            pts = np.asarray(poly, dtype=np.int32).reshape(-1, 2)
-                            if pts.size:
-                                cv2.fillPoly(canvas, [pts], int(cid))
-                        continue
-                    mask = _seg_to_mask(seg, h, w)
-                    if mask is None or mask.shape != (h, w):
-                        continue
-                    canvas[mask] = cid
-                palette = palette_state[0]
-                color = palette[np.clip(canvas, 0, len(palette) - 1)]
+                size = _preview_size(h, w)
+                poly_only = all(
+                    isinstance(a.get("segmentation"), list)
+                    and bool(a.get("segmentation"))
+                    for a in anns
+                )
+                if size is not None and poly_only:
+                    # Preview path: rasterize polygons directly at thumbnail
+                    # resolution instead of building full-res canvas + color.
+                    pw, ph = size
+                    canvas = np.zeros((ph, pw), dtype=np.uint8)
+                    sx, sy = pw / float(w), ph / float(h)
+                    for ann in anns:
+                        cid = ann.get("category_id", 0)
+                        ensure_cid(cid)
+                        if not (0 <= cid < len(palette_state[0])):
+                            continue
+                        scaled = scale_seg(ann["segmentation"], sx, sy)
+                        if scaled:
+                            cv2.fillPoly(canvas, scaled, int(cid))
+                    palette = palette_state[0]
+                    color = palette[np.clip(canvas, 0, len(palette) - 1)]
+                else:
+                    canvas = np.zeros((h, w), dtype=np.uint8)
+                    for ann in anns:
+                        cid = ann.get("category_id", 0)
+                        ensure_cid(cid)
+                        if not (0 <= cid < len(palette_state[0])):
+                            continue
+                        seg = ann.get("segmentation")
+                        if isinstance(seg, list) and seg:
+                            # Rasterize polygons straight into the class canvas:
+                            # avoids a full-resolution mask allocation per object.
+                            for poly in seg:
+                                pts = np.asarray(poly, dtype=np.int32).reshape(-1, 2)
+                                if pts.size:
+                                    cv2.fillPoly(canvas, [pts], int(cid))
+                            continue
+                        mask = _seg_to_mask(seg, h, w)
+                        if mask is None or mask.shape != (h, w):
+                            continue
+                        canvas[mask] = cid
+                    palette = palette_state[0]
+                    color = palette[np.clip(canvas, 0, len(palette) - 1)]
+                    color = _preview(color)
                 src = resolve_image_path(image_dir, im.get("file_name", ""))
                 if src is None:
                     return False, f"semantic viz skipped {im.get('file_name')}: unsafe path"
                 stem = output_stem(src, image_dir)
                 _write_image_jpg(
-                    semantic_dir / (stem + ".jpg"), _preview(color)
+                    semantic_dir / (stem + ".jpg"), color
                 )
                 return True, None
             except Exception as exc:  # noqa: BLE001
@@ -1678,35 +1728,72 @@ def _build_viz(
             try:
                 h, w = im.get("height", 0), im.get("width", 0)
                 image_bgr = _read_image_bgr(src)
-                dets: list[Detection] = []
-                for ann in anns:
-                    seg = ann.get("segmentation")
-                    mask_bbox = None
-                    if isinstance(seg, list) and seg:
-                        packed = _polygon_seg_to_roi_mask(seg, h, w)
+                if h <= 0 or w <= 0:
+                    h, w = image_bgr.shape[:2]
+                size = _preview_size(h, w)
+                poly_only = all(
+                    isinstance(a.get("segmentation"), list)
+                    and bool(a.get("segmentation"))
+                    for a in anns
+                )
+                fast_preview = (
+                    size is not None and poly_only
+                    and image_bgr.shape[:2] == (h, w)
+                )
+                if fast_preview:
+                    # Render overlays at thumbnail resolution: scale polygons /
+                    # boxes first so no full-res mask blend/copy is needed.
+                    pw, ph = size
+                    sx, sy = pw / float(w), ph / float(h)
+                    dets: list[Detection] = []
+                    for ann in anns:
+                        seg = scale_seg(ann["segmentation"], sx, sy)
+                        packed = _polygon_seg_to_roi_mask(seg, ph, pw)
                         if packed is None:
                             continue
                         mask, mask_bbox = packed
-                    else:
-                        mask = _seg_to_mask(seg, h, w)
-                        if mask is None or mask.shape != (h, w):
-                            continue
-                    bx = ann.get("bbox", [0, 0, 0, 0])
-                    cat = cats.get(ann["category_id"], "?")
-                    dets.append(Detection(
-                        label=cat, score=float(ann.get("score", 1.0)),
-                        box=(float(bx[0]), float(bx[1]),
-                             float(bx[0] + bx[2]), float(bx[1] + bx[3])),
-                        mask=mask, mask_bbox=mask_bbox,
+                        bx = ann.get("bbox", [0, 0, 0, 0])
+                        cat = cats.get(ann["category_id"], "?")
+                        dets.append(Detection(
+                            label=cat, score=float(ann.get("score", 1.0)),
+                            box=(float(bx[0]) * sx, float(bx[1]) * sy,
+                                 float(bx[0] + bx[2]) * sx,
+                                 float(bx[1] + bx[3]) * sy),
+                            mask=mask, mask_bbox=mask_bbox,
+                        ))
+                    vis = draw_detections(
+                        _preview(image_bgr), dets, class_ids=class_ids,
+                    )
+                else:
+                    dets = []
+                    for ann in anns:
+                        seg = ann.get("segmentation")
+                        mask_bbox = None
+                        if isinstance(seg, list) and seg:
+                            packed = _polygon_seg_to_roi_mask(seg, h, w)
+                            if packed is None:
+                                continue
+                            mask, mask_bbox = packed
+                        else:
+                            mask = _seg_to_mask(seg, h, w)
+                            if mask is None or mask.shape != (h, w):
+                                continue
+                        bx = ann.get("bbox", [0, 0, 0, 0])
+                        cat = cats.get(ann["category_id"], "?")
+                        dets.append(Detection(
+                            label=cat, score=float(ann.get("score", 1.0)),
+                            box=(float(bx[0]), float(bx[1]),
+                                 float(bx[0] + bx[2]), float(bx[1] + bx[3])),
+                            mask=mask, mask_bbox=mask_bbox,
+                        ))
+                    if dets:
+                        crop_detection_masks(dets, h, w)
+                    vis = _preview(draw_detections(
+                        image_bgr, dets, class_ids=class_ids,
                     ))
-                if dets:
-                    crop_detection_masks(dets, h, w)
-                vis = draw_detections(
-                    image_bgr, dets, class_ids=class_ids,
-                )
                 stem = output_stem(src, image_dir)
                 _write_image_jpg(
-                    detect_dir / (stem + ".jpg"), _preview(vis)
+                    detect_dir / (stem + ".jpg"), vis
                 )
                 return True, None
             except Exception as exc:  # noqa: BLE001
@@ -2580,6 +2667,7 @@ class _DetectPhase:
         drop_stale_ontology: bool = False,
         cancel_event: threading.Event | None = None,
         producer: Any | None = None,
+        cpu_divisor: float = 1.0,
     ):
         self.cfg = cfg
         self.engine = engine
@@ -2643,9 +2731,11 @@ class _DetectPhase:
         self.write = make_detect_writer(
             cfg, self.prompts_by_class, self.class_ids, self.conf_by_class
         )
-        self.write_workers = _effective_write_workers(cfg.detect, detect=True)
+        self.write_workers = _effective_write_workers(
+            cfg.detect, detect=True, cpu_divisor=cpu_divisor
+        )
         self.prefetch, self.prefetch_workers = _effective_detect_prefetch(
-            cfg.detect, images
+            cfg.detect, images, cpu_divisor=cpu_divisor
         )
         concurrent = self.write_workers > 1 or self.prefetch_workers > 1
         self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
@@ -3098,12 +3188,13 @@ def _run_detect_phase(
     drop_stale_ontology: bool = False,
     cancel_event: threading.Event | None = None,
     producer: Any | None = None,
+    cpu_divisor: float = 1.0,
 ) -> int:
     return _DetectPhase(
         cfg, engine, images, manifest, report, progress, pid,
         ontology_hash=ontology_hash, coco_path=coco_path,
         drop_stale_ontology=drop_stale_ontology, cancel_event=cancel_event,
-        producer=producer,
+        producer=producer, cpu_divisor=cpu_divisor,
     ).run()
 
 
@@ -3507,6 +3598,7 @@ def _log_effective_phase(
     depth_engine: BaseEngine | None = None,
     detect_engine: BaseEngine | None = None,
     images: list[Path] | None = None,
+    cpu_divisor: float = 1.0,
 ) -> None:
     """Print resolved auto batch/prefetch/worker values after engine load."""
     parts: list[str] = []
@@ -3515,12 +3607,12 @@ def _log_effective_phase(
             pre_mode = _depth_preprocess_callable(depth_engine) is not None
             batch = _effective_depth_batch_size(cfg.depth, depth_engine, pre_mode)
             prefetch, workers = _effective_depth_prefetch(
-                cfg.depth, pre_mode, images
+                cfg.depth, pre_mode, images, cpu_divisor=cpu_divisor
             )
             parts.append(
                 f"depth(batch={batch}, prefetch={prefetch}, "
                 f"decode_workers={workers}, "
-                f"write_workers={_effective_write_workers(cfg.depth)})"
+                f"write_workers={_effective_write_workers(cfg.depth, cpu_divisor=cpu_divisor)})"
             )
         except Exception:  # noqa: BLE001 - diagnostics must not break runs
             pass
@@ -3762,7 +3854,7 @@ def run_pipeline(
                 raise
             _log_effective_phase(
                 cfg, depth_engine=depth_engine, detect_engine=detect_engine,
-                images=pending_by_task["depth"],
+                images=pending_by_task["depth"], cpu_divisor=2.0,
             )
             shared_producer: _SharedDecodeProducer | None = None
             try:
@@ -3774,10 +3866,10 @@ def run_pipeline(
                 depth_pre = _depth_preprocess_callable(depth_engine)
                 d_prefetch, d_workers = _effective_depth_prefetch(
                     cfg.depth, depth_pre is not None,
-                    pending_by_task["depth"],
+                    pending_by_task["depth"], cpu_divisor=2.0,
                 )
                 c_prefetch, c_workers = _effective_detect_prefetch(
-                    cfg.detect, pending_by_task["detect"]
+                    cfg.detect, pending_by_task["detect"], cpu_divisor=2.0
                 )
                 union_images = list(dict.fromkeys(
                     list(pending_by_task["depth"])
@@ -3822,7 +3914,7 @@ def run_pipeline(
                                 cfg, depth_engine, pending_by_task["depth"],
                                 manifest, rep_depth, progress, pid_depth,
                                 cancel_event=cancel_event,
-                                producer=depth_consumer,
+                                producer=depth_consumer, cpu_divisor=2.0,
                             )
                         except BaseException:
                             cancel_event.set()
@@ -3844,7 +3936,7 @@ def run_pipeline(
                                 / "annotations.json",
                                 drop_stale_ontology=("detect" in redo),
                                 cancel_event=cancel_event,
-                                producer=detect_consumer,
+                                producer=detect_consumer, cpu_divisor=2.0,
                             )
                         except BaseException:
                             cancel_event.set()
