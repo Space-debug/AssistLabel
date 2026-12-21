@@ -320,28 +320,35 @@ class DepthAnything3Engine(BaseEngine):
         t = self._torch.from_numpy(arr).permute(2, 0, 1)
         return t, (int(image_rgb.shape[0]), int(image_rgb.shape[1]))
 
-    def _format_results(self, prediction, sizes) -> list[DepthResult]:
+    def _format_results(
+        self, prediction, sizes, *, resize: bool = True
+    ) -> list[DepthResult]:
         outs: list[DepthResult] = []
         for (h, w), depth in zip(sizes, prediction.depth):
             d = np.asarray(depth, dtype=np.float32)
-            # DA3 returns depth at the processing resolution (process_res, default
-            # 504); our pipeline contract is full original size (detections and
-            # depth must share one coordinate frame).
-            if d.shape != (h, w):
+            if resize and d.shape != (h, w):
+                # DA3 returns depth at the processing resolution (process_res,
+                # default 504); our pipeline contract is full original size
+                # (detections and depth must share one coordinate frame).
                 import cv2
 
                 d = cv2.resize(d, (w, h), interpolation=cv2.INTER_LINEAR)
-            outs.append({
+            out: DepthResult = {
                 "depth_m": d,
                 "meta": {
                     "model": self.hf_id,
                     "dtype": "fp32-weights/bf16-autocast",
                 },
-            })
+            }
+            if not resize:
+                # Caller upsamples in its write workers (keeps the full-res
+                # resize off the GPU critical path).
+                out["original_size"] = (int(h), int(w))
+            outs.append(out)
         return outs
 
     def _run_model_batch(
-        self, batch, extrinsics, intrinsics, sizes
+        self, batch, extrinsics, intrinsics, sizes, *, resize: bool = True
     ) -> list[DepthResult]:
         model = self._model
         imgs, ex_t, in_t = model._prepare_model_inputs(
@@ -360,16 +367,10 @@ class DepthAnything3Engine(BaseEngine):
         prediction = model._align_to_input_extrinsics_intrinsics(
             extrinsics, intrinsics, prediction, True
         )
-        return self._format_results(prediction, sizes)
+        return self._format_results(prediction, sizes, resize=resize)
 
-    def infer_batch_preprocessed(self, items: list) -> list[DepthResult]:
-        """Infer a batch produced by :meth:`preprocess_image`."""
-        if self._model is None:
-            raise EngineError(f"{self.name}: call load() before infer()")
-        if not items:
-            return []
-        if not self._inline_ready:
-            raise EngineError("DA3 preprocessed path unavailable")
+    def _assemble_preprocessed_batch(self, items: list):
+        """Build the normalized fp32 batch tensor for prepared items."""
         import torch
 
         tensors = [item[0] for item in items]
@@ -389,7 +390,34 @@ class DepthAnything3Engine(BaseEngine):
             [0.229, 0.224, 0.225], dtype=torch.float32
         ).view(1, 3, 1, 1)
         batch.div_(255.0).sub_(mean).div_(std)
+        return batch, sizes
+
+    def infer_batch_preprocessed(self, items: list) -> list[DepthResult]:
+        """Infer a batch produced by :meth:`preprocess_image`."""
+        if self._model is None:
+            raise EngineError(f"{self.name}: call load() before infer()")
+        if not items:
+            return []
+        if not self._inline_ready:
+            raise EngineError("DA3 preprocessed path unavailable")
+        batch, sizes = self._assemble_preprocessed_batch(items)
         return self._run_model_batch(batch, None, None, sizes)
+
+    def infer_batch_preprocessed_raw(self, items: list) -> list[DepthResult]:
+        """Like :meth:`infer_batch_preprocessed` but keeps process resolution.
+
+        Returns each depth map at the model's processing resolution together
+        with ``original_size`` so the caller's write workers can upsample off
+        the GPU critical path.
+        """
+        if self._model is None:
+            raise EngineError(f"{self.name}: call load() before infer()")
+        if not items:
+            return []
+        if not self._inline_ready:
+            raise EngineError("DA3 preprocessed path unavailable")
+        batch, sizes = self._assemble_preprocessed_batch(items)
+        return self._run_model_batch(batch, None, None, sizes, resize=False)
 
     def infer(self, image_rgb: np.ndarray, **params) -> DepthResult:
         return self.infer_batch([image_rgb], **params)[0]

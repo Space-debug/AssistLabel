@@ -122,6 +122,12 @@ class DetectCfg(BaseModel):
         "None = memory-safe 16. Raising (32/64) gives ~4% speedup at +8GB "
         "VRAM on 80GB-class cards.",
     )
+    stream_overlap: bool | None = Field(
+        default=None,
+        description="Overlap decoder groups with postprocess/mask D2H on a second "
+        "CUDA stream. None = auto (enabled when free VRAM is ample), False "
+        "disables, True forces. ASSISTLABEL_STREAM_OVERLAP env overrides auto.",
+    )
     seg_format: str = Field(
         default="polygon", description="COCO segmentation format: polygon | rle"
     )

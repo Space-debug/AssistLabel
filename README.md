@@ -126,6 +126,7 @@ detect:
   # prompt_batch: 8              # 每次 forward 解码的提示词数（默认按显存自动：≥40GB 最多 22，≥24GB 最多 16，否则 8）
   # image_batch: 8               # 每批视觉编码的图像数（默认按显存自动：≥40GB→8, ≥20GB→4, ≥12GB→2）
   # decode_batch: 16             # 解码器合批；省略时按空闲显存自动（≥45GB→64，≥25GB→32，否则 16）
+  # stream_overlap: true         # 省略=auto（空闲显存≥20GB 自动开启）；双 CUDA stream 重叠 decoder 与后处理/mask D2H
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.002      # 大标注量/大目标场景推荐 0.002，可显著减小 JSON/fragment 体积（默认 0 保持精确）
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
@@ -199,7 +200,7 @@ assistlabel run -c run.yaml [选项]
 | `--force` | 跳过磁盘剩余空间预检 |
 | `--wait-lock SEC` | 等待其他进程释放 manifest 锁的最长秒数（默认 0 立即失败） |
 | `--shard-index I --shard-count N` | 多 GPU 分片：仅处理第 I/N 份图像，写入 `out_dir/shards/shard_I`（完成后用 `merge-shards` 合并） |
-| `--gpus N` | 自动拉起 N 个 GPU shard 子进程并等待，全部成功后自动 `merge-shards`；日志写入 `out_dir/shards/logs/`（使用 `CUDA_VISIBLE_DEVICES` 中前 N 个设备） |
+| `--gpus N` | 自动拉起 N 个 GPU shard 子进程并等待，全部成功后自动 `merge-shards`；日志写入 `out_dir/shards/logs/`（使用 `CUDA_VISIBLE_DEVICES` 中前 N 个设备）；自动在子进程间按 N 分摊 CPU 线程预算（`ASSISTLABEL_CPU_SHARDS`），并转发 `--parallel-tasks` |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
 `--parallel-tasks`（或 run.yaml `parallel_tasks: true`）在 `tasks` 同时包含
@@ -240,8 +241,11 @@ assistlabel verify -c run.yaml
 每个 shard 写到 `<out_dir>/shards/shard_<i>/`，`merge-shards` 幂等合并（depth PNG
 优先硬链接，不额外占空间；detect journal 惰性索引后流式合并，不把全部标注载入内存；
 合并会拒绝仍在运行/持有锁的 shard；加 `--cleanup`
-可在合并成功后自动删除 `shards/` 目录）。支持断点续跑：中断后对未完成 shard
+可在合并成功后自动删除 `shards/` 目录；`--gpus` 合并后默认保留 shard 元数据并提示，
+可用 `merge-shards --cleanup` 回收空间）。支持断点续跑：中断后对未完成 shard
 用同样的 `--shard-index/--shard-count` 重跑即可；`--limit` 在分片前全局截断。
+手动分片时若多个 shard 共享一台机器，可设 `ASSISTLABEL_CPU_SHARDS=N` 让各进程
+按份分摊解码/写盘线程预算（`--gpus N` 会自动设置）。
 
 ### 3.3 status — 查看进度（只读，不执行处理）
 
@@ -276,7 +280,8 @@ assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N] [--worker
 
 从已有标注产物生成/刷新三个可视化目录（不重新推理，可重复执行）：
 `depth_viz/`（深度伪彩）、`detect_viz/`（检测叠加）、`semantic_viz/`（语义彩色）。
-适合在 `run` 之后按需生成，也可随时重刷；`--workers` 可用多线程并行渲染。
+适合在 `run` 之后按需生成，也可随时重刷；`--workers N` 可用多线程并行渲染，
+省略或传 `0` 时按 CPU 核数自动（`min(16, max(2, cpu//2))`）。
 
 ### 3.6 validate — QA 质检
 
@@ -287,6 +292,7 @@ assistlabel validate -c run.yaml [--sample 50] [--report PATH] [--seed 0]
 生成 `report.html`（类别分布、置信度直方图、深度有效率）与
 `review_list.txt`（按置信度分层抽样：零检出单列、按各类置信度桶比例分配名额，
 `--sample` 控制条数，`--seed` 控制层内抽样的可复现随机种子）。
+`validate` 在同一次 COCO 流式遍历中同时完成统计与复核清单，不再重复解析大文件。
 `verify` / `validate` / `export` / `viz` 通过流式 JSON 读取 `annotations.json`（新写出的 COCO 将 `categories`/`images` 置于 `annotations` 之前），不会把大文件整体载入内存；旧格式文件自动回退全量加载。
 
 ### 3.7 verify — 产物完整性校验
@@ -298,7 +304,7 @@ assistlabel verify -c run.yaml [--repair] [--json] [--deep] [--workers N]
 逐项检查 "done" 产物的完整性：深度 PNG 可读/uint16/有效率/尺寸一致、
 COCO 可解析与逐图标注数量、源图内容是否变更（stale）。`--deep` 额外交叉
 校验 `annotations.jsonl` 与 manifest 的 fragment 一致性；`--workers N` 并行
-读取深度 PNG / 源图哈希；`--json` 输出机器可读结果。`--repair` 把损坏条目
+读取深度 PNG / 源图哈希（省略或传 `0` 时按 CPU 核数自动）；`--json` 输出机器可读结果。`--repair` 把损坏条目
 重置为待处理，随后 `run --resume` 只重做坏图。
 
 ### 3.8 models — 模型注册表
@@ -343,7 +349,10 @@ assistlabel help models download  # 多级子命令
 45→69 img/s（约 +50%），4K 13→18 img/s（约 +39%；主要受 PNG 写盘限制，
 `png_compression: 0` 可再快约 25%，但文件显著变大）、
 绕过 `_add_processed_images` 无用反归一化拷贝、
-深度哨兵中位数改用均匀子采样、`quantize_m_to_uint16` 原地运算；
+深度哨兵中位数改用均匀子采样、`quantize_m_to_uint16` 原地复用输出数组
+（不再额外拷贝整张 float32）、DA3 以处理分辨率返回深度并在写盘线程完成
+全分辨率上采样（去掉主线程上串行于 GPU 的 resize 段）、manifest 增量落盘
+（append+fsync）移到后台线程不阻塞推理主循环；
 TF32、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
 也按 bucket 暂存凑满 batch，缓冲上限 `2*batch_size`）、批量推理 OOM 自动降级
 （OOM 时清理 CUDA 缓存后降批）。cuDNN benchmark 默认关闭（实测首个 shape
@@ -369,8 +378,10 @@ DETR 消费的 FPN 层，其余层零拷贝切片；vision 编码后立即释放
 mask 批量 D2H 按 64MB 字节预算分块，并复制为独立数组（避免行视图长期持有整块
 缓冲区）；`unload` 会清理 transformers SAM3 的全局位置编码 LRU 缓存并 GC，
 释放引擎卸载后残留的数百 MB 显存。
-后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例上采样掩码；写盘阶段
-检测 future 按 `write_workers*2` 背压，只传递 `(h, w)` 而不持有完整 RGB 解码图；
+后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例上采样掩码；预处理完成
+后预取队列只保留 `(h, w)` 与预处理张量，立即释放整张 RGB 解码缓冲；写盘阶段
+检测 future 按 `write_workers*2` 背压并整批交给 ingest（慢盘时也保持一次
+append+fsync），只传递 `(h, w)` 而不持有完整 RGB 解码图；
 journal append+fsync 与 manifest 发布由独立 ingest 线程完成，与下一批 GPU 推理重叠；
 bbox 用行列投影（替代 `np.nonzero`）、RLE 直接编码 bool Fortran 数组、面积从
 RLE 计算，单图写盘 CPU 开销约降 8 倍。write 线程按批合并 journal append+fsync
@@ -379,7 +390,13 @@ RLE 计算，单图写盘 CPU 开销约降 8 倍。write 线程按批合并 jour
 detect 阶段不再把所有 fragment 常驻内存；仅在存在重复/过期/损坏行时才压缩重写
 journal（全新运行唯一行时跳过末尾重写）。`detect.conf_thres` 调高可进一步减少
 候选与写盘量。`viz` 的 semantic 渲染对 polygon 直接栅格化到类别画布，不再为每个
-对象分配整图 mask；QA manifest 错误汇总也改为流式只保留失败记录。
+对象分配整图 mask；QA manifest 错误汇总也改为流式只保留失败记录；
+`validate` 统计与复核清单合并为单次 COCO 流式解析。
+JSON 落盘（annotations.json / annotations.jsonl / manifest.jsonl）使用紧凑分隔符，
+polygon 密集文件约小 13%；流式解析复用 `JSONDecoder` 并对超长单条 token 自动扩大
+读块；合并旧 COCO 时 header-first 文件直接读取 categories/images（不先解码
+annotations），旧布局回退兼容；`run-batch` 切换配置时会重置上一配置的自动
+`prompt_batch` / `decode_batch` / `stream_overlap` 参数，避免缓存引擎参数串用。
 
 > 注：`detect.half: true`（bf16 权重）可省约 1.7GB 显存，速度与 fp32 权重接近，
 > 但会带来轻微分数差异（约 0.01~0.03），需要严格复现时保持 `false`。
@@ -399,9 +416,12 @@ journal（全新运行唯一行时跳过末尾重写）。`detect.conf_thres` �
 > 静态编译，约 30~60s；末尾不足一批或提示分块变化自动走 eager，编译失败自动回退
 > eager，避免反复重编译；实测 SAM3 视觉编码 8 图 410ms→280ms，约 -32%）；
 > 浮点融合会使极少数边界检测分数/数量略有差异，默认关闭。
-> 可选 `ASSISTLABEL_STREAM_OVERLAP=1` 开启 detect decoder 分组计算与 postprocess/
-> mask D2H 的双 CUDA stream 重叠（实测多提示词场景约快 2~4%，会额外保留一组
-> decoder 输出显存约 1~2GB；小提示词数场景收益接近 0，默认关闭）。
+> detect decoder 分组计算与 postprocess/mask D2H 的双 CUDA stream 重叠
+> （实测多提示词场景约快 2~4%，会额外保留一组 decoder 输出显存约 1~2GB；
+> 小提示词数场景收益接近 0）。`detect.stream_overlap` 省略时为空闲显存 ≥20GB
+> 自动开启，`true/false` 显式强制；也可用环境变量 `ASSISTLABEL_STREAM_OVERLAP=1/0`
+> 覆盖自动策略（显式配置优先于环境变量）。CUDA stream 对象按设备缓存在引擎内，
+> 卸载时释放。
 
 ---
 
@@ -443,7 +463,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 219 passed, 6 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 232 passed, 6 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

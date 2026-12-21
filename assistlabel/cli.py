@@ -67,7 +67,7 @@ depth:
   # process_res: 504           # DA3 processing resolution (longest edge)
   # prefetch: 4                # buffered items ahead of GPU; omitted = auto (8 on >=16 cores)
   # prefetch_workers: 2        # parallel decode+preprocess threads; omitted = auto (4 on >=16 cores)
-  # write_workers: 4           # PNG write threads; omitted = auto min(8, max(2, cpu//2))
+  # write_workers: 4           # PNG write threads; omitted = auto min(16, max(2, cpu//2))
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
 
 detect:
@@ -80,6 +80,7 @@ detect:
   # prompt_batch: 8             # prompts decoded per forward (default 8; lower on <16GB)
   # image_batch: 8              # images sharing one vision forward (default: auto by VRAM)
   # decode_batch: 16            # decoder batch; omitted = by free VRAM (>=45GB→64, >=25GB→32, else 16)
+  # stream_overlap: true        # omitted = auto (>=20GB free VRAM); overlap decoder with postprocess/mask D2H
   seg_format: polygon           # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.002    # recommended 0.002 for large datasets (default 0 = exact)
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
@@ -214,6 +215,7 @@ def _run_multi_gpu(
     config: Path, cfg: "RunConfig", *, gpus: int, tasks: str | None,
     resume: bool, limit: int | None, redo_detect: bool,
     redo_depth: bool, force: bool, wait_lock: float,
+    parallel_tasks: bool = False,
 ) -> None:
     devices = _select_gpu_devices(gpus)
     root_out = Path(cfg.dataset.out_dir)
@@ -225,6 +227,8 @@ def _run_multi_gpu(
     ]
     if tasks:
         cmd_base += ["--tasks", tasks]
+    if parallel_tasks:
+        cmd_base.append("--parallel-tasks")
     if not resume:
         cmd_base.append("--no-resume")
     if limit is not None:
@@ -247,6 +251,9 @@ def _run_multi_gpu(
         for i, dev in enumerate(devices):
             env = os.environ.copy()
             env["CUDA_VISIBLE_DEVICES"] = dev
+            # Divide the host CPU worker budget across shard processes instead
+            # of each shard spawning its own full-core pool.
+            env.setdefault("ASSISTLABEL_CPU_SHARDS", str(gpus))
             log_path = logs_dir / f"shard_{i}.log"
             log_fh = open(log_path, "w", encoding="utf-8")
             cmd = [*cmd_base, "--shard-index", str(i)]
@@ -310,6 +317,10 @@ def _run_multi_gpu(
             "different detect.classes ontology.[/]"
         )
     console.print(f"Shard logs: {logs_dir}")
+    console.print(
+        f"[dim]Shard metadata kept under {root_out / 'shards'}; "
+        "run 'assistlabel merge-shards -c ... --cleanup' to reclaim it.[/]"
+    )
 
 
 @app.command(help="Batch labeling pipeline: resumable, crash-safe; depth+detect in sequence")
@@ -367,6 +378,7 @@ def run(
             config, cfg, gpus=gpus, tasks=tasks, resume=resume, limit=limit,
             redo_detect=redo_detect, redo_depth=redo_depth,
             force=force, wait_lock=wait_lock,
+            parallel_tasks=cfg.parallel_tasks,
         )
         return
     redo = []
@@ -384,6 +396,9 @@ def run(
         console.print(
             f"Shard [cyan]{shard_index}/{shard_count}[/] -> {run_cfg.dataset.out_dir}"
         )
+    prev_cpu_shards = os.environ.get("ASSISTLABEL_CPU_SHARDS")
+    if shard_count > 1 and prev_cpu_shards is None:
+        os.environ["ASSISTLABEL_CPU_SHARDS"] = str(shard_count)
     try:
         report = run_pipeline(
             run_cfg, task_list, resume=resume, limit=limit,
@@ -400,6 +415,9 @@ def run(
     except Exception as e:
         err_console.print(f"Pipeline error: {e}")
         raise typer.Exit(code=1) from e
+    finally:
+        if shard_count > 1 and prev_cpu_shards is None:
+            os.environ.pop("ASSISTLABEL_CPU_SHARDS", None)
     _report(report)
     if shard_count > 1:
         console.print(
@@ -626,6 +644,14 @@ def status(
         console.print(stable)
 
 
+def _auto_workers(workers: int) -> int:
+    """Explicit worker count wins; 0 = auto from CPU cores (same cap as depth PNG writes)."""
+    if workers > 0:
+        return int(workers)
+    cpu = os.cpu_count() or 4
+    return max(2, min(16, cpu // 2))
+
+
 def _fmt_eta(seconds: float) -> str:
     seconds = int(seconds)
     if seconds < 90:
@@ -743,7 +769,10 @@ def viz_cmd(
     kind: str = typer.Option("depth,detect,semantic", "--kind",
                              help="comma list: depth,detect,semantic"),
     limit: int = typer.Option(None, "--limit", help="Only render the first N images per kind."),
-    workers: int = typer.Option(1, "--workers", help="Parallel worker threads for rendering."),
+    workers: int = typer.Option(
+        0, "--workers",
+        help="Parallel worker threads for rendering (0 = auto from CPU cores).",
+    ),
 ):
     """从已有标注产物生成/刷新可视化（depth_viz/detect_viz/semantic_viz），不重新推理。"""
     from .runner import build_viz
@@ -752,10 +781,13 @@ def viz_cmd(
     if limit is not None and limit < 1:
         err_console.print(f"--limit must be >= 1, got {limit}")
         raise typer.Exit(code=2)
-    if workers < 1:
-        err_console.print(f"--workers must be >= 1, got {workers}")
+    if workers < 0:
+        err_console.print(f"--workers must be >= 0 (0 = auto), got {workers}")
         raise typer.Exit(code=2)
-    counts = build_viz(cfg, [k.strip() for k in kind.split(",")], limit=limit, workers=workers)
+    counts = build_viz(
+        cfg, [k.strip() for k in kind.split(",")], limit=limit,
+        workers=_auto_workers(workers),
+    )
     console.print(
         f"Generated: depth_viz={counts['depth']}, detect_viz={counts['detect']}, "
         f"semantic_viz={counts['semantic']}"
@@ -770,7 +802,7 @@ def validate(
     seed: int = typer.Option(0, "--seed", help="Random seed for within-stratum review sampling."),
 ):
     """QA statistics, HTML report, and a lowest-confidence review list."""
-    from .qa import collect_stats, sample_review_list, write_report
+    from .qa import collect_stats_and_review, write_report
 
     cfg = _load_cfg(config)
     out_dir = Path(cfg.dataset.out_dir)
@@ -781,7 +813,7 @@ def validate(
         )
     coco_path = out_dir / "annotations.json"
     try:
-        stats = collect_stats(out_dir)
+        stats, review = collect_stats_and_review(out_dir, n=max(0, sample), seed=seed)
     except Exception as exc:  # noqa: BLE001
         err_console.print(f"{coco_path} unreadable: {exc}")
         raise typer.Exit(code=1) from exc
@@ -803,11 +835,6 @@ def validate(
         )
 
     if sample > 0:
-        try:
-            review = sample_review_list(out_dir, n=sample, seed=seed)
-        except Exception as exc:  # noqa: BLE001
-            err_console.print(f"{coco_path} unreadable: {exc}")
-            raise typer.Exit(code=1) from exc
         list_path = Path(cfg.dataset.out_dir) / "review_list.txt"
         list_path.write_text("\n".join(review), encoding="utf-8")
         console.print(f"Review list ({len(review)} images, stratified) -> [cyan]{list_path}[/]")
@@ -819,14 +846,17 @@ def verify(
     repair: bool = typer.Option(False, "--repair", help="Reset broken manifest entries for reprocessing."),
     as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
     deep: bool = typer.Option(False, "--deep", help="Also cross-check annotations.jsonl journal fragments."),
-    workers: int = typer.Option(1, "--workers", help="Parallel worker threads for PNG/source checks."),
+    workers: int = typer.Option(
+        0, "--workers",
+        help="Parallel worker threads for PNG/source checks (0 = auto from CPU cores).",
+    ),
 ):
     """Check every 'done' record's files are intact (crash / torn-write detection)."""
     from .verify import Issue, repair as do_repair, verify_outputs
 
     cfg = _load_cfg(config)
-    if workers < 1:
-        err_console.print(f"--workers must be >= 1, got {workers}")
+    if workers < 0:
+        err_console.print(f"--workers must be >= 0 (0 = auto), got {workers}")
         raise typer.Exit(code=2)
     shard_dirs = _unmerged_shard_dirs(cfg)
     warning = None
@@ -838,7 +868,7 @@ def verify(
         )
         if not as_json:
             console.print(f"[yellow]Note: {warning}[/]")
-    issues = verify_outputs(cfg, deep=deep, workers=workers)
+    issues = verify_outputs(cfg, deep=deep, workers=_auto_workers(workers))
     if as_json:
         payload = {
             "issues": [

@@ -34,6 +34,11 @@ from .dataset import (
 
 LABELME_VERSION = "5.4.1"
 
+# Compact JSON for machine-read artifacts (annotations/journal/manifest):
+# drops separator spaces, ~13% smaller on polygon-heavy files and slightly
+# faster to serialize/parse. Human-edited labelme files keep indentation.
+_COMPACT_JSON: dict[str, Any] = {"ensure_ascii": False, "separators": (",", ":")}
+
 
 # ---------------------------------------------------------------------------
 # COCO store utilities (detect 任务的原生输出格式)
@@ -68,7 +73,7 @@ def coco_save(coco: dict, path: str | Path) -> None:
         path, prefix=".coco_", suffix=".json",
         durable=durable_writes_enabled(),
     ) as f:
-        json.dump(ordered, f, ensure_ascii=False)
+        json.dump(ordered, f, **_COMPACT_JSON)
 
 
 def coco_empty_store(class_names: list[str]) -> dict:
@@ -201,7 +206,7 @@ class FragmentJournalWriter:
                 self._fh.write(b"\n")
                 self._needs_newline = False
             for fragment in fragments:
-                line = (json.dumps(fragment, ensure_ascii=False) + "\n").encode("utf-8")
+                line = (json.dumps(fragment, **_COMPACT_JSON) + "\n").encode("utf-8")
                 start = self._fh.tell()
                 self._fh.write(line)
                 positions.append((start, len(line)))
@@ -496,7 +501,7 @@ def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None
         durable=durable_writes_enabled(),
     ) as f:
         for _name, frag in items:
-            f.write(json.dumps(frag, ensure_ascii=False) + "\n")
+            f.write(json.dumps(frag, **_COMPACT_JSON) + "\n")
 
 
 class _JsonStream:
@@ -508,10 +513,16 @@ class _JsonStream:
         self._buf = ""
         self._pos = 0
         self._eof = False
+        # Reuse one decoder instead of constructing it for every token.
+        self._decoder = json.JSONDecoder()
 
-    def _fill(self) -> bool:
+    def _fill(self, grow: bool = False) -> bool:
         if self._eof:
             return False
+        if grow:
+            # A single token larger than the current chunk: grow geometrically
+            # so repeated raw_decode retries stay linear instead of quadratic.
+            self._chunk_size = min(self._chunk_size * 2, 128 * 1024 * 1024)
         chunk = self._f.read(self._chunk_size)
         if not chunk:
             self._eof = True
@@ -551,7 +562,7 @@ class _JsonStream:
         self._pos += 1
 
     def decode(self):
-        decoder = json.JSONDecoder()
+        decoder = self._decoder
         while True:
             self.skip_ws()
             if self._pos >= len(self._buf):
@@ -561,7 +572,7 @@ class _JsonStream:
             try:
                 obj, end = decoder.raw_decode(self._buf, self._pos)
             except json.JSONDecodeError:
-                if self._fill():
+                if self._fill(grow=True):
                     continue
                 raise
             # A token ending exactly at the buffer boundary may be split (e.g.
@@ -571,7 +582,6 @@ class _JsonStream:
                 continue
             self._pos = end
             return obj
-
 
 def iter_coco(
     path: str | Path, chunk_size: int = 1 << 20
@@ -748,9 +758,9 @@ def coco_write_from_fragments(
         path, prefix=".coco_", suffix=".json",
         durable=durable_writes_enabled(),
     ) as f:
-        f.write('{"categories": ')
-        json.dump(categories, f, ensure_ascii=False)
-        f.write(', "images": [')
+        f.write('{"categories":')
+        f.write(json.dumps(categories, **_COMPACT_JSON))
+        f.write(',"images":[')
         for i, name in enumerate(names):
             if lazy_images:
                 image = fragments.image_info(name)
@@ -764,9 +774,9 @@ def coco_write_from_fragments(
             }
             if i:
                 f.write(",")
-            json.dump(entry, f, ensure_ascii=False)
+            f.write(json.dumps(entry, **_COMPACT_JSON))
 
-        f.write('], "annotations": [')
+        f.write('],"annotations":[')
         ann_id = 1
         first = True
         if lazy_frags:
@@ -783,7 +793,7 @@ def coco_write_from_fragments(
                 if not first:
                     f.write(",")
                 first = False
-                json.dump(item, f, ensure_ascii=False)
+                f.write(json.dumps(item, **_COMPACT_JSON))
 
         f.write("]}")
 
@@ -802,15 +812,16 @@ def coco_merge_fragments_streamed(
     """
     p = Path(path)
     old_images: list[dict] = []
-    extra: dict[str, Any] = {}
-    for event, key, value in iter_coco(p):
-        if key == "images":
-            if event == "item" and isinstance(value, dict):
+    # Header-first files (the layout written by coco_save) expose categories +
+    # images before annotations, so the first pass never decodes the huge
+    # annotations array. Legacy layouts fall back to a full scan for images.
+    header = coco_header_streamable(p)
+    if header is not None:
+        _categories, old_images = header
+    else:
+        for event, key, value in iter_coco(p):
+            if key == "images" and event == "item" and isinstance(value, dict):
                 old_images.append(value)
-        elif key in ("categories", "annotations"):
-            continue
-        elif event == "value":
-            extra[key] = value
 
     by_name = {im["file_name"]: im for im in old_images}
     drop = set(drop_names or ())
@@ -853,17 +864,21 @@ def coco_merge_fragments_streamed(
         p, prefix=".coco_", suffix=".json",
         durable=durable_writes_enabled(),
     ) as f:
-        f.write('{"categories": ')
-        json.dump(categories, f, ensure_ascii=False)
-        f.write(', "images": [')
+        f.write('{"categories":')
+        f.write(json.dumps(categories, **_COMPACT_JSON))
+        f.write(',"images":[')
         for i, im in enumerate(old_images):
             if i:
                 f.write(",")
-            json.dump(im, f, ensure_ascii=False)
-        f.write('], "annotations": [')
+            f.write(json.dumps(im, **_COMPACT_JSON))
+        f.write('],"annotations":[')
         first = True
         next_ann_id = 1
+        extra: dict[str, Any] = {}
         for event, key, value in iter_coco(p):
+            if event == "value":
+                extra[key] = value
+                continue
             if key != "annotations" or event != "item" or not isinstance(value, dict):
                 continue
             if value.get("image_id") in remove_ids:
@@ -871,7 +886,7 @@ def coco_merge_fragments_streamed(
             if not first:
                 f.write(",")
             first = False
-            json.dump(value, f, ensure_ascii=False)
+            f.write(json.dumps(value, **_COMPACT_JSON))
             try:
                 ann_id = int(value.get("id", 0) or 0)
             except (TypeError, ValueError):
@@ -889,13 +904,13 @@ def coco_merge_fragments_streamed(
                 if not first:
                     f.write(",")
                 first = False
-                json.dump(item, f, ensure_ascii=False)
+                f.write(json.dumps(item, **_COMPACT_JSON))
         f.write("]")
         for key, value in extra.items():
-            f.write(", ")
-            json.dump(key, f, ensure_ascii=False)
-            f.write(": ")
-            json.dump(value, f, ensure_ascii=False)
+            f.write(",")
+            f.write(json.dumps(key, **_COMPACT_JSON))
+            f.write(":")
+            f.write(json.dumps(value, **_COMPACT_JSON))
         f.write("}")
 
 

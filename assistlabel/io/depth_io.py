@@ -20,16 +20,26 @@ MAX_UINT16 = 65535  # clip at 65.5 m
 
 
 def quantize_m_to_uint16(
-    depth_m: np.ndarray, valid: np.ndarray | None = None
+    depth_m: np.ndarray, valid: np.ndarray | None = None, *, inplace: bool = False
 ) -> np.ndarray:
     """Float meters -> uint16 millimeters, invalid (NaN/negative) -> 0.
 
     ``valid`` may supply a precomputed ``np.isfinite(depth_m) & (depth_m > 0)``
     mask (the depth writer already computes it for its sanity checks).
+    ``inplace`` reuses a writable C-contiguous float32 input array instead of
+    copying it (the array is mutated; used by the depth write workers which own
+    the freshly upsized map and no longer need the float values).
     """
     # In-place ops on one copy avoid the 4 full-size temporary arrays of the
     # naive np.where/np.clip/np.rint/astype chain (~2.5x faster).
-    d = np.array(depth_m, dtype=np.float32, copy=True)
+    can_reuse = (
+        inplace
+        and isinstance(depth_m, np.ndarray)
+        and depth_m.dtype == np.float32
+        and depth_m.flags["C_CONTIGUOUS"]
+        and depth_m.flags["WRITEABLE"]
+    )
+    d = depth_m if can_reuse else np.array(depth_m, dtype=np.float32, copy=True)
     if valid is None:
         valid = np.isfinite(d) & (d > 0)
     d *= DEPTH_SCALE
@@ -70,13 +80,14 @@ def imwrite_safe(path: str | Path, img: np.ndarray, params: list | None = None) 
 
 def save_depth_png(
     depth_m: np.ndarray, path: str | Path, compression: int = 1,
-    valid: np.ndarray | None = None,
+    valid: np.ndarray | None = None, *, inplace: bool = False,
 ) -> None:
     """Write depth as 16-bit PNG (uint16 millimeters).
 
     ``compression`` maps to cv2.IMWRITE_PNG_COMPRESSION (0=fastest/largest,
     9=smallest/slowest); default 1 + RLE strategy is the measured sweet spot
     (~53ms, 0.64MB per 1080p map; level 3 is ~2x slower for ~10% less size).
+    ``inplace`` lets the caller's float array be reused for quantization.
     """
     params = [int(cv2.IMWRITE_PNG_COMPRESSION), int(compression)]
     if compression >= 1 and hasattr(cv2, "IMWRITE_PNG_STRATEGY_RLE"):
@@ -84,7 +95,11 @@ def save_depth_png(
             int(cv2.IMWRITE_PNG_STRATEGY),
             int(cv2.IMWRITE_PNG_STRATEGY_RLE),
         ]
-    imwrite_safe(path, quantize_m_to_uint16(depth_m, valid=valid), params)
+    imwrite_safe(
+        path,
+        quantize_m_to_uint16(depth_m, valid=valid, inplace=inplace),
+        params,
+    )
 
 
 def read_depth_png(path: str | Path) -> np.ndarray:

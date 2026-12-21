@@ -182,7 +182,9 @@ class Manifest:
                         for rec in self.records.values():
                             if not first:
                                 f.write("\n")
-                            f.write(json.dumps(rec, ensure_ascii=False))
+                            f.write(json.dumps(
+                                rec, ensure_ascii=False, separators=(",", ":")
+                            ))
                             first = False
                         if not first:
                             f.write("\n")
@@ -226,7 +228,9 @@ class Manifest:
                 return
             dirty_paths = sorted(self._dirty)
             lines = [
-                json.dumps(self.records[p], ensure_ascii=False)
+                json.dumps(
+                    self.records[p], ensure_ascii=False, separators=(",", ":")
+                )
                 for p in dirty_paths if p in self.records
             ]
             self._dirty.clear()

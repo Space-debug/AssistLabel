@@ -68,15 +68,24 @@ def _manifest_errors(out_dir: Path) -> list[str]:
     return errors
 
 
-def collect_stats(out_dir: str | Path, coco: dict | None = None) -> dict:
-    out_dir = Path(out_dir)
+def _collect_stats_data(
+    out_dir: Path, coco: dict | None = None, *, collect_review: bool = False
+) -> tuple[dict, dict, dict[int, float]]:
+    """Single-pass stats + optional review-list data collection.
+
+    Returns ``(stats, files_by_id, min_score_by_id)``. ``files``/``min_score``
+    stay empty unless ``collect_review`` is set, so plain stats collection
+    does not retain per-image review metadata.
+    """
     coco_path = _coco_path(out_dir)
+    files: dict = {}
+    min_score: dict[int, float] = {}
     if coco is None and not coco_path.exists():
         return {
             "images": 0, "class_counts": {}, "score_hist": {},
             "objects_per_image": {"mean": 0, "max": 0, "min": 0},
             "depth_valid_ratio_mean": None, "errors": _manifest_errors(out_dir),
-        }
+        }, files, min_score
     score_hist: Counter = Counter()
     if coco is None:
         cats: dict = {}
@@ -89,11 +98,18 @@ def collect_stats(out_dir: str | Path, coco: dict | None = None) -> dict:
             if section == "categories":
                 cats[value.get("id")] = value.get("name")
             elif section == "images":
-                image_ids.append(value.get("id"))
+                iid = value.get("id")
+                image_ids.append(iid)
+                if collect_review:
+                    files[iid] = value.get("file_name")
             elif section == "annotations":
                 class_counts_by_id[value.get("category_id")] += 1
-                _add_score_hist(score_hist, float(value.get("score", 1.0)))
-                per_image[value.get("image_id")] += 1
+                score = float(value.get("score", 1.0))
+                _add_score_hist(score_hist, score)
+                iid = value.get("image_id")
+                per_image[iid] += 1
+                if collect_review:
+                    min_score[iid] = min(min_score.get(iid, 1.01), score)
         class_counts: Counter = Counter()
         for cid, n in class_counts_by_id.items():
             class_counts[cats.get(cid, "?")] += n
@@ -102,7 +118,6 @@ def collect_stats(out_dir: str | Path, coco: dict | None = None) -> dict:
     else:
         cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
         class_counts = Counter()
-        per_image = Counter()
         for ann in coco.get("annotations", []):
             class_counts[cats.get(ann.get("category_id"), "?")] += 1
             _add_score_hist(score_hist, float(ann.get("score", 1.0)))
@@ -112,11 +127,17 @@ def collect_stats(out_dir: str | Path, coco: dict | None = None) -> dict:
         image_ids = [im["id"] for im in coco.get("images", [])]
         n_images = len(image_ids)
         counts = [per_image.get(iid, 0) for iid in image_ids]
+        if collect_review:
+            files = {im["id"]: im["file_name"] for im in coco.get("images", [])}
+            for ann in coco.get("annotations", []):
+                iid = ann.get("image_id")
+                s = float(ann.get("score", 1.0))
+                min_score[iid] = min(min_score.get(iid, 1.01), s)
 
     # depth validity: sampled from the depth PNGs (capped for big sets)
     ratios = _sample_depth_valid_ratios(out_dir, limit=200)
 
-    return {
+    stats = {
         "images": n_images,
         "class_counts": dict(class_counts.most_common()),
         "score_hist": dict(score_hist),
@@ -130,6 +151,32 @@ def collect_stats(out_dir: str | Path, coco: dict | None = None) -> dict:
         ),
         "errors": _manifest_errors(out_dir),
     }
+    return stats, files, min_score
+
+
+def collect_stats(out_dir: str | Path, coco: dict | None = None) -> dict:
+    stats, _files, _min_score = _collect_stats_data(
+        Path(out_dir), coco, collect_review=False
+    )
+    return stats
+
+
+def collect_stats_and_review(
+    out_dir: str | Path, n: int = 50, seed: int = 0, coco: dict | None = None
+) -> tuple[dict, list[str]]:
+    """Collect QA stats and the stratified review list in one COCO pass.
+
+    The ``validate`` command used to stream ``annotations.json`` twice (once
+    for stats, once for the review list); this halves the parse cost on large
+    datasets.
+    """
+    stats, files, min_score = _collect_stats_data(
+        Path(out_dir), coco, collect_review=n > 0
+    )
+    review = (
+        _select_review_list(files, min_score, n=n, seed=seed) if n > 0 else []
+    )
+    return stats, review
 
 
 def _add_score_hist(score_hist: Counter, score: float) -> None:
@@ -204,42 +251,12 @@ def _review_stratum(min_score: float, has_annotations: bool) -> int:
     return len(SCORE_BUCKETS) + 1
 
 
-def sample_review_list(
-    out_dir: str | Path, n: int = 50, seed: int = 0, coco: dict | None = None
+def _select_review_list(
+    files: dict, min_score: dict[int, float], n: int = 50, seed: int = 0
 ) -> list[str]:
-    """Stratified review list (zero-detection + score buckets).
-
-    Strata are the zero-detection images (most likely false negatives) and the
-    confidence buckets used by the QA histogram. When ``n`` is smaller than
-    the dataset, quotas are allocated proportionally across strata and images
-    within each stratum are sampled with ``seed`` for reproducibility. The
-    returned list is ordered by review risk: zero-detection images first, then
-    lowest minimum score, then file name.
-    """
-    out_dir = Path(out_dir)
-    coco_path = _coco_path(out_dir)
+    """Stratified review selection over already-read image metadata."""
     if n <= 0:
         return []
-    files: dict = {}
-    min_score: dict[int, float] = {}
-    if coco is not None:
-        files = {im["id"]: im["file_name"] for im in coco.get("images", [])}
-        for ann in coco.get("annotations", []):
-            iid = ann.get("image_id")
-            s = float(ann.get("score", 1.0))
-            min_score[iid] = min(min_score.get(iid, 1.01), s)
-    else:
-        if not coco_path.exists():
-            return []
-        for event, section, value in iter_coco(coco_path):
-            if event != "item" or not isinstance(value, dict):
-                continue
-            if section == "images":
-                files[value["id"]] = value["file_name"]
-            elif section == "annotations":
-                iid = value.get("image_id")
-                s = float(value.get("score", 1.0))
-                min_score[iid] = min(min_score.get(iid, 1.01), s)
     strata: dict[int, list[tuple[float, str, int]]] = {}
     for iid, name in files.items():
         has_ann = iid in min_score
@@ -297,3 +314,42 @@ def sample_review_list(
         ),
     )
     return [files[iid] for iid in ordered]
+
+
+def sample_review_list(
+    out_dir: str | Path, n: int = 50, seed: int = 0, coco: dict | None = None
+) -> list[str]:
+    """Stratified review list (zero-detection + score buckets).
+
+    Strata are the zero-detection images (most likely false negatives) and the
+    confidence buckets used by the QA histogram. When ``n`` is smaller than
+    the dataset, quotas are allocated proportionally across strata and images
+    within each stratum are sampled with ``seed`` for reproducibility. The
+    returned list is ordered by review risk: zero-detection images first, then
+    lowest minimum score, then file name.
+    """
+    out_dir = Path(out_dir)
+    coco_path = _coco_path(out_dir)
+    if n <= 0:
+        return []
+    files: dict = {}
+    min_score: dict[int, float] = {}
+    if coco is not None:
+        files = {im["id"]: im["file_name"] for im in coco.get("images", [])}
+        for ann in coco.get("annotations", []):
+            iid = ann.get("image_id")
+            s = float(ann.get("score", 1.0))
+            min_score[iid] = min(min_score.get(iid, 1.01), s)
+    else:
+        if not coco_path.exists():
+            return []
+        for event, section, value in iter_coco(coco_path):
+            if event != "item" or not isinstance(value, dict):
+                continue
+            if section == "images":
+                files[value["id"]] = value["file_name"]
+            elif section == "annotations":
+                iid = value.get("image_id")
+                s = float(value.get("score", 1.0))
+                min_score[iid] = min(min_score.get(iid, 1.01), s)
+    return _select_review_list(files, min_score, n=n, seed=seed)

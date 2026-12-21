@@ -85,10 +85,19 @@ def _stream_overlap_enabled() -> bool:
     Keeps next-group GPU decode running while the current group's CPU NMS and
     mask D2H happen on a second stream. Measured ~3-5% faster for many prompt
     groups (e.g. 22 prompts), ~0% for small prompt counts, at the cost of one
-    extra group's decoder outputs (~1-2GB). Default off.
+    extra group's decoder outputs (~1-2GB). Default off unless enabled by the
+    pipeline's VRAM-aware auto policy (``detect.stream_overlap``).
     """
     value = os.environ.get("ASSISTLABEL_STREAM_OVERLAP", "").strip().lower()
     return value not in ("", "0", "false", "no", "off")
+
+
+def _stream_overlap_env_setting() -> bool | None:
+    """Explicit env override: True/False, or None when unset/empty."""
+    raw = os.environ.get("ASSISTLABEL_STREAM_OVERLAP")
+    if raw is None or not raw.strip():
+        return None
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 class _ShapeBucketCompiledModel:
@@ -227,6 +236,20 @@ class Sam3Engine(BaseEngine):
         self._fast_vision_repeat = False
         # processor may be called by a prefetch thread while inference runs
         self._processor_lock = threading.Lock()
+        # cached (compute, post) CUDA streams for optional stream overlap
+        self._streams: dict[str, tuple[Any, Any]] = {}
+
+    def _get_overlap_streams(self, device: str) -> tuple[Any, Any]:
+        key = str(device)
+        pair = self._streams.get(key)
+        if pair is None:
+            torch = self._torch
+            pair = (
+                torch.cuda.Stream(device=device),
+                torch.cuda.Stream(device=device),
+            )
+            self._streams[key] = pair
+        return pair
 
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         try:
@@ -503,6 +526,7 @@ class Sam3Engine(BaseEngine):
         self._fast_vision_repeat = False
         self._text_cache.clear()
         self._text_batch_cache.clear()
+        self._streams.clear()
         _clear_sam3_transformers_caches()
         # The monkeypatched bound methods (and optionally torch.compile)
         # form reference cycles; collect them before returning GPU memory to
@@ -672,9 +696,10 @@ class Sam3Engine(BaseEngine):
         batch's GPU work)."""
         if self._model is None or self._processor is None:
             raise EngineError(f"{self.name}: call load() before infer_many()")
-        if self.device == "cuda" and (
-            self.params.get("stream_overlap") or _stream_overlap_enabled()
-        ):
+        overlap = self.params.get("stream_overlap")
+        if overlap is None:
+            overlap = _stream_overlap_enabled()
+        if self.device == "cuda" and overlap:
             return self._infer_many_prepared_pipelined(
                 prepared, prompts,
                 conf_thres=conf_thres,
@@ -835,8 +860,7 @@ class Sam3Engine(BaseEngine):
         out: list[list[Detection]] = [[] for _ in range(n_img)]
 
         default_stream = torch.cuda.current_stream(device)
-        compute_stream = torch.cuda.Stream(device=device)
-        post_stream = torch.cuda.Stream(device=device)
+        compute_stream, post_stream = self._get_overlap_streams(device)
         start_event = torch.cuda.Event()
         start_event.record(default_stream)
         compute_stream.wait_event(start_event)

@@ -1074,3 +1074,522 @@ def test_hub_prefers_any_local_cache_before_network(tmp_path, monkeypatch):
     assert hub.resolve_model_dir_files(
         "orbit/x", "", ["config.json", "model.safetensors"], hub.SOURCE_AUTO
     ) == str(snapshot)
+
+
+# -- 1.18.0 P0 optimizations -------------------------------------------------
+def test_detect_prepared_batch_drops_rgb_buffers():
+    import queue as _queue
+    import threading
+    from pathlib import Path
+
+    from assistlabel.runner import _DetectPhase
+
+    class _PrepEngine:
+        def prepare_images(self, rgbs):
+            return {"pixel_values": np.zeros((len(rgbs), 3, 2, 2), np.float32)}
+
+    phase = SimpleNamespace(
+        engine=_PrepEngine(),
+        _prep_stop=threading.Event(),
+        _prepared_q=_queue.Queue(maxsize=2),
+    )
+    rgb_a = np.zeros((12, 16, 3), np.uint8)
+    rgb_b = np.zeros((8, 10, 3), np.uint8)
+    batch = [
+        (Path("a.png"), rgb_a, None, "hash-a"),
+        (Path("b.png"), rgb_b, None, "hash-b"),
+        (Path("c.png"), None, ValueError("bad"), None),
+    ]
+    _DetectPhase._emit_prepared_batch(phase, batch)
+    queued_batch, prepared = phase._prepared_q.get_nowait()
+    assert prepared is not None
+    assert queued_batch[0][1] == (12, 16)
+    assert queued_batch[1][1] == (8, 10)
+    assert isinstance(queued_batch[2][2], ValueError)
+    assert all(
+        not isinstance(item[1], np.ndarray)
+        for item in batch if item[2] is None
+    )
+
+
+def test_detect_prepared_oom_fallback_reloads_source(tmp_path):
+    import io
+
+    from rich.console import Console
+    from rich.progress import Progress
+
+    from assistlabel.core.pipeline import Manifest, RunReport
+    from assistlabel.engines.mock import MockDetectEngine
+    from assistlabel.io.dataset import out_paths, scan_images
+    from assistlabel.runner import _run_detect_phase
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(2):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["detect"],
+        "detect": {
+            "model": "mock-detect", "device": "cpu", "image_batch": 2,
+            "classes": {"car": "car"},
+        },
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+
+    class _OOMEngine(MockDetectEngine):
+        def __init__(self):
+            super().__init__()
+            self.reloaded = []
+
+        def prepare_images(self, rgbs):
+            return {"pixel_values": np.zeros((len(rgbs), 3, 2, 2), np.float32)}
+
+        def infer_many_prepared(self, prepared, prompts, **kwargs):
+            raise RuntimeError("CUDA out of memory")
+
+        def infer(self, image_rgb, prompts=None, **params):
+            self.reloaded.append(image_rgb.shape)
+            return super().infer(image_rgb, prompts=prompts, **params)
+
+    images = scan_images(raw)
+    engine = _OOMEngine()
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=2)
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("detect", total=2)
+        failed = _run_detect_phase(
+            cfg, engine, images, manifest, report, progress, pid,
+            ontology_hash="h", coco_path=cfg.dataset.out_dir / "annotations.json",
+        )
+    assert failed == 0 and report.processed == 2
+    assert sorted(engine.reloaded) == [(20, 24, 3), (20, 24, 3)]
+    assert manifest.is_done(str(images[0]), "detect")
+
+
+def test_depth_raw_writer_resizes_in_worker_and_quantize_inplace(tmp_path):
+    from assistlabel.io.dataset import out_paths
+    from assistlabel.io.depth_io import (
+        quantize_m_to_uint16,
+        read_depth_png,
+    )
+    from assistlabel.runner import make_depth_writer
+
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(tmp_path / "raw"),
+                    "out_dir": str(tmp_path / "out")},
+        "tasks": ["depth"],
+        "depth": {"model": "da3-metric-L"},
+    })
+    raw = tmp_path / "raw"
+    raw.mkdir(parents=True)
+    img_path = raw / "a.png"
+    cv2.imwrite(str(img_path), np.zeros((20, 24, 3), np.uint8))
+    depth_raw = np.full((4, 6), 5.0, dtype=np.float32)
+    extra = make_depth_writer(cfg)(
+        img_path, {"depth_m": depth_raw, "original_size": (20, 24)}
+    )
+    assert extra["depth_height"] == 20 and extra["depth_width"] == 24
+    loaded = read_depth_png(
+        out_paths(cfg.dataset.out_dir, img_path, cfg.dataset.image_dir)["depth_png"]
+    )
+    assert loaded.shape == (20, 24)
+    assert loaded[10, 12] == pytest.approx(5.0, abs=1e-3)
+
+    a = np.array([[1.5, 2.5]], dtype=np.float32)
+    b = np.array([[1.5, 2.5]], dtype=np.float32)
+    out_inplace = quantize_m_to_uint16(a, inplace=True)
+    out_copy = quantize_m_to_uint16(b)
+    assert np.array_equal(out_inplace, out_copy)
+    assert a[0, 0] == pytest.approx(1500.0)  # input buffer reused/mutated
+    assert b[0, 0] == pytest.approx(1.5)     # default keeps caller's array
+    ro = np.full((2, 2), 1.0, np.float32)
+    ro.flags.writeable = False
+    assert np.array_equal(
+        quantize_m_to_uint16(ro, inplace=True),
+        quantize_m_to_uint16(np.full((2, 2), 1.0, np.float32)),
+    )
+
+
+def test_da3_format_results_raw_keeps_process_resolution():
+    from assistlabel.engines.depth_anything3 import DepthAnything3Engine
+
+    engine = DepthAnything3Engine("depth-anything/DA3METRIC-LARGE")
+    fake = SimpleNamespace(depth=[np.ones((7, 9), np.float32)])
+    raw = engine._format_results(fake, [(20, 24)], resize=False)[0]
+    assert raw["depth_m"].shape == (7, 9)
+    assert raw["original_size"] == (20, 24)
+    full = engine._format_results(fake, [(20, 24)])[0]
+    assert full["depth_m"].shape == (20, 24)
+    assert "original_size" not in full
+
+
+def test_depth_phase_uses_raw_engine_and_background_manifest_save(tmp_path, monkeypatch):
+    import io
+    import threading
+
+    from rich.console import Console
+    from rich.progress import Progress
+
+    from assistlabel.core.pipeline import Manifest, RunReport
+    from assistlabel.engines.mock import MockDepthEngine
+    from assistlabel.io.dataset import out_paths, scan_images
+    from assistlabel.io.depth_io import imread_unchanged
+    from assistlabel.runner import _run_depth_phase
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for i in range(2):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((20, 24, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth"],
+        "depth": {"model": "mock-depth", "device": "cpu", "batch_size": 2,
+                  "prefetch": 2, "prefetch_workers": 1, "write_workers": 1},
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+
+    class _RawDepth(MockDepthEngine):
+        def __init__(self):
+            super().__init__()
+            self.raw_calls = 0
+
+        def preprocess_image(self, image_rgb):
+            h, w = image_rgb.shape[:2]
+            return SimpleNamespace(shape=(3, h, w)), (h, w)
+
+        def infer_batch_preprocessed(self, items):
+            raise AssertionError("raw path preferred when available")
+
+        def infer_batch_preprocessed_raw(self, items):
+            self.raw_calls += 1
+            return [
+                {"depth_m": np.full((4, 6), 5.0, np.float32),
+                 "original_size": (int(h), int(w))}
+                for _t, (h, w) in items
+            ]
+
+    seen_threads = []
+    orig_maybe_save = Manifest.maybe_save
+
+    def spy_maybe_save(self, interval=5.0):
+        seen_threads.append(threading.current_thread().name)
+        return orig_maybe_save(self, interval)
+
+    monkeypatch.setattr(Manifest, "maybe_save", spy_maybe_save)
+    images = scan_images(raw)
+    engine = _RawDepth()
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=2)
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("depth", total=2)
+        failed = _run_depth_phase(cfg, engine, images, manifest, report, progress, pid)
+    assert failed == 0 and report.processed == 2 and engine.raw_calls == 1
+    for im in images:
+        assert manifest.is_done(str(im), "depth")
+        p = out_paths(cfg.dataset.out_dir, im, cfg.dataset.image_dir)["depth_png"]
+        assert imread_unchanged(p).shape == (20, 24)
+    assert any(t.startswith("assistlabel-depth-manifest") for t in seen_threads)
+
+
+def test_compact_json_artifacts_and_large_token_chunk_growth(tmp_path):
+    import json
+
+    from assistlabel.core.pipeline import Manifest
+    from assistlabel.io.annotations import (
+        FragmentJournalWriter,
+        coco_load,
+        coco_save,
+        iter_coco,
+    )
+
+    coco = {
+        "categories": [{"id": 1, "name": "car", "supercategory": ""}],
+        "images": [{"id": 1, "file_name": "a.png", "width": 10, "height": 8}],
+        "annotations": [{
+            "id": 1, "image_id": 1, "category_id": 1,
+            "segmentation": [[1.5, 2.5, 3.5, 4.5, 5.5, 6.5]],
+            "bbox": [1.5, 2.5, 4.0, 4.0], "area": 9.0,
+            "iscrowd": 0, "score": 0.9,
+        }],
+    }
+    p = tmp_path / "annotations.json"
+    coco_save(coco, p)
+    raw_text = p.read_text(encoding="utf-8")
+    assert '": ' not in raw_text and ", " not in raw_text
+    assert coco_load(p) == coco
+
+    jp = tmp_path / "annotations.jsonl"
+    writer = FragmentJournalWriter(jp)
+    try:
+        writer.append_many([{"image": {"file_name": "a.png", "width": 10},
+                             "annotations": []}])
+    finally:
+        writer.close()
+    jtext = jp.read_text(encoding="utf-8")
+    assert '": ' not in jtext and ", " not in jtext
+
+    m = Manifest(tmp_path / "manifest.jsonl")
+    m.mark("a.png", "depth", "done", seconds=0.5)
+    m.save()
+    mtext = (tmp_path / "manifest.jsonl").read_text(encoding="utf-8")
+    assert '": ' not in mtext and ", " not in mtext
+
+    big = {"images": [], "annotations": [], "categories": [],
+           "info": {"blob": "x" * 5000}}
+    bp = tmp_path / "big.json"
+    bp.write_text(json.dumps(big), encoding="utf-8")
+    seen = {}
+    for event, key, value in iter_coco(bp, chunk_size=16):
+        if event == "value" and key == "info":
+            seen[key] = value
+    assert seen["info"] == {"blob": "x" * 5000}
+
+
+def test_streaming_merge_header_fast_path_preserves_extras_and_matches(tmp_path):
+    import json
+
+    from assistlabel.io.annotations import (
+        apply_fragments_to_coco,
+        coco_merge_fragments_streamed,
+        coco_save,
+    )
+
+    cats = [{"id": 1, "name": "car", "supercategory": ""}]
+    old = {
+        "categories": cats,
+        "images": [
+            {"id": 5, "file_name": "old1.png", "width": 10, "height": 8},
+            {"id": 9, "file_name": "old2.png", "width": 10, "height": 8},
+        ],
+        "annotations": [
+            {"id": 40, "image_id": 5, "category_id": 1,
+             "segmentation": [], "bbox": [1, 1, 2, 2], "area": 4,
+             "iscrowd": 0, "score": 0.9},
+            {"id": 44, "image_id": 9, "category_id": 1,
+             "segmentation": [], "bbox": [2, 2, 2, 2], "area": 4,
+             "iscrowd": 0, "score": 0.8},
+        ],
+        "info": {"description": "preserve me"},
+    }
+    fragments = {
+        "new1.png": {
+            "image": {"file_name": "new1.png", "width": 20, "height": 16},
+            "annotations": [{
+                "category_id": 1, "segmentation": [], "bbox": [1, 1, 3, 3],
+                "area": 9, "iscrowd": 0, "score": 0.95,
+            }],
+        }
+    }
+    src = tmp_path / "old.json"
+    coco_save(old, src)
+    ref = json.loads(json.dumps(old))
+    apply_fragments_to_coco(ref, fragments)
+    coco_save(ref, tmp_path / "ref.json")
+    coco_merge_fragments_streamed(src, fragments, cats)
+    assert json.loads(src.read_text(encoding="utf-8")) == json.loads(
+        (tmp_path / "ref.json").read_text(encoding="utf-8")
+    )
+
+
+def test_validate_single_coco_pass_and_auto_workers(tmp_path, monkeypatch):
+    import json
+
+    from assistlabel import cli
+    from assistlabel import qa
+    from assistlabel.io.annotations import coco_empty_store, coco_upsert_image
+
+    out = tmp_path / "out"
+    out.mkdir()
+    coco = coco_empty_store(["car"])
+    ids = [coco_upsert_image(coco, f"img{i}.png", 10, 10) for i in range(3)]
+    for n, (iid, score) in enumerate(zip(ids, [0.8, 0.65, 0.95]), start=1):
+        coco["annotations"].append({
+            "id": n, "image_id": iid, "category_id": 1,
+            "segmentation": [], "bbox": [0, 0, 2, 2], "area": 4,
+            "iscrowd": 0, "score": score,
+        })
+    (out / "annotations.json").write_text(json.dumps(coco), encoding="utf-8")
+
+    calls = []
+    orig = qa.iter_coco
+
+    def spy(path, *args, **kwargs):
+        calls.append(str(path))
+        yield from orig(path, *args, **kwargs)
+
+    monkeypatch.setattr(qa, "iter_coco", spy)
+    stats, review = qa.collect_stats_and_review(out, n=2, seed=3)
+    assert len(calls) == 1
+    assert stats == qa.collect_stats(out, coco=coco)
+    assert review == qa.sample_review_list(out, n=2, seed=3, coco=coco)
+    expected = max(2, min(16, (os.cpu_count() or 4) // 2))
+    assert cli._auto_workers(0) == expected
+    assert cli._auto_workers(3) == 3
+
+
+def test_stream_overlap_auto_and_param_reset(tmp_path, monkeypatch):
+    from assistlabel.core.registry import ModelRegistry
+    from assistlabel.runner import _load_engine
+
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(tmp_path / "raw"),
+                    "out_dir": str(tmp_path / "out")},
+        "detect": {"classes": {"car": "car"}},
+    })
+
+    def engine(free_gb):
+        cuda = SimpleNamespace(
+            get_device_properties=lambda dev: SimpleNamespace(
+                total_memory=int(80 * 1024 ** 3)
+            ),
+            mem_get_info=lambda dev: (
+                int(free_gb * 1024 ** 3), int(80 * 1024 ** 3)
+            ),
+        )
+        return SimpleNamespace(
+            _torch=SimpleNamespace(cuda=cuda), device="cuda",
+            params={"prompt_batch": 8},
+        )
+
+    monkeypatch.delenv("ASSISTLABEL_STREAM_OVERLAP", raising=False)
+    e60 = engine(60)
+    _auto_detect_batching(cfg, e60, 22)
+    assert e60.params["stream_overlap"] is True
+    e10 = engine(10)
+    _auto_detect_batching(cfg, e10, 22)
+    assert e10.params["stream_overlap"] is False
+
+    cfg.detect.stream_overlap = False
+    e60b = engine(60)
+    _auto_detect_batching(cfg, e60b, 22)
+    assert e60b.params["stream_overlap"] is False
+
+    cfg.detect.stream_overlap = None
+    monkeypatch.setenv("ASSISTLABEL_STREAM_OVERLAP", "0")
+    e60c = engine(60)
+    _auto_detect_batching(cfg, e60c, 22)
+    assert e60c.params["stream_overlap"] is False
+    monkeypatch.setenv("ASSISTLABEL_STREAM_OVERLAP", "1")
+    e10b = engine(10)
+    _auto_detect_batching(cfg, e10b, 22)
+    assert e10b.params["stream_overlap"] is True
+
+    monkeypatch.setattr("assistlabel.runner._ENGINE_CACHE", {})
+    from assistlabel.runner import build_engine
+
+    stale = build_engine("mock_detect", "", {})
+    stale.params.update({
+        "prompt_batch": 99, "decode_batch": 64, "stream_overlap": True,
+    })
+    _load_engine(None, ModelRegistry.load(), "mock-detect", "cpu", False, "auto")
+    assert "prompt_batch" not in stale.params
+    assert "decode_batch" not in stale.params
+    assert "stream_overlap" not in stale.params
+
+
+def test_sam3_overlap_streams_cached_per_device():
+    from assistlabel.engines.sam3 import Sam3Engine
+
+    created = []
+
+    def make_stream(device=None):
+        obj = object()
+        created.append(device)
+        return obj
+
+    engine = Sam3Engine()
+    engine._torch = SimpleNamespace(cuda=SimpleNamespace(Stream=make_stream))
+    a = engine._get_overlap_streams("cuda:0")
+    b = engine._get_overlap_streams("cuda:0")
+    assert a is b and len(created) == 2
+    c = engine._get_overlap_streams("cuda:1")
+    assert c is not a and len(created) == 4
+
+
+def test_cli_multi_gpu_forwards_parallel_tasks_and_cpu_budget(tmp_path, monkeypatch):
+    from assistlabel import cli
+    import assistlabel.runner as R
+
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth"],
+        "depth": {"model": "mock-depth", "device": "cpu"},
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+    cmds = []
+    envs = []
+
+    class _Proc:
+        def wait(self):
+            return 0
+
+    class _Log:
+        def close(self):
+            pass
+
+    def fake_popen(cmd, **kwargs):
+        cmds.append(cmd)
+        envs.append(kwargs.get("env", {}))
+        return _Proc()
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("builtins.open", lambda *a, **k: _Log())
+    monkeypatch.setattr(R, "merge_shards", lambda cfg, **kw: {
+        "shards": 2, "manifest_images": 0, "detect_images": 0,
+        "depth_pngs": 0, "skipped_stale_fragments": 0, "cleaned": 0,
+    })
+    cli._run_multi_gpu(
+        cfg_path, cfg, gpus=2, tasks=None, resume=True, limit=None,
+        redo_detect=False, redo_depth=False, force=False, wait_lock=0.0,
+        parallel_tasks=True,
+    )
+    assert len(cmds) == 2
+    assert all("--parallel-tasks" in cmd for cmd in cmds)
+    assert all(env.get("ASSISTLABEL_CPU_SHARDS") == "2" for env in envs)
+
+
+def test_cpu_shards_divides_auto_worker_budget(tmp_path, monkeypatch):
+    from assistlabel.runner import _effective_depth_prefetch
+
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(tmp_path / "raw"),
+                    "out_dir": str(tmp_path / "out")},
+        "tasks": ["depth"],
+        "depth": {"model": "mock-depth"},
+    })
+    monkeypatch.setenv("ASSISTLABEL_CPU_SHARDS", "4")
+    cpu = (os.cpu_count() or 4) // 4
+    assert _effective_write_workers(cfg.depth) == max(2, min(16, cpu // 2))
+    prefetch, workers = _effective_depth_prefetch(cfg.depth, True)
+    if cpu >= 16:
+        assert (prefetch, workers) == (8, 4)
+    else:
+        assert (prefetch, workers) == (4, 2)
+
+
+def test_detect_writer_skips_out_paths_without_fuse_depth(tmp_path, monkeypatch):
+    import assistlabel.runner as R
+
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(tmp_path / "raw"),
+                    "out_dir": str(tmp_path / "out")},
+        "tasks": ["detect"],
+        "detect": {"classes": {"car": "car"}, "fuse_depth": False},
+    })
+    monkeypatch.setattr(
+        R, "out_paths",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("out_paths called")),
+    )
+    write = make_detect_writer(cfg, [("car", "car")], {"car": 1})
+    det = Detection(label="car", score=0.9, box=(1, 1, 5, 5),
+                    mask=np.ones((10, 10), bool))
+    frag = write(tmp_path / "raw" / "a.png", (10, 10), [det])
+    assert frag["image"]["file_name"] == "a.png"
+    assert len(frag["annotations"]) == 1

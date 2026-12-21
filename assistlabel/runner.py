@@ -107,6 +107,14 @@ _FATAL_CUDA_MARKERS = (
 )
 
 
+def _cpu_shards() -> int:
+    """Number of parallel processes sharing this host's CPUs (multi-GPU shards)."""
+    try:
+        return max(1, int(os.environ.get("ASSISTLABEL_CPU_SHARDS", "1")))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _effective_write_workers(depth_or_detect_cfg: Any, *, detect: bool = False) -> int:
     """Explicit write_workers wins; otherwise scale with CPU cores.
 
@@ -114,13 +122,14 @@ def _effective_write_workers(depth_or_detect_cfg: Any, *, detect: bool = False) 
     measured 4K PNG throughput +30% on a 128-core host). Detect fragment
     encoding is light and Python/GIL-heavy: more writer threads contend with
     the main inference thread (measured 2 workers 3.32s vs 16 workers 3.51s),
-    so detect keeps its configured default of 2.
+    so detect keeps its configured default of 2. ``ASSISTLABEL_CPU_SHARDS``
+    divides the CPU budget across parallel shard processes.
     """
     if "write_workers" in getattr(depth_or_detect_cfg, "model_fields_set", set()):
         return max(1, int(depth_or_detect_cfg.write_workers))
     if detect:
         return max(1, int(depth_or_detect_cfg.write_workers))
-    cpu = os.cpu_count() or 4
+    cpu = max(1, (os.cpu_count() or 4) // _cpu_shards())
     return max(2, min(16, cpu // 2))
 
 
@@ -161,7 +170,7 @@ def _effective_depth_prefetch(depth_cfg: Any, preprocess_mode: bool) -> tuple[in
     if not preprocess_mode:
         return prefetch, workers
     fields = getattr(depth_cfg, "model_fields_set", set())
-    cpu = os.cpu_count() or 4
+    cpu = max(1, (os.cpu_count() or 4) // _cpu_shards())
     if cpu >= 16:
         if "prefetch" not in fields:
             prefetch = max(prefetch, 8)
@@ -299,6 +308,12 @@ def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device
     if extra_params:
         params.update({k: v for k, v in extra_params.items() if v is not None})
     engine = build_engine(spec.provider, spec.hf_id, params)
+    # Reset per-run parameters on cached engines (run-batch switches configs):
+    # auto-tuned values written by a previous config must not leak into this one.
+    if isinstance(getattr(engine, "params", None), dict):
+        fresh_params = dict(params)
+        engine.params.clear()
+        engine.params.update(fresh_params)
     sig = (str(device), bool(half), str(source))
     if _engine_loaded(engine) and getattr(engine, "_loaded_sig", None) == sig:
         if announce:
@@ -558,6 +573,14 @@ def make_depth_writer(
     def write(image_path: Path, result: dict[str, Any]) -> dict[str, Any]:
         paths = out_paths(cfg.dataset.out_dir, image_path, cfg.dataset.image_dir)
         depth: np.ndarray = result["depth_m"]
+        orig_size = result.get("original_size")
+        if orig_size is not None:
+            oh, ow = int(orig_size[0]), int(orig_size[1])
+            if depth.shape[:2] != (oh, ow):
+                # Raw depth arrives at the model's processing resolution; the
+                # full-res upsample runs here in the write worker instead of on
+                # the GPU critical path.
+                depth = cv2.resize(depth, (ow, oh), interpolation=cv2.INTER_LINEAR)
 
         # sanity sentinel: near-empty depth means the engine or preprocessing
         # is misaligned — fail the image instead of storing junk. Do not use
@@ -586,7 +609,7 @@ def make_depth_writer(
 
         save_depth_png(
             depth, paths["depth_png"], compression=cfg.depth.png_compression,
-            valid=valid,
+            valid=valid, inplace=True,
         )
         dh, dw = depth.shape[:2]
         source_hash = result.get("_source_hash") or file_hash(image_path)
@@ -655,6 +678,12 @@ class _DepthPhase:
             and hasattr(engine, "infer_batch_preprocessed")
             and getattr(engine, "_inline_ready", True)
         )
+        # Prefer the raw-depth variant when available: it keeps process-res
+        # depth so the full-resolution upsample happens in the write workers.
+        self.raw_depth = (
+            self.preprocess_mode
+            and callable(getattr(engine, "infer_batch_preprocessed_raw", None))
+        )
         self.batch_size = _effective_depth_batch_size(
             cfg.depth, engine, self.preprocess_mode
         )
@@ -676,6 +705,12 @@ class _DepthPhase:
         self.write_pool = ThreadPoolExecutor(
             max_workers=self.write_workers
         )
+        # Manifest persistence (incremental append + optional fsync) runs on a
+        # dedicated thread so a slow fsync never stalls the GPU pipeline.
+        self.manifest_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="assistlabel-depth-manifest",
+        )
+        self._manifest_fut: Future | None = None
         # Allow several batches of writes in flight (not just one): with
         # batch_size 4 only 4 PNG encoders ran at a time even when
         # write_workers=8, and the main thread waited ~20ms per batch for the
@@ -707,17 +742,29 @@ class _DepthPhase:
             )
         # throttled: save() rewrites the whole manifest, so per-batch saves are
         # O(N^2) on large datasets. Crash-safe final save happens in run_pipeline.
-        self.manifest.maybe_save(5.0)
+        self._schedule_manifest_save()
+
+    def _schedule_manifest_save(self) -> None:
+        """Persist the manifest in the background without piling up tasks."""
+        if self._manifest_fut is not None:
+            if not self._manifest_fut.done():
+                return
+            self._manifest_fut.result()  # surface background write errors
+            self._manifest_fut = None
+        self._manifest_fut = self.manifest_pool.submit(
+            self.manifest.maybe_save, 5.0
+        )
 
     def _infer_results(
         self, items: list[tuple[Path, Any, str | None]]
     ) -> list[dict[str, Any]]:
         def _call_batch(batch_items):
+            payloads = [item[1] for item in batch_items]
             if self.preprocess_mode:
-                return self.engine.infer_batch_preprocessed(
-                    [item[1] for item in batch_items]
-                )
-            return self.engine.infer_batch([item[1] for item in batch_items])
+                if self.raw_depth:
+                    return self.engine.infer_batch_preprocessed_raw(payloads)
+                return self.engine.infer_batch_preprocessed(payloads)
+            return self.engine.infer_batch(payloads)
 
         try:
             t0 = time.perf_counter()
@@ -745,7 +792,12 @@ class _DepthPhase:
                 try:
                     t0 = time.perf_counter()
                     if self.preprocess_mode:
-                        res = self.engine.infer_batch_preprocessed([item[1]])[0]
+                        if self.raw_depth:
+                            res = self.engine.infer_batch_preprocessed_raw(
+                                [item[1]]
+                            )[0]
+                        else:
+                            res = self.engine.infer_batch_preprocessed([item[1]])[0]
                     else:
                         res = self.engine.infer(item[1])
                     if isinstance(res, dict):
@@ -776,6 +828,13 @@ class _DepthPhase:
             nbytes = 0
             if isinstance(res, dict) and hasattr(res.get("depth_m"), "nbytes"):
                 nbytes = int(res["depth_m"].nbytes)
+                orig = res.get("original_size")
+                if orig is not None:
+                    oh, ow = int(orig[0]), int(orig[1])
+                    shape = getattr(res["depth_m"], "shape", ())
+                    if tuple(shape[:2]) != (oh, ow):
+                        # Account for the full-res map the writer will allocate.
+                        nbytes = max(nbytes, oh * ow * 4)
             fut = self.write_pool.submit(
                 _depth_write_worker, self.write, self.manifest, path, res
             )
@@ -881,10 +940,19 @@ class _DepthPhase:
             # manifest marks land before run_pipeline saves and releases the lock
             self.producer.stop()
             self.write_pool.shutdown(wait=True)
-            self._drain()
+            drain_exc: BaseException | None = None
+            try:
+                self._drain()
+            except BaseException as exc:  # noqa: BLE001 - re-raised below
+                drain_exc = exc
+            self.manifest_pool.shutdown(wait=True)
             self.clear_warmup()
             if self._cv2_limited:
                 _release_cv2_single_thread()
+            if drain_exc is None and self._manifest_fut is not None:
+                self._manifest_fut.result()
+            if drain_exc is not None:
+                raise drain_exc
         return self.phase_failed
 
 
@@ -1224,7 +1292,6 @@ def make_detect_writer(
     def write(
         image_path: Path, rgb: np.ndarray | tuple[int, int], dets: list[Detection]
     ) -> dict[str, Any]:
-        paths = out_paths(cfg.dataset.out_dir, image_path, cfg.dataset.image_dir)
         if isinstance(rgb, tuple):
             h, w = int(rgb[0]), int(rgb[1])
         else:
@@ -1242,6 +1309,7 @@ def make_detect_writer(
         # optional depth-annotation fusion: annotate each surviving instance
         # with mask depth statistics when the aligned depth PNG exists
         if cfg.detect.fuse_depth and dets:
+            paths = out_paths(cfg.dataset.out_dir, image_path, cfg.dataset.image_dir)
             depth_png = paths["depth_png"]
             if depth_png.exists():
                 try:
@@ -1476,6 +1544,13 @@ def _device_free_memory_gb(engine: BaseEngine) -> float | None:
         return None
 
 
+def _stream_overlap_env_setting() -> bool | None:
+    """Explicit ASSISTLABEL_STREAM_OVERLAP override (None when unset/empty)."""
+    from .engines.sam3 import _stream_overlap_env_setting as _env_setting
+
+    return _env_setting()
+
+
 def _auto_detect_batching(
     cfg: RunConfig, engine: BaseEngine, n_prompts: int
 ) -> None:
@@ -1496,14 +1571,26 @@ def _auto_detect_batching(
     if cfg.detect.prompt_batch is None and mem_gb >= 24:
         cap = 22 if mem_gb >= 40 else 16
         engine.params["prompt_batch"] = max(1, min(n_prompts, cap))
+    free_gb = _device_free_memory_gb(engine)
     if engine.params.get("decode_batch") is None:
-        free_gb = _device_free_memory_gb(engine)
         if free_gb is not None and free_gb >= 45.0:
             engine.params["decode_batch"] = 64
         elif free_gb is not None and free_gb >= 25.0:
             engine.params["decode_batch"] = 32
         else:
             engine.params["decode_batch"] = 16
+    # Stream overlap keeps decoder outputs for one extra group (~1-2GB): enable
+    # automatically only when ample VRAM remains; explicit config/env wins.
+    if cfg.detect.stream_overlap is not None:
+        engine.params["stream_overlap"] = bool(cfg.detect.stream_overlap)
+    else:
+        env_overlap = _stream_overlap_env_setting()
+        if env_overlap is not None:
+            engine.params["stream_overlap"] = env_overlap
+        else:
+            engine.params["stream_overlap"] = bool(
+                free_gb is not None and free_gb >= 20.0
+            )
 
 
 class _DetectInference:
@@ -1599,6 +1686,43 @@ class _DetectInference:
             and hasattr(self.engine, "infer_many_prepared")
         )
 
+    @staticmethod
+    def _payload_size(payload: Any) -> tuple[int, int]:
+        """Image (h, w) from either a decoded RGB array or a shape tuple."""
+        if isinstance(payload, tuple):
+            return int(payload[0]), int(payload[1])
+        return int(payload.shape[0]), int(payload.shape[1])
+
+    def _reload_rgbs(
+        self, items: list
+    ) -> list[tuple[np.ndarray | None, str | None]]:
+        """Materialize RGB for prepared batches whose RGB buffers were dropped.
+
+        Prepared items keep only ``(h, w)`` sizes so queued batches do not pin
+        multi-megabyte decoded images; rare fallback paths re-read the source.
+        """
+        out: list[tuple[np.ndarray | None, str | None]] = []
+        for path, payload, _digest in items:
+            if not isinstance(payload, tuple):
+                out.append((payload, None))
+                continue
+            try:
+                out.append((_read_image_rgb(path), None))
+            except Exception as exc:  # noqa: BLE001 - unreadable source
+                out.append((None, str(exc)))
+        return out
+
+    def _reload_fallback(
+        self, items: list
+    ) -> list[tuple[list[Detection] | None, str | None]]:
+        out: list[tuple[list[Detection] | None, str | None]] = []
+        for rgb, err in self._reload_rgbs(items):
+            if err is not None:
+                out.append((None, err))
+            else:
+                out.append(self.infer_image(rgb))
+        return out
+
     def _batch_error_fallback(
         self, rgbs: list[np.ndarray], exc: Exception
     ) -> list[tuple[list[Detection] | None, str | None]]:
@@ -1614,6 +1738,21 @@ class _DetectInference:
             )
         return [self.infer_image(rgb) for rgb in rgbs]
 
+    def _prepared_error_fallback(
+        self, items: list, exc: Exception
+    ) -> list[tuple[list[Detection] | None, str | None]]:
+        if _is_fatal_cuda_error(exc):
+            raise exc
+        self.runtime_image_batch = max(1, self.runtime_image_batch // 2)
+        if not self.batch_warned:
+            self.batch_warned = True
+            console.print(
+                f"[yellow]detect: image batch failed ({exc}); "
+                f"halving image_batch to {self.runtime_image_batch} "
+                f"and retrying per image[/]"
+            )
+        return self._reload_fallback(items)
+
     def infer_batch_images(
         self, rgbs: list[np.ndarray]
     ) -> list[tuple[list[Detection] | None, str | None]]:
@@ -1627,24 +1766,27 @@ class _DetectInference:
             return self._batch_error_fallback(rgbs, exc)
 
     def infer_batch_images_prepared(
-        self, rgbs: list[np.ndarray], prepared: Any
+        self, items: list, prepared: Any
     ) -> list[tuple[list[Detection] | None, str | None]]:
-        """Use CPU-preprocessed inputs from the prefetch pipeline stage."""
-        if (
-            prepared is None or len(rgbs) <= 1
-            or not hasattr(self.engine, "infer_many_prepared")
-        ):
-            return self.infer_batch_images(rgbs)
+        """Use CPU-preprocessed inputs from the prefetch pipeline stage.
+
+        ``items`` are ``(path, payload, digest)`` where ``payload`` is either an
+        RGB array (in-line preprocessing fallback) or an ``(h, w)`` tuple
+        (prepared path, RGB freed after preprocessing).
+        """
+        if prepared is None or not hasattr(self.engine, "infer_many_prepared"):
+            return self._reload_fallback(items)
         try:
             pv = prepared["pixel_values"]
-            if int(pv.shape[0]) != len(rgbs):
-                return self.infer_batch_images(rgbs)
+            if int(pv.shape[0]) != len(items):
+                # Unexpected layout: fall back to in-line preprocessing.
+                return self._reload_fallback(items)
             dets_list = self.engine.infer_many_prepared(
                 prepared, **self._infer_kwargs()
             )
             return [(dets, None) for dets in dets_list]
         except Exception as exc:  # noqa: BLE001 - e.g. vision batch OOM
-            return self._batch_error_fallback(rgbs, exc)
+            return self._prepared_error_fallback(items, exc)
 
 
 class _DetectPhase:
@@ -1737,12 +1879,16 @@ class _DetectPhase:
         # Journal persistence + manifest publishing run on a dedicated thread
         # so the main thread can immediately start the next GPU batch; the
         # semaphore bounds total write results waiting in the ingest queue.
+        # Capacity covers one full image batch so a batch-level enqueue can
+        # never block waiting for permits it is itself supposed to release.
         self._stats_lock = threading.Lock()
         self.ingest_pool = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="assistlabel-ingest"
         )
         self.ingest_futs: list[tuple[Future, int]] = []
-        self.ingest_sem = threading.Semaphore(self.max_pending_writes)
+        self.ingest_sem = threading.Semaphore(
+            max(self.max_pending_writes, 1, self.inference.runtime_image_batch)
+        )
         self.detect_seconds: dict[str, float] = {}
         # populated by the decode producer and consumed at ingest so the main
         # thread never re-opens source images just to compute their hash
@@ -1938,17 +2084,16 @@ class _DetectPhase:
 
     def _process_batch(
         self,
-        items: list[tuple[Path, np.ndarray, str | None]],
+        items: list[tuple[Path, np.ndarray | tuple[int, int], str | None]],
         prepared: Any = None,
     ) -> None:
         t0 = time.perf_counter()
-        rgbs = [item[1] for item in items]
         if prepared is not None and self.inference.can_prefetch():
-            results = self.inference.infer_batch_images_prepared(rgbs, prepared)
+            results = self.inference.infer_batch_images_prepared(items, prepared)
         else:
-            results = self.inference.infer_batch_images(rgbs)
+            results = self.inference.infer_batch_images([item[1] for item in items])
         per = round((time.perf_counter() - t0) / max(len(items), 1), 4)
-        for (path, rgb, digest), (dets, err) in zip(items, results):
+        for (path, payload, digest), (dets, err) in zip(items, results):
             if err is not None:
                 with self._stats_lock:
                     self.phase_failed += 1
@@ -1960,16 +2105,19 @@ class _DetectPhase:
             self.clear_warmup()
             self.detect_seconds[str(path)] = per
             self.source_hashes[str(path)] = digest
-            image_size = (int(rgb.shape[0]), int(rgb.shape[1]))
+            image_size = _DetectInference._payload_size(payload)
             self.futs.append(self.write_pool.submit(
                 _detect_write_worker, self.write, self.manifest,
                 self.ontology_hash, path, image_size, dets,
             ))
-            # Backpressure: never let queued write futures accumulate without
-            # bound (each holds its Detection masks until the fragment encoder
-            # finishes). Hand the oldest one to the ingest worker.
-            while len(self.futs) > self.max_pending_writes:
-                self._enqueue_ingest([self.futs.pop(0)])
+        self._drain_finished()
+        # Backpressure: never let queued write futures accumulate without
+        # bound (each holds its Detection masks until the fragment encoder
+        # finishes). Hand the oldest ones to the ingest worker as one batch so
+        # journal append/fsync stays batched instead of per-image.
+        if len(self.futs) > self.max_pending_writes:
+            overflow = len(self.futs) - self.max_pending_writes
+            self._enqueue_ingest([self.futs.pop(0) for _ in range(overflow)])
         self._drain_finished()
 
     def _prefetch_batches(self) -> None:
@@ -1990,6 +2138,7 @@ class _DetectPhase:
                         continue
                 return
             batch.append(item)
+            item = None  # drop local ref so prepared batches can free their RGB
             if len(batch) >= max(1, self.inference.runtime_image_batch):
                 self._emit_prepared_batch(batch)
                 batch = []
@@ -1997,12 +2146,33 @@ class _DetectPhase:
     def _emit_prepared_batch(self, batch: list) -> None:
         if self._prep_stop.is_set():
             return
+        valid_count = sum(1 for _path, _rgb, err, _digest in batch if err is None)
         valid_rgbs = [rgb for _path, rgb, err, _digest in batch if err is None]
         prepared = None
         if valid_rgbs:
             try:
                 prepared = self.engine.prepare_images(valid_rgbs)
             except Exception:  # noqa: BLE001 - fall back to in-line preprocessing
+                prepared = None
+        valid_rgbs = None
+        if prepared is not None:
+            try:
+                n_ready = int(prepared["pixel_values"].shape[0])
+            except Exception:  # noqa: BLE001 - unexpected prepared layout
+                n_ready = -1
+            if n_ready == valid_count:
+                # Replace full-resolution RGB arrays with (h, w) shapes so the
+                # queued batch no longer pins multi-MB decoded images.
+                for i, (path, rgb, err, digest) in enumerate(batch):
+                    if err is None and rgb is not None:
+                        batch[i] = (
+                            path,
+                            (int(rgb.shape[0]), int(rgb.shape[1])),
+                            err,
+                            digest,
+                        )
+                rgb = None
+            else:
                 prepared = None
         while not self._prep_stop.is_set():
             try:
