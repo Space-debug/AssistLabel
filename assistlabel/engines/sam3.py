@@ -261,6 +261,8 @@ class Sam3Engine(BaseEngine):
         self._streams: dict[str, tuple[Any, Any]] = {}
         # reusable pinned host buffer for fast bool-mask D2H transfers
         self._pinned_mask_buf = None
+        # lazily derived params for the optional cv2 fast preprocessing path
+        self._fast_pre_cfg = None
 
     def _get_overlap_streams(self, device: str) -> tuple[Any, Any]:
         key = str(device)
@@ -294,7 +296,8 @@ class Sam3Engine(BaseEngine):
         # targeted multi-file download (snapshot_download would also pull the
         # duplicate 3.4GB native sam3.pt from the mirror)
         self.resolved_dir = hub.resolve_model_dir_files(
-            self.hf_id, self.params.get("ms_id", ""), REQUIRED_FILES, source=source
+            self.hf_id, self.params.get("ms_id", ""), REQUIRED_FILES,
+            source=source, revision=self.params.get("revision", ""),
         )
         load_from = self.resolved_dir or self.hf_id  # None -> let transformers try HF hub
 
@@ -311,6 +314,7 @@ class Sam3Engine(BaseEngine):
             )
             processor = Sam3Processor(Sam3ImageProcessor(), tokenizer)
         self._processor = processor
+        self._fast_pre_cfg = None
         self._text_cache.clear()
         self._text_batch_cache.clear()
         validate = self.params.get("validate_prompts")
@@ -551,6 +555,7 @@ class Sam3Engine(BaseEngine):
         self._text_batch_cache.clear()
         self._streams.clear()
         self._pinned_mask_buf = None
+        self._fast_pre_cfg = None
         _clear_sam3_transformers_caches()
         # The monkeypatched bound methods (and optionally torch.compile)
         # form reference cycles; collect them before returning GPU memory to
@@ -643,6 +648,81 @@ class Sam3Engine(BaseEngine):
         )
         return [d for dets in flat for d in dets]
 
+    def _fast_preprocess_config(self):
+        """Derive resize/normalization constants from the loaded processor."""
+        if self._fast_pre_cfg is not None:
+            return self._fast_pre_cfg
+        if self._torch is None:
+            raise RuntimeError("fast preprocessing needs torch")
+        import torch
+
+        ip = getattr(self._processor, "image_processor", self._processor)
+        size = getattr(ip, "size", None)
+        if isinstance(size, dict):
+            height, width = size.get("height"), size.get("width")
+        else:
+            height = getattr(size, "height", None)
+            width = getattr(size, "width", None)
+        height, width = int(height or 0), int(width or 0)
+        if height <= 0 or width <= 0:
+            raise ValueError("unsupported SAM3 image processor size config")
+        if not getattr(ip, "do_rescale", True) or not getattr(ip, "do_normalize", True):
+            raise ValueError("fast preprocessing expects rescale+normalize enabled")
+        mean = getattr(ip, "image_mean", None) or (0.5, 0.5, 0.5)
+        std = getattr(ip, "image_std", None) or (0.5, 0.5, 0.5)
+        rescale = float(getattr(ip, "rescale_factor", 1.0 / 255.0) or (1.0 / 255.0))
+        scale = 1.0 / rescale
+        # TorchvisionBackend fuses rescale+normalize as
+        # (x - mean / rescale_factor) / (std / rescale_factor).
+        mean_s = torch.tensor(
+            [float(v) * scale for v in mean], dtype=torch.float32
+        ).view(1, 3, 1, 1)
+        std_s = torch.tensor(
+            [float(v) * scale for v in std], dtype=torch.float32
+        ).view(1, 3, 1, 1)
+        self._fast_pre_cfg = (height, width, mean_s, std_s)
+        return self._fast_pre_cfg
+
+    def _prepare_images_fast(self, images_rgb: list[np.ndarray]) -> dict[str, Any]:
+        """cv2-based image preprocessing matching SAM3's processor semantics.
+
+        Optional opt-in path (``detect.fast_preprocess``): avoids the PIL /
+        torchvision processor round-trip (notably a full-resolution contiguous
+        torch copy per image and repeated resize/normalize grouping). Geometry
+        matches Sam3ImageProcessor (direct resize to its configured HxW), but
+        cv2's resampling differs slightly from torchvision antialiased
+        bilinear, so validate detection quality before enabling on a new
+        dataset.
+        """
+        import cv2
+        import torch
+
+        height, width, mean_s, std_s = self._fast_preprocess_config()
+        if not images_rgb:
+            return {"pixel_values": torch.empty((0, 3, height, width)),
+                    "original_sizes": []}
+        for rgb in images_rgb:
+            if not (
+                isinstance(rgb, np.ndarray) and rgb.ndim == 3
+                and rgb.shape[2] == 3 and rgb.dtype == np.uint8
+            ):
+                raise TypeError("fast preprocessing expects RGB uint8 HWC arrays")
+        pv = torch.empty((len(images_rgb), 3, height, width), dtype=torch.float32)
+        for i, rgb in enumerate(images_rgb):
+            rh, rw = int(rgb.shape[0]), int(rgb.shape[1])
+            interp = (
+                cv2.INTER_AREA if (rh > height or rw > width)
+                else cv2.INTER_LINEAR
+            )
+            resized = cv2.resize(rgb, (width, height), interpolation=interp)
+            pv[i].copy_(torch.from_numpy(resized).permute(2, 0, 1))
+        pv.sub_(mean_s).div_(std_s)
+        original_sizes = torch.tensor(
+            [(int(rgb.shape[0]), int(rgb.shape[1])) for rgb in images_rgb],
+            dtype=torch.long,
+        )
+        return {"pixel_values": pv, "original_sizes": original_sizes}
+
     def prepare_images(self, images_rgb: list[np.ndarray]) -> Any:
         """CPU-only image preprocessing, safe to run in a prefetch thread.
 
@@ -652,8 +732,15 @@ class Sam3Engine(BaseEngine):
         CPU buffer (97MB -> 49MB for 8 images) and H2D transfer time
         (10ms -> 5ms).
         """
-        with self._processor_lock:
-            prepared = self._processor(images=list(images_rgb), return_tensors="pt")
+        prepared = None
+        if self.params.get("fast_preprocess"):
+            try:
+                prepared = self._prepare_images_fast(list(images_rgb))
+            except Exception:  # noqa: BLE001 - fall back to the upstream processor
+                prepared = None
+        if prepared is None:
+            with self._processor_lock:
+                prepared = self._processor(images=list(images_rgb), return_tensors="pt")
         if self.device == "cuda" and self._torch is not None:
             try:
                 pv = prepared["pixel_values"]
@@ -1235,8 +1322,8 @@ class Sam3Engine(BaseEngine):
                 shapes.append((0, 0))
                 normalized.append((None, bbox))
                 continue
-            if not tensor.is_contiguous():
-                tensor = tensor.contiguous()
+            # ROI slices are strided views; copy_ below handles arbitrary
+            # strides directly, so no extra ``.contiguous()`` GPU copy is needed.
             shapes.append((th, tw))
             total += th * tw
             normalized.append((tensor, bbox))

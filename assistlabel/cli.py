@@ -65,8 +65,8 @@ depth:
   half: true                   # bf16 weights (CUDA); DA3 keeps fp32 weights, bf16 autocast
   # batch_size: 4              # GPU batch; omitted = auto (>=70GB:32, >=40GB:16, >=20GB:8, else 4/2)
   # process_res: 504           # DA3 processing resolution (longest edge)
-  # prefetch: 4                # buffered items ahead of GPU; omitted = auto (8 on >=16 cores)
-  # prefetch_workers: 2        # parallel decode+preprocess threads; omitted = auto (4 on >=16 cores)
+  # prefetch: 4                # buffered items ahead of GPU; omitted = auto (8-16 on >=16 cores)
+  # prefetch_workers: 2        # parallel decode+preprocess threads; omitted = auto (up to 16 by CPU/RAM)
   # write_workers: 4           # PNG write threads; omitted = auto min(16, max(2, cpu//2))
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
 
@@ -84,8 +84,9 @@ detect:
   seg_format: polygon           # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.002    # recommended 0.002 for large datasets (default 0 = exact)
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
+  # fast_preprocess: false     # optional cv2 SAM3 preprocessing (~7x faster on 4K; verify IoU first)
   prefetch: 2                  # decoded images kept ready ahead of the GPU
-  prefetch_workers: 2          # parallel decode threads feeding the prefetch queue
+  # prefetch_workers: 2        # parallel decode threads; omitted = auto (up to 16 by CPU/RAM)
   # write_workers: 2           # COCO fragment/RLE write threads (default 2; higher contends with inference)
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
     car: "car"
@@ -211,6 +212,52 @@ def _select_gpu_devices(count: int) -> list[str]:
     return [str(i) for i in range(count)]
 
 
+def _prefetch_weights(cfg: "RunConfig", task_list: list[str]) -> None:
+    """Resolve/download model weights once in the parent before GPU shards.
+
+    Without this, N shard subprocesses race to download the same large repo on
+    a cold cache (duplicate API calls / lock contention). Failures are only
+    advisory: each shard still reports real load errors normally.
+    """
+    import importlib
+
+    from . import hub
+
+    try:
+        registry = ModelRegistry.load()
+    except Exception:  # noqa: BLE001
+        return
+    for task in task_list:
+        if task == "depth":
+            model_key = cfg.depth.model
+        elif task == "detect":
+            model_key = cfg.detect.model
+        else:
+            continue
+        try:
+            spec = registry.get(model_key)
+        except KeyError:
+            continue
+        if spec.provider.startswith("mock"):
+            continue
+        try:
+            if spec.provider in _FILE_BASED_PROVIDERS:
+                mod = importlib.import_module(_FILE_BASED_PROVIDERS[spec.provider])
+                hub.resolve_model_dir_files(
+                    spec.hf_id, spec.ms_id, mod.REQUIRED_FILES,
+                    source=cfg.download.source, revision=spec.revision,
+                )
+            else:
+                hub.resolve_model_dir(
+                    spec.hf_id, spec.ms_id,
+                    source=cfg.download.source, revision=spec.revision,
+                )
+        except Exception as exc:  # noqa: BLE001 - shards will surface the error
+            console.print(
+                f"[yellow]Weight prefetch skipped for {model_key}: {exc}[/]"
+            )
+
+
 def _run_multi_gpu(
     config: Path, cfg: "RunConfig", *, gpus: int, tasks: str | None,
     resume: bool, limit: int | None, redo_detect: bool,
@@ -218,6 +265,8 @@ def _run_multi_gpu(
     parallel_tasks: bool = False,
 ) -> None:
     devices = _select_gpu_devices(gpus)
+    task_list = [t.strip() for t in tasks.split(",") if t.strip()] if tasks else list(cfg.tasks)
+    _prefetch_weights(cfg, task_list)
     root_out = Path(cfg.dataset.out_dir)
     logs_dir = root_out / "shards" / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -302,7 +351,7 @@ def _run_multi_gpu(
     from .runner import merge_shards
 
     try:
-        stats = merge_shards(cfg, lock_timeout=wait_lock)
+        stats = merge_shards(cfg, lock_timeout=wait_lock, force=force)
     except Exception as exc:  # noqa: BLE001
         err_console.print(f"Merge failed: {exc}")
         raise typer.Exit(code=1) from exc
@@ -498,13 +547,19 @@ def merge_shards_cmd(
         False, "--cleanup",
         help="Remove shard directories after a successful merge.",
     ),
+    force: bool = typer.Option(
+        False, "--force",
+        help="Skip the merge free-disk-space precheck.",
+    ),
 ):
     """Merge <out_dir>/shards/shard_* into the root manifest/annotations/depth."""
     from .runner import merge_shards
 
     cfg = _load_cfg(config)
     try:
-        stats = merge_shards(cfg, lock_timeout=wait_lock, cleanup=cleanup)
+        stats = merge_shards(
+            cfg, lock_timeout=wait_lock, cleanup=cleanup, force=force
+        )
     except Exception as e:
         err_console.print(f"Merge failed: {e}")
         raise typer.Exit(code=1) from e
@@ -552,10 +607,18 @@ def status(
             "detect.classes or detect parameters changed since these labels were "
             "produced. Re-run with --redo-detect to refresh all detect labels."
         )
+    from .runner import depth_params_mismatch_count, load_phase_wall_seconds
+
+    if depth_params_mismatch_count(cfg, manifest):
+        warnings.append(
+            "depth model/process_res/half changed since these depth maps were "
+            "produced. Re-run with --redo-depth to refresh all depth maps."
+        )
     if not as_json:
         for w in warnings:
             console.print(f"[yellow]{w}[/]")
 
+    wall_by_task = load_phase_wall_seconds(cfg.dataset.out_dir)
     rows = []
     failures: list[dict] = []
     for task in task_list:
@@ -579,13 +642,19 @@ def status(
                     })
         pending = max(len(images) - done - failed, 0)
         avg = sum(seconds) / len(seconds) if seconds else None
-        eta = _fmt_eta(avg * pending) if (avg is not None and pending) else "-"
+        wall = wall_by_task.get(task)
+        eta_rate = wall if wall is not None else avg
+        eta = (
+            _fmt_eta(eta_rate * pending)
+            if (eta_rate is not None and pending) else "-"
+        )
         rows.append({
             "task": task,
             "done": done,
             "failed": failed,
             "pending": pending,
             "avg_seconds": round(avg, 3) if avg is not None else None,
+            "wall_seconds": round(wall, 3) if wall is not None else None,
             "eta": eta,
         })
 
@@ -617,15 +686,17 @@ def status(
         return
 
     table = Table(title=f"Progress ({len(images)} images discovered)")
-    for col in ("task", "done", "failed", "pending", "avg s/img", "eta"):
+    for col in ("task", "done", "failed", "pending", "avg s/img", "wall s/img", "eta"):
         table.add_column(col)
     for row in rows:
         avg = row["avg_seconds"]
+        wall = row["wall_seconds"]
         table.add_row(
             row["task"], str(row["done"]),
             str(row["failed"]) if row["failed"] else "0",
             str(row["pending"]),
             f"{avg:.2f}" if avg is not None else "-",
+            f"{wall:.2f}" if wall is not None else "-",
             row["eta"],
         )
     console.print(table)
@@ -992,13 +1063,17 @@ def models_download(
         err_console.print(f"'{key}' is a mock model - nothing to download.")
         raise typer.Exit(code=2)
 
-    with console.status(f"[bold]Downloading {key} (source={source}) ..."):
+    with console.status(f"[bold]Downloading {key} (source={source}) ...") as status:
+        def _progress(name: str) -> None:
+            status.update(f"[bold]Downloading {key} (source={source})[/]: {name}")
+
         if spec.provider in _FILE_BASED_PROVIDERS:
             import importlib
 
             mod = importlib.import_module(_FILE_BASED_PROVIDERS[spec.provider])
             path = hub.resolve_model_dir_files(
-                spec.hf_id, spec.ms_id, mod.REQUIRED_FILES, source=source
+                spec.hf_id, spec.ms_id, mod.REQUIRED_FILES,
+                source=source, revision=spec.revision, progress=_progress,
             )
             if path is None:
                 err_console.print(
@@ -1009,7 +1084,9 @@ def models_download(
             console.print(f"Weights ready -> [cyan]{path}[/]")
         else:
             # snapshot-based providers (depth engines)
-            path = hub.resolve_model_dir(spec.hf_id, spec.ms_id, source=source)
+            path = hub.resolve_model_dir(
+                spec.hf_id, spec.ms_id, source=source, revision=spec.revision
+            )
             console.print(f"Model ready -> [cyan]{path}[/]")
 
 

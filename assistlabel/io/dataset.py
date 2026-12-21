@@ -163,7 +163,14 @@ def output_stem(image_path: str | Path, image_dir: str | Path | None = None) -> 
 
     When the image lives in a subdirectory of ``image_dir``, relative path
     parts are joined with ``__`` (``sub/img.png`` -> ``sub__img``) so
-    recursively-scanned datasets cannot collide on output files.
+    recursively-scanned datasets with distinct directory trees cannot collide
+    on output files.
+
+    The stem intentionally excludes the source suffix for backwards
+    compatibility with existing projects. Two images that differ only by
+    suffix (``img.jpg`` / ``img.png``) or that flatten to the same name
+    (``a__b/img.png`` / ``a/b__img.png``) therefore still share a stem; use
+    :func:`find_output_collisions` to detect such cases before writing.
     """
     image_path = Path(image_path)
     stem = image_path.stem
@@ -181,6 +188,24 @@ def output_stem(image_path: str | Path, image_dir: str | Path | None = None) -> 
         if rel is not None and len(rel.parts) > 1:
             stem = "__".join(rel.with_suffix("").parts)
     return stem
+
+
+def find_output_collisions(
+    images: list[str | Path], image_dir: str | Path | None = None
+) -> dict[str, list[Path]]:
+    """Return output stems shared by more than one source image.
+
+    ``out_paths`` derives every sidecar (depth PNG, viz JPEG, labelme JSON,
+    YOLO label) from :func:`output_stem`; colliding stems would silently
+    overwrite each other. Callers (``run_pipeline``) invoke this up front so a
+    dataset with e.g. both ``img.jpg`` and ``img.png`` fails loudly instead of
+    losing outputs.
+    """
+    by_stem: dict[str, list[Path]] = {}
+    for image in images:
+        p = Path(image)
+        by_stem.setdefault(output_stem(p, image_dir), []).append(p)
+    return {stem: paths for stem, paths in by_stem.items() if len(paths) > 1}
 
 
 def resolve_image_path(image_dir: str | Path, file_name: str | Path) -> Path | None:

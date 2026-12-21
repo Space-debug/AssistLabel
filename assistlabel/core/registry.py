@@ -29,6 +29,7 @@ class ModelSpec:
     kind: str  # depth | detect_segment | video
     hf_id: str = ""  # HuggingFace repo id (also the default ModelScope id)
     ms_id: str = ""  # ModelScope repo id; empty -> same as hf_id
+    revision: str = ""  # optional pinned repo revision (branch/tag/commit)
     domain: str = "any"  # depth: indoor|outdoor|relative; detect: any
     params: dict = field(default_factory=dict)
     notes: str = ""
@@ -40,6 +41,7 @@ class ModelSpec:
             "kind": self.kind,
             "hf_id": self.hf_id,
             "ms_id": self.ms_id,
+            "revision": self.revision,
             "domain": self.domain,
             "params": self.params,
             "notes": self.notes,
@@ -99,6 +101,7 @@ def _load_file(path: Path) -> list[ModelSpec]:
             kind=item["kind"],
             hf_id=item.get("hf_id", ""),
             ms_id=item.get("ms_id", ""),
+            revision=str(item.get("revision", "") or ""),
             domain=item.get("domain", "any"),
             params=item.get("params", {}) or {},
             notes=item.get("notes", ""),

@@ -163,6 +163,8 @@ class DepthAnything3Engine(BaseEngine):
         self._inline_ready = False
         # reusable pinned host buffer for fast depth D2H transfers
         self._pinned_depth_buf = None
+        # cached on-device ImageNet normalization tensors (mean, std, ndim)
+        self._norm_affine: tuple[object, object, int] | None = None
 
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         try:
@@ -183,7 +185,8 @@ class DepthAnything3Engine(BaseEngine):
         from .. import hub
 
         self.resolved_dir = hub.resolve_model_dir_files(
-            self.hf_id, self.params.get("ms_id", ""), REQUIRED_FILES, source=source
+            self.hf_id, self.params.get("ms_id", ""), REQUIRED_FILES,
+            source=source, revision=self.params.get("revision", ""),
         )
         load_from = self.resolved_dir or self.hf_id
         offline = self.resolved_dir is not None
@@ -197,6 +200,7 @@ class DepthAnything3Engine(BaseEngine):
         )
         self._model = self._model.to(self.device)
         self._model.eval()
+        self._norm_affine = None
         self._use_inline_preprocess()
         self._forward = self._model.forward
         needed = (
@@ -289,6 +293,13 @@ class DepthAnything3Engine(BaseEngine):
     def process_res(self) -> int:
         return int(self.params.get("process_res", PROCESS_RES) or PROCESS_RES)
 
+    def batch_key_size(self, h: int, w: int) -> tuple[int, int]:
+        """Processed (H, W) for an image of size (h, w) without decoding it."""
+        scale = self.process_res / float(max(w, h))
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        return _nearest_multiple(max(nh, 1)), _nearest_multiple(max(nw, 1))
+
     def batch_key(self, image_rgb: np.ndarray) -> tuple[int, int]:
         """Processed (H, W) this image will have after DA3's input processor.
 
@@ -298,10 +309,7 @@ class DepthAnything3Engine(BaseEngine):
         their borders and the depth is stretched back over the wrong geometry.
         """
         h, w = image_rgb.shape[:2]
-        scale = self.process_res / float(max(w, h))
-        nw = max(1, int(round(w * scale)))
-        nh = max(1, int(round(h * scale)))
-        return _nearest_multiple(nh), _nearest_multiple(nw)
+        return self.batch_key_size(int(h), int(w))
 
     def preprocess_image(self, image_rgb: np.ndarray) -> tuple[object, tuple[int, int]]:
         """CPU-only preprocessing for one RGB image (safe in decode threads).
@@ -380,14 +388,48 @@ class DepthAnything3Engine(BaseEngine):
             for i in range(host.shape[0])
         ]
 
+    def _normalize_inputs(self, imgs):
+        """In-place ImageNet normalization for on-device fp32 model inputs."""
+        torch = self._torch
+        if torch is None or imgs.numel() == 0:
+            return imgs
+        ndim = int(imgs.dim())
+        cached = self._norm_affine
+        if cached is None or cached[0].device != imgs.device or cached[2] != ndim:
+            shape = [1] * ndim
+            if ndim >= 3:
+                shape[-3] = 3
+            mean = torch.tensor(
+                [0.485, 0.456, 0.406], dtype=torch.float32, device=imgs.device
+            ).view(*shape)
+            std = torch.tensor(
+                [0.229, 0.224, 0.225], dtype=torch.float32, device=imgs.device
+            ).view(*shape)
+            cached = (mean, std, ndim)
+            self._norm_affine = cached
+        mean, std, _ndim = cached
+        imgs.div_(255.0).sub_(mean).div_(std)
+        return imgs
+
     def _run_model_batch(
         self, batch, extrinsics, intrinsics, sizes, *, resize: bool = True
     ) -> list[DepthResult]:
         model = self._model
+        # Preprocessed batches arrive as raw uint8 CHW tensors: transfer them
+        # 4x smaller and normalize in-place on the device instead of building a
+        # full fp32 batch on the CPU. Direct infer_batch() inputs come from
+        # InputProcessor already normalized as fp32.
+        raw_uint8 = (
+            self._torch is not None
+            and hasattr(batch, "dtype")
+            and batch.dtype == self._torch.uint8
+        )
         imgs, ex_t, in_t = model._prepare_model_inputs(
             batch, extrinsics, intrinsics
         )
         del batch
+        if raw_uint8:
+            self._normalize_inputs(imgs)
         ex_t_norm = model._normalize_extrinsics(
             ex_t.clone() if ex_t is not None else None
         )
@@ -422,26 +464,25 @@ class DepthAnything3Engine(BaseEngine):
         return self._format_results(prediction, sizes, resize=resize)
 
     def _assemble_preprocessed_batch(self, items: list):
-        """Build the normalized fp32 batch tensor for prepared items."""
+        """Stack prepared uint8 CHW tensors into one uint8 batch tensor.
+
+        Normalization is deferred until after H2D (``_run_model_batch``):
+        transferring uint8 is 4x smaller than fp32 and avoids allocating a
+        full fp32 batch on the CPU.
+        """
         import torch
 
         tensors = [item[0] for item in items]
         sizes = [item[1] for item in items]
         min_h = min(int(t.shape[1]) for t in tensors)
         min_w = min(int(t.shape[2]) for t in tensors)
-        batch = torch.empty((len(tensors), 3, min_h, min_w), dtype=torch.float32)
+        dtype = getattr(tensors[0], "dtype", torch.uint8)
+        batch = torch.empty((len(tensors), 3, min_h, min_w), dtype=dtype)
         for i, t in enumerate(tensors):
             H, W = int(t.shape[1]), int(t.shape[2])
             top = max(0, (H - min_h) // 2)
             left = max(0, (W - min_w) // 2)
             batch[i].copy_(t[:, top:top + min_h, left:left + min_w])
-        mean = torch.tensor(
-            [0.485, 0.456, 0.406], dtype=torch.float32
-        ).view(1, 3, 1, 1)
-        std = torch.tensor(
-            [0.229, 0.224, 0.225], dtype=torch.float32
-        ).view(1, 3, 1, 1)
-        batch.div_(255.0).sub_(mean).div_(std)
         return batch, sizes
 
     def infer_batch_preprocessed(self, items: list) -> list[DepthResult]:
@@ -501,5 +542,6 @@ class DepthAnything3Engine(BaseEngine):
         self._forward = None
         self._inline_ready = False
         self._pinned_depth_buf = None
+        self._norm_affine = None
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()

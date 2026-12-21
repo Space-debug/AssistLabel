@@ -864,9 +864,13 @@ def test_effective_depth_prefetch_auto_tuning(tmp_path):
         "depth": {},
     }), encoding="utf-8")
     cfg = load_run_config(auto_path)
-    expected = (
-        (max(4, 8), max(2, 4)) if (os.cpu_count() or 4) >= 16 else (4, 2)
-    )
+    cpu = max(1, (os.cpu_count() or 4) // 1)
+    if cpu >= 16:
+        workers = min(16, max(4, cpu // 4))
+        prefetch = max(4, min(16, max(8, workers)))
+        expected = (prefetch, workers)
+    else:
+        expected = (4, 2)
     assert _effective_depth_prefetch(cfg.depth, preprocess_mode=True) == expected
     # non-preprocessed engines keep the configured defaults
     assert _effective_depth_prefetch(cfg.depth, preprocess_mode=False) == (4, 2)
@@ -1570,7 +1574,9 @@ def test_cpu_shards_divides_auto_worker_budget(tmp_path, monkeypatch):
     assert _effective_write_workers(cfg.depth) == max(2, min(16, cpu // 2))
     prefetch, workers = _effective_depth_prefetch(cfg.depth, True)
     if cpu >= 16:
-        assert (prefetch, workers) == (8, 4)
+        expected_workers = min(16, max(4, cpu // 4))
+        expected_prefetch = max(4, min(16, max(8, expected_workers)))
+        assert (prefetch, workers) == (expected_prefetch, expected_workers)
     else:
         assert (prefetch, workers) == (4, 2)
 

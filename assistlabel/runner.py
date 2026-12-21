@@ -76,8 +76,10 @@ from .io.annotations import (
     rle_encode,
 )
 from .io.dataset import (
+    atomic_write,
     durable_writes_enabled,
     file_hash,
+    find_output_collisions,
     image_dimensions,
     out_paths,
     output_stem,
@@ -178,13 +180,62 @@ def _depth_preprocess_callable(engine: BaseEngine) -> Callable[[np.ndarray], Any
     return None
 
 
-def _effective_depth_prefetch(depth_cfg: Any, preprocess_mode: bool) -> tuple[int, int]:
+_DECODE_MEMORY_BUDGET_BYTES = 512 * 1024 * 1024
+
+
+def _average_image_pixels(images: list[Path] | None) -> float | None:
+    """Average pixel count from sampled image headers (None if unreadable)."""
+    if not images:
+        return None
+    n = len(images)
+    sample_n = min(n, 64)
+    total = 0
+    seen = 0
+    for i in range(sample_n):
+        p = images[min(n - 1, (i * n) // sample_n)]
+        wh = image_dimensions(p)
+        if wh:
+            total += int(wh[0]) * int(wh[1])
+            seen += 1
+    if not seen:
+        return None
+    return total / float(seen)
+
+
+def _decode_worker_memory_cap(
+    images: list[Path] | None,
+    prefetch: int,
+    *,
+    transient_only: bool = False,
+    budget_bytes: int = _DECODE_MEMORY_BUDGET_BYTES,
+) -> int | None:
+    """Upper bound on decode workers from an approximate RGB buffer budget.
+
+    detect / non-preprocessed depth can hold roughly ``prefetch + workers``
+    full RGB images (queue + in-flight futures); preprocessed depth queues
+    small tensors, so only in-flight workers hold transient RGB images.
+    Returns None when image dimensions cannot be sampled.
+    """
+    avg_px = _average_image_pixels(images)
+    if avg_px is None or avg_px <= 0:
+        return None
+    rgb_bytes = max(1.0, avg_px * 3.0)
+    max_arrays = max(1, int(budget_bytes // rgb_bytes))
+    if transient_only:
+        return max(1, max_arrays)
+    return max(1, max_arrays - max(1, int(prefetch)))
+
+
+def _effective_depth_prefetch(
+    depth_cfg: Any, preprocess_mode: bool, images: list[Path] | None = None
+) -> tuple[int, int]:
     """Effective (prefetch, prefetch_workers) for the depth phase.
 
     With the preprocessed pipeline the queue holds tiny 504-resolution
-    tensors, so deep prefetch is cheap; on high-core hosts use 8/4 unless the
-    user explicitly configured values. Non-preprocessed engines keep the
-    configured defaults (their queue holds full RGB images).
+    tensors, so deep prefetch is cheap; on high-core hosts scale decode
+    workers up to 16 (bounded by an RGB memory budget) unless the user
+    explicitly configured values. Non-preprocessed engines keep the configured
+    defaults (their queue holds full RGB images).
     """
     prefetch = max(1, int(depth_cfg.prefetch))
     workers = max(1, int(depth_cfg.prefetch_workers))
@@ -193,11 +244,77 @@ def _effective_depth_prefetch(depth_cfg: Any, preprocess_mode: bool) -> tuple[in
     fields = getattr(depth_cfg, "model_fields_set", set())
     cpu = max(1, (os.cpu_count() or 4) // _cpu_shards())
     if cpu >= 16:
-        if "prefetch" not in fields:
-            prefetch = max(prefetch, 8)
         if "prefetch_workers" not in fields:
-            workers = max(workers, 4)
+            desired = min(16, max(4, cpu // 4))
+            cap = _decode_worker_memory_cap(images, prefetch, transient_only=True)
+            if cap is not None:
+                desired = min(desired, cap)
+            workers = desired
+        if "prefetch" not in fields:
+            prefetch = max(prefetch, min(16, max(8, workers)))
     return prefetch, workers
+
+
+def _effective_detect_prefetch(
+    detect_cfg: Any, images: list[Path] | None = None
+) -> tuple[int, int]:
+    """Effective (prefetch, prefetch_workers) for the detect phase.
+
+    Detect holds full RGB images between decode workers and the preprocessing
+    thread, so the auto worker count is capped by a ~512MB buffer budget.
+    Explicit ``prefetch`` / ``prefetch_workers`` values always win.
+    """
+    prefetch = max(1, int(detect_cfg.prefetch))
+    workers = max(1, int(detect_cfg.prefetch_workers))
+    fields = getattr(detect_cfg, "model_fields_set", set())
+    if "prefetch_workers" not in fields:
+        cpu = max(1, (os.cpu_count() or 4) // _cpu_shards())
+        desired = min(16, max(2, cpu // 4))
+        cap = _decode_worker_memory_cap(images, prefetch, transient_only=False)
+        if cap is not None:
+            desired = min(desired, cap)
+        workers = desired
+    return prefetch, workers
+
+
+def _depth_batch_key_from_size(engine: Any, h: int, w: int) -> tuple[int, int]:
+    """Processed batch bucket key for an image of size (h, w)."""
+    fn = getattr(engine, "batch_key_size", None)
+    if callable(fn):
+        try:
+            return tuple(int(v) for v in fn(int(h), int(w)))
+        except Exception:  # noqa: BLE001 - optional fast path
+            pass
+    return int(h), int(w)
+
+
+def _schedule_depth_images(images: list[Path], engine: Any) -> list[Path]:
+    """Order depth inputs by processed-shape bucket, largest images first.
+
+    Pre-grouping images by their processed resolution lets the batcher fill
+    full GPU batches even when the dataset mixes many aspect ratios (the
+    online bucket buffer previously flushed partially-filled buckets once its
+    2*batch cap was hit). Within a bucket, larger source files decode first
+    (LPT) so slow 4K images do not become tail stragglers. Header reads only;
+    scheduling never changes correctness (results are keyed by image path).
+    """
+    if len(images) <= 1:
+        return list(images)
+    keyed: list[tuple[int, tuple[int, int], int, int, Path]] = []
+    for idx, path in enumerate(images):
+        wh = image_dimensions(path)
+        try:
+            size = int(path.stat().st_size)
+        except OSError:
+            size = 0
+        if wh:
+            h, w = int(wh[1]), int(wh[0])
+            keyed.append((0, _depth_batch_key_from_size(engine, h, w),
+                          -size, idx, path))
+        else:
+            keyed.append((1, (0, 0), -size, idx, path))
+    keyed.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return [item[4] for item in keyed]
 
 
 def _set_cv2_threads(n: int) -> int | None:
@@ -723,8 +840,14 @@ def _write_image_jpg(path: Path, img_bgr: np.ndarray) -> None:
 
 
 def _engine_params(spec) -> dict[str, Any]:
-    """Propagate the registry ms_id; engines read params["ms_id"]."""
-    return {**spec.params, "ms_id": spec.ms_id} if spec.ms_id else dict(spec.params)
+    """Propagate registry download metadata; engines read it from params."""
+    params = dict(spec.params)
+    if spec.ms_id:
+        params["ms_id"] = spec.ms_id
+    revision = getattr(spec, "revision", "")
+    if revision:
+        params["revision"] = revision
+    return params
 
 
 # ---------------------------------------------------------------------------
@@ -781,6 +904,7 @@ def make_depth_writer(
         return {
             "source_image_hash": source_hash,
             "model": cfg.depth.model,
+            "depth_params_hash": _depth_params_hash(cfg),
             "depth_saturated_ratio": round(saturated_ratio, 6),
             "depth_width": int(dw),
             "depth_height": int(dh),
@@ -852,13 +976,14 @@ class _DepthPhase:
         )
         self.write_workers = _effective_write_workers(cfg.depth)
         self.prefetch, self.prefetch_workers = _effective_depth_prefetch(
-            cfg.depth, self.preprocess_mode
+            cfg.depth, self.preprocess_mode, images
         )
         concurrent = self.write_workers > 1 or self.prefetch_workers > 1
         self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
         if producer is None:
+            ordered = _schedule_depth_images(images, engine)
             self.producer = _DecodeProducer(
-                images, self.prefetch, self.prefetch_workers,
+                ordered, self.prefetch, self.prefetch_workers,
                 preprocess=self.preprocess_fn,
             )
         else:
@@ -1979,19 +2104,71 @@ class _DetectInference:
             )
         return [self.infer_image(rgb) for rgb in rgbs]
 
+    @staticmethod
+    def _slice_prepared(prepared: Any, start: int, end: int) -> Any:
+        """Slice a prepared batch mapping to ``items[start:end]``.
+
+        SAM3's prepared batches are small dict-like mappings of per-image
+        tensors (``pixel_values`` / ``original_sizes``); slicing them lets an
+        OOM batch retry smaller sub-batches without re-reading source images.
+        Returns None when the mapping cannot be sliced safely.
+        """
+        items = getattr(prepared, "items", None)
+        if not callable(items):
+            return None
+        try:
+            total = int(prepared["pixel_values"].shape[0])
+        except Exception:  # noqa: BLE001 - unexpected layout
+            return None
+        out: dict[str, Any] = {}
+        for key, value in items():
+            if key in ("pixel_values", "original_sizes"):
+                try:
+                    sliced = value[start:end]
+                except Exception:  # noqa: BLE001
+                    return None
+                if key == "pixel_values" and int(sliced.shape[0]) != end - start:
+                    return None
+                out[key] = sliced
+                continue
+            # Preserve optional per-image fields when their length matches.
+            try:
+                if hasattr(value, "__len__") and not isinstance(value, (str, bytes)):
+                    if len(value) == total:
+                        out[key] = value[start:end]
+                        continue
+            except Exception:  # noqa: BLE001
+                pass
+            out[key] = value
+        return out
+
     def _prepared_error_fallback(
-        self, items: list, exc: Exception
+        self, items: list, exc: Exception, prepared: Any = None
     ) -> list[tuple[list[Detection] | None, str | None]]:
         if _is_fatal_cuda_error(exc):
             raise exc
-        self.runtime_image_batch = max(1, self.runtime_image_batch // 2)
+        n = len(items)
+        if n > 1 and prepared is not None:
+            self.runtime_image_batch = max(
+                1, min(self.runtime_image_batch, n // 2)
+            )
+        else:
+            self.runtime_image_batch = max(1, self.runtime_image_batch // 2)
         if not self.batch_warned:
             self.batch_warned = True
             console.print(
                 f"[yellow]detect: image batch failed ({exc}); "
                 f"halving image_batch to {self.runtime_image_batch} "
-                f"and retrying per image[/]"
+                f"and retrying in smaller sub-batches[/]"
             )
+        if n > 1 and prepared is not None:
+            mid = n // 2
+            left_prep = self._slice_prepared(prepared, 0, mid)
+            right_prep = self._slice_prepared(prepared, mid, n)
+            if left_prep is not None and right_prep is not None:
+                left = self.infer_batch_images_prepared(items[:mid], left_prep)
+                right = self.infer_batch_images_prepared(items[mid:], right_prep)
+                return left + right
         return self._reload_fallback(items)
 
     def infer_batch_images(
@@ -2027,7 +2204,7 @@ class _DetectInference:
             )
             return [(dets, None) for dets in dets_list]
         except Exception as exc:  # noqa: BLE001 - e.g. vision batch OOM
-            return self._prepared_error_fallback(items, exc)
+            return self._prepared_error_fallback(items, exc, prepared)
 
 
 class _DetectPhase:
@@ -2111,11 +2288,14 @@ class _DetectPhase:
             cfg, self.prompts_by_class, self.class_ids, self.conf_by_class
         )
         self.write_workers = _effective_write_workers(cfg.detect, detect=True)
-        concurrent = self.write_workers > 1 or cfg.detect.prefetch_workers > 1
+        self.prefetch, self.prefetch_workers = _effective_detect_prefetch(
+            cfg.detect, images
+        )
+        concurrent = self.write_workers > 1 or self.prefetch_workers > 1
         self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
         if producer is None:
             self.producer = _DecodeProducer(
-                images, cfg.detect.prefetch, cfg.detect.prefetch_workers
+                images, self.prefetch, self.prefetch_workers
             )
         else:
             self.producer = producer
@@ -2436,10 +2616,10 @@ class _DetectPhase:
     def run(self) -> int:
         pending_batch: list[tuple[Path, np.ndarray, str | None]] = []
         pending_exc: BaseException | None = None
-        use_prefetch = (
-            self.inference.can_prefetch()
-            and self.inference.runtime_image_batch > 1
-        )
+        # Even with image_batch=1, run SAM3 CPU preprocessing in the prefetch
+        # thread so it overlaps the previous image's GPU forward (small-VRAM
+        # cards default to image_batch=1).
+        use_prefetch = self.inference.can_prefetch()
         if use_prefetch:
             self._prepared_q = queue.Queue(maxsize=2)
             self._prep_thread = threading.Thread(
@@ -2657,8 +2837,12 @@ def _estimate_output_bytes(
         elif "detect" in tasks:
             detect_est = in_bytes * 2.2
     if shard_count > 1 and "detect" in tasks:
-        # Root merge duplicates shard annotation metadata (+ atomic temp peak).
-        detect_est += detect_est * max(0, shard_count - 1)
+        # ``detect_est`` covers one shard's journal + aggregate for its subset.
+        # At merge peak every shard's files still exist (all shards together ≈
+        # ``detect_est * shard_count``) and the root writes a full merged
+        # annotations.json + annotations.jsonl (another ≈ same payload), so the
+        # real peak is ~2x all-shard output rather than ~1x.
+        detect_est *= 2 * shard_count
     total = depth_est + detect_est
     parts = []
     if depth_est:
@@ -2767,6 +2951,30 @@ def ontology_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
     return count
 
 
+def _depth_params_hash(cfg: RunConfig) -> str:
+    """Hash label-affecting depth parameters (model/processing resolution/precision)."""
+    data = {
+        "model": cfg.depth.model,
+        "process_res": cfg.depth.process_res,
+        "half": cfg.depth.half,
+    }
+    return hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def depth_params_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
+    """Done depth records produced with a different depth model/process_res/half."""
+    current = _depth_params_hash(cfg)
+    count = 0
+    for rec in manifest.records.values():
+        entry = rec.get("tasks", {}).get("depth", {})
+        if entry.get("status") != STATUS_DONE:
+            continue
+        # Records written by older versions have no hash; keep them compatible.
+        if entry.get("depth_params_hash") not in (None, current):
+            count += 1
+    return count
+
+
 def _ontology_hash(cfg: RunConfig) -> str:
     """Legacy order-insensitive ontology hash (kept for compatibility with
     manifests/journals written before ontology_order_hash existed)."""
@@ -2826,6 +3034,93 @@ def detect_params_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
     return count
 
 
+_PHASE_STATS_FILE = "run_stats.json"
+_PHASE_STATS_LOCK = threading.Lock()
+
+
+def _read_phase_stats(out_dir: str | Path) -> dict[str, dict[str, float]]:
+    """Read ``run_stats.json`` (per-task processed/seconds from recent runs)."""
+    path = Path(out_dir) / _PHASE_STATS_FILE
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    tasks = data.get("tasks") if isinstance(data, dict) else None
+    if not isinstance(tasks, dict):
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for task, entry in tasks.items():
+        if not isinstance(entry, dict):
+            continue
+        processed = entry.get("processed")
+        seconds = entry.get("seconds")
+        if (
+            isinstance(processed, (int, float))
+            and isinstance(seconds, (int, float))
+            and processed > 0 and seconds > 0
+        ):
+            out[str(task)] = {
+                "processed": float(processed),
+                "seconds": float(seconds),
+            }
+    return out
+
+
+def _write_phase_stats(out_dir: str | Path, tasks: dict[str, dict[str, float]]) -> None:
+    path = Path(out_dir) / _PHASE_STATS_FILE
+    try:
+        with atomic_write(path, prefix=".stats_", suffix=".json") as f:
+            json.dump(
+                {"version": 1, "tasks": tasks}, f,
+                ensure_ascii=False, separators=(",", ":"),
+            )
+    except OSError:
+        pass
+
+
+def record_phase_stats(
+    out_dir: str | Path, task: str, processed: int, seconds: float
+) -> None:
+    """Persist measured wall throughput for a phase (best effort).
+
+    ``manifest.seconds`` only covers GPU inference, so ETA based on it is
+    optimistic on decode/write-bound datasets (e.g. 4K PNG). Recording the
+    actual phase wall time gives ``status`` a realistic per-image rate.
+    """
+    if processed <= 0 or seconds <= 0:
+        return
+    with _PHASE_STATS_LOCK:
+        tasks = _read_phase_stats(out_dir)
+        tasks[str(task)] = {
+            "processed": float(processed),
+            "seconds": round(float(seconds), 4),
+        }
+        _write_phase_stats(out_dir, tasks)
+
+
+def load_phase_wall_seconds(out_dir: str | Path) -> dict[str, float]:
+    """Per-task wall seconds/image from ``run_stats.json`` (empty if absent)."""
+    return {
+        task: entry["seconds"] / entry["processed"]
+        for task, entry in _read_phase_stats(out_dir).items()
+    }
+
+
+def _merge_phase_stats(shard_dirs: list[Path], root: Path) -> None:
+    """Combine shard ``run_stats.json`` throughput into the root out_dir."""
+    totals: dict[str, dict[str, float]] = {}
+    for shard in shard_dirs:
+        for task, entry in _read_phase_stats(shard).items():
+            acc = totals.setdefault(task, {"processed": 0.0, "seconds": 0.0})
+            acc["processed"] += entry["processed"]
+            acc["seconds"] += entry["seconds"]
+    if totals:
+        # Replace (not accumulate) so re-running merge-shards stays idempotent.
+        with _PHASE_STATS_LOCK:
+            _write_phase_stats(root, totals)
+
+
 def run_pipeline(
     cfg: RunConfig,
     tasks: list[str] | None = None,
@@ -2856,10 +3151,33 @@ def run_pipeline(
         if limit < 1:
             raise ValueError(f"--limit must be >= 1, got {limit}")
         images = images[:limit]
-    if shard_count > 1:
-        images = _balanced_shard(images, shard_index, shard_count)
     if not images:
         raise RuntimeError(f"No images found under {cfg.dataset.image_dir}")
+    # Every sidecar output is derived from output_stem(); two sources that map
+    # to the same stem (img.jpg vs img.png, or "a__b/c.png" vs "a/b__c.png")
+    # would silently overwrite each other. Check the full selected list before
+    # sharding so collisions spanning shards are caught too.
+    collisions = find_output_collisions(images, cfg.dataset.image_dir)
+    if collisions:
+        def _display_name(p: Path) -> str:
+            try:
+                return str(p.relative_to(cfg.dataset.image_dir))
+            except ValueError:
+                return str(p)
+
+        details = []
+        for stem, paths in sorted(collisions.items())[:5]:
+            names = ", ".join(_display_name(p) for p in paths[:3])
+            details.append(f"{stem!r}: {names}")
+        if len(collisions) > 5:
+            details.append(f"... and {len(collisions) - 5} more stems")
+        raise RuntimeError(
+            "Output filename collision: different source images map to the same "
+            "output stem; rename or move them before running so outputs are not "
+            "silently overwritten. Collisions: " + "; ".join(details)
+        )
+    if shard_count > 1:
+        images = _balanced_shard(images, shard_index, shard_count)
 
     manifest = Manifest(
         out_paths(cfg.dataset.out_dir, images[0])["manifest"],
@@ -2920,11 +3238,12 @@ def run_pipeline(
                 )
         # Refuse to mix labels from a different ontology/params; --redo-detect
         # clears stale statuses and reprocesses them cleanly.
-        if resume and "detect" in tasks:
-            stale_ont = ontology_mismatch_count(cfg, manifest)
-            stale_params = detect_params_mismatch_count(cfg, manifest)
-            if stale_ont or stale_params:
-                reasons = []
+        if resume:
+            reasons = []
+            stale_ont = stale_params = 0
+            if "detect" in tasks:
+                stale_ont = ontology_mismatch_count(cfg, manifest)
+                stale_params = detect_params_mismatch_count(cfg, manifest)
                 if stale_ont:
                     reasons.append(
                         f"{stale_ont} detect labels use a different "
@@ -2935,10 +3254,26 @@ def run_pipeline(
                         f"{stale_params} detect labels use different detect "
                         "parameters (conf_thres/nms/seg_format/fuse_depth/model)"
                     )
-                raise RuntimeError(
-                    "; ".join(reasons) + " in run.yaml. "
-                    "Rerun with --redo-detect to refresh them consistently."
+            stale_depth = 0
+            if "depth" in tasks:
+                stale_depth = depth_params_mismatch_count(cfg, manifest)
+                if stale_depth:
+                    reasons.append(
+                        f"{stale_depth} depth maps use different depth "
+                        "parameters (model/process_res/half)"
+                    )
+            if reasons:
+                msg = "; ".join(reasons) + " in run.yaml. "
+                hints = []
+                if stale_ont or stale_params:
+                    hints.append("Rerun with --redo-detect")
+                if stale_depth:
+                    hints.append("Rerun with --redo-depth")
+                msg += (
+                    " / ".join(hints)
+                    + " to refresh them consistently."
                 )
+                raise RuntimeError(msg)
         def _preload_detect_engine() -> None:
             try:
                 preload_state["engine"] = _load_engine(
@@ -2946,6 +3281,7 @@ def run_pipeline(
                     cfg.detect.half, cfg.download.source,
                     extra_params={
                         "prompt_batch": cfg.detect.prompt_batch,
+                        "fast_preprocess": cfg.detect.fast_preprocess,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
                     announce=False,
@@ -2988,6 +3324,7 @@ def run_pipeline(
                     cfg.detect.half, cfg.download.source,
                     extra_params={
                         "prompt_batch": cfg.detect.prompt_batch,
+                        "fast_preprocess": cfg.detect.fast_preprocess,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
                 )
@@ -3004,12 +3341,18 @@ def run_pipeline(
                     # and fan out to depth (preprocessed) + detect (RGB).
                     depth_pre = _depth_preprocess_callable(depth_engine)
                     d_prefetch, d_workers = _effective_depth_prefetch(
-                        cfg.depth, depth_pre is not None
+                        cfg.depth, depth_pre is not None,
+                        pending_by_task["depth"],
+                    )
+                    c_prefetch, c_workers = _effective_detect_prefetch(
+                        cfg.detect, pending_by_task["detect"]
                     )
                     shared_producer = _SharedDecodeProducer(
-                        pending_by_task["depth"],
+                        _schedule_depth_images(
+                            pending_by_task["depth"], depth_engine
+                        ),
                         d_prefetch, d_workers,
-                        cfg.detect.prefetch, cfg.detect.prefetch_workers,
+                        c_prefetch, c_workers,
                         preprocess=depth_pre,
                     )
                     depth_consumer = _ProducerConsumer(
@@ -3031,6 +3374,7 @@ def run_pipeline(
                     rep_detect = RunReport(total=len(pending_by_task["detect"]))
 
                     def _run_d() -> int:
+                        t0 = time.perf_counter()
                         try:
                             return _run_depth_phase(
                                 cfg, depth_engine, pending_by_task["depth"],
@@ -3041,8 +3385,14 @@ def run_pipeline(
                         except BaseException:
                             cancel_event.set()
                             raise
+                        finally:
+                            record_phase_stats(
+                                cfg.dataset.out_dir, "depth",
+                                rep_depth.processed, time.perf_counter() - t0,
+                            )
 
                     def _run_c() -> int:
+                        t0 = time.perf_counter()
                         try:
                             return _run_detect_phase(
                                 cfg, detect_engine, pending_by_task["detect"],
@@ -3057,6 +3407,11 @@ def run_pipeline(
                         except BaseException:
                             cancel_event.set()
                             raise
+                        finally:
+                            record_phase_stats(
+                                cfg.dataset.out_dir, "detect",
+                                rep_detect.processed, time.perf_counter() - t0,
+                            )
 
                     first_exc: BaseException | None = None
                     failures: dict[str, int] = {}
@@ -3157,6 +3512,7 @@ def run_pipeline(
                     cfg.detect.half, cfg.download.source,
                     extra_params={
                         "prompt_batch": cfg.detect.prompt_batch,
+                        "fast_preprocess": cfg.detect.fast_preprocess,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
                 )
@@ -3165,6 +3521,8 @@ def run_pipeline(
 
             with Progress(*columns, console=console) as progress:
                 pid = progress.add_task(task, total=len(pending))
+                before_processed = report.processed
+                phase_t0 = time.perf_counter()
                 if task == "depth":
                     phase_failed = _run_depth_phase(
                         cfg, engine, pending, manifest, report, progress, pid
@@ -3176,6 +3534,11 @@ def run_pipeline(
                         coco_path=Path(cfg.dataset.out_dir) / "annotations.json",
                         drop_stale_ontology=("detect" in redo),
                     )
+                record_phase_stats(
+                    cfg.dataset.out_dir, task,
+                    report.processed - before_processed,
+                    time.perf_counter() - phase_t0,
+                )
                 if phase_failed:
                     progress.update(pid, description=f"{task} · {phase_failed} failed")
             # unload phase engines so the next phase can take the GPU (unless
@@ -3267,8 +3630,41 @@ def _shard_active(shard_dir: Path) -> bool:
         fh.close()
 
 
+def _estimate_merge_output_bytes(dirs: list[Path], root: Path) -> int:
+    """Conservative free-space requirement for ``merge_shards``.
+
+    Every shard's ``annotations.jsonl``/``annotations.json`` stays on disk
+    while the root writes a merged ``annotations.json`` and a compacted
+    ``annotations.jsonl``. The merged payload is roughly the sum of one
+    annotation copy per shard (plus any existing root payload), and the root
+    writes both aggregate and journal, hence the factor of two.
+    """
+    payload = 0
+    for shard in dirs:
+        sizes = []
+        for name in ("annotations.jsonl", "annotations.json"):
+            try:
+                sizes.append((shard / name).stat().st_size)
+            except OSError:
+                pass
+        if sizes:
+            payload += max(sizes)
+    root_sizes = []
+    for name in ("annotations.jsonl", "annotations.json"):
+        try:
+            root_sizes.append((root / name).stat().st_size)
+        except OSError:
+            pass
+    if root_sizes:
+        payload += max(root_sizes)
+    return int(payload) * 2
+
+
 def merge_shards(
-    cfg: RunConfig, lock_timeout: float = 0.0, cleanup: bool = False
+    cfg: RunConfig,
+    lock_timeout: float = 0.0,
+    cleanup: bool = False,
+    force: bool = False,
 ) -> dict:
     """Merge ``<out_dir>/shards/shard_*`` outputs into the root out_dir.
 
@@ -3276,7 +3672,9 @@ def merge_shards(
     PNGs) so parallel GPU processes never contend on the root manifest lock.
     This merges them idempotently: manifest records, detect annotations, and
     depth PNGs (hard-linked where possible). Refuses to merge shards whose
-    manifest lock is still held by an active process.
+    manifest lock is still held by an active process. Unless ``force`` is set,
+    estimates the merged annotation output against free disk space first
+    (shards keep their files until the merge succeeds).
     """
     root = Path(cfg.dataset.out_dir)
     shards_root = root / "shards"
@@ -3299,6 +3697,15 @@ def merge_shards(
             f"Shard(s) still running/locked: {', '.join(active)}. "
             "Wait for them to finish before merging."
         )
+    if not force:
+        need = _estimate_merge_output_bytes(dirs, root)
+        free = _disk_free_bytes(root)
+        if need > free:
+            raise RuntimeError(
+                f"Estimated merge output ~{need / 1e9:.1f} GB exceeds "
+                f"{free / 1e9:.1f} GB free at {root} (shard files remain until "
+                "merge succeeds). Free space or rerun with --force."
+            )
     manifest_path = out_paths(root, "x")["manifest"]
     manifest = Manifest(manifest_path, lock=True, lock_timeout=lock_timeout)
     merged_manifest = 0
@@ -3376,6 +3783,7 @@ def merge_shards(
             fragment_store_rewrite(root_journal, fragments)
             _write_classes_txt(cfg)
 
+        _merge_phase_stats(dirs, root)
         # depth PNGs: hard-link into root/depth (fallback copy across volumes)
         depth_dst = root / "depth"
         for shard in dirs:

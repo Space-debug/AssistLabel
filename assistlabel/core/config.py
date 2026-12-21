@@ -141,6 +141,12 @@ class DetectCfg(BaseModel):
         description="When depth/<stem>.png exists, attach mask depth statistics "
         "(depth_median_m/min/max/valid_ratio) to each COCO annotation",
     )
+    fast_preprocess: bool = Field(
+        default=False,
+        description="Use a cv2-based SAM3 image preprocessing path (~7x faster "
+        "on 4K images) instead of the transformers processor. Check detection "
+        "IoU on your data before enabling.",
+    )
     prefetch: int = Field(default=2, ge=1, description="Decoded images kept ahead of the GPU")
     prefetch_workers: int = Field(
         default=2, ge=1,

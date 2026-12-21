@@ -111,8 +111,8 @@ depth:
   half: true                     # bf16 权重（CUDA；DA3 权重仍为 fp32，计算已是 bf16）
   # batch_size: 4                # GPU 批量；省略时按显存自动（≥70GB→32，≥40GB→16，≥20GB→8，≥8GB→4，否则 2）
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
-  # prefetch: 4                  # 预取队列深度；省略时高核数自动用 8
-  # prefetch_workers: 2          # 并行解码/预处理线程；省略时高核数自动用 4
+  # prefetch: 4                  # 预取队列深度；省略时高核数自动用 8-16
+  # prefetch_workers: 2          # 并行解码/预处理线程；省略时按 CPU/内存自动（最多 16）
   # write_workers: 4             # PNG 写盘线程（省略时按 CPU 核数自动：min(16, max(2, cpu//2))）
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
 
@@ -130,8 +130,9 @@ detect:
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.002      # 大标注量/大目标场景推荐 0.002，可显著减小 JSON/fragment 体积（默认 0 保持精确）
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
+  # fast_preprocess: false       # 可选 cv2 快速预处理（4K 约 7x 提速；启用前先核对检测 IoU）
   prefetch: 2                    # 解码预取队列深度
-  prefetch_workers: 2            # 并行解码线程数
+  # prefetch_workers: 2          # 并行解码线程数；省略时按 CPU/内存自动（最多 16）
   # write_workers: 2             # COCO 片段编码/RLE 线程（默认 2；线程过多会与推理争用 CPU）
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
     car: "car"                   # 字符串写法：用全局 conf_thres
@@ -145,6 +146,7 @@ detect:
 ```
 out_dir/
 ├── manifest.jsonl      # 每图一行：路径、任务状态、耗时（运行中增量追加，阶段结束压缩；断点续跑 + 溯源依据）
+├── run_stats.json      # 最近一次各阶段实测吞吐（status 用它估算 ETA，含解码/写盘等真实耗时）
 ├── annotations.json    # 标准 COCO：polygon/RLE 实例掩码 + bbox + score
 ├── annotations.jsonl   # detect 增量日志：每图一行，崩溃后据此重建 annotations.json
 ├── classes.txt         # 类别索引 -> 类别名（0=background）
@@ -245,7 +247,8 @@ assistlabel verify -c run.yaml
 
 每个 shard 写到 `<out_dir>/shards/shard_<i>/`，`merge-shards` 幂等合并（depth PNG
 优先硬链接，不额外占空间；detect journal 惰性索引后流式合并，不把全部标注载入内存；
-合并会拒绝仍在运行/持有锁的 shard；加 `--cleanup`
+合并会拒绝仍在运行/持有锁的 shard，默认还会预检合并输出所需空间（不足时拒绝，可加
+`--force` 跳过）；加 `--cleanup`
 可在合并成功后自动删除 `shards/` 目录；`--gpus` 合并后默认保留 shard 元数据并提示，
 可用 `merge-shards --cleanup` 回收空间）。支持断点续跑：中断后对未完成 shard
 用同样的 `--shard-index/--shard-count` 重跑即可；`--limit` 在分片前全局截断。
@@ -258,9 +261,12 @@ assistlabel verify -c run.yaml
 assistlabel status -c run.yaml [--tasks depth,detect] [--json]
 ```
 
-按任务显示 done / failed / pending 与平均耗时、ETA；存在未合并 shard 时显示
-各 shard 进度；若类别定义或 detect 参数在标注后变更，会提示用 `--redo-detect`
-重刷。`--json` 输出机器可读进度（含警告与失败原因摘要）。`verify` 同样支持 `--json`。
+按任务显示 done / failed / pending、平均耗时、实测 wall 耗时与 ETA（wall 速率
+来自 `run_stats.json`，包含解码/写盘等真实阶段耗时；旧项目没有该文件时回退到
+manifest 平均推理耗时）；存在未合并 shard 时显示各 shard 进度；若类别定义、
+detect 参数或 depth 模型/`process_res`/`half` 在标注后变更，会提示用
+`--redo-detect` / `--redo-depth` 重刷。`--json` 输出机器可读进度（含警告与失败原因摘要）。
+`verify` 同样支持 `--json`。
 
 ### 3.4 export — 导出训练格式
 
@@ -343,7 +349,7 @@ assistlabel help models download  # 多级子命令
 | `batch_size` | 4 | 显存允许尽量调大（8~32）；OOM 则减半。配置省略时按显存自动：≥70GB→32、≥40GB→16、≥20GB→8、≥8GB→4、否则 2 |
 | `half` | true | bf16 权重（SAM3 生效；DA3 权重固定 fp32、计算走 bf16 autocast） |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
-| `prefetch_workers` | 2 | 并行解码/预处理线程；省略时 ≥16 核自动用 4；4K 图像解码可达 ~100ms/张 |
+| `prefetch_workers` | 2 | 并行解码/预处理线程；省略时按 CPU/内存自动（≥16 核最多 16，4K PNG 解码可达 ~200ms/张） |
 | `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；低核数 CPU 可降为 2；配置省略时按 `min(16, max(2, cpu//2))` 自动，多线程时 OpenCV 内部线程自动降为 1 |
 | `png_compression` | 1 | 0 最快但文件大 6-7 倍；1 平衡（推荐）；9 很慢 |
 
@@ -372,7 +378,10 @@ autotune 约需 4.5~5s 且瞬时占 ~37GB，24/40GB 卡会 OOM；稳态仅快约
 解码阶段由 `prefetch_workers` 个线程并行按序解码；同一份文件字节同时用于
 内容哈希，后续写盘/ingest 不再重复读源文件。
 
-SAM3 检测阶段：视觉编码器每张图只跑一次，文本编码按提示词缓存并复用
+SAM3 检测阶段（可选 `detect.fast_preprocess: true`：cv2 直接 resize+归一化，
+4K 实测预处理 14.6→2ms/img、避免全分辨率 torch 连续拷贝；与 torchvision
+antialias 重采样存在轻微像素差异，启用前请在真实数据上核对检测 IoU）；
+视觉编码器每张图只跑一次，文本编码按提示词缓存并复用
 （阶段开始、预取线程启动前一次性预编码全部 prompt，避免首批推理持锁阻塞预取）；
 在 CUDA 下预处理线程会提前把 `pixel_values` 转成 bf16（与 autocast 数值一致，
 H2D 约 10ms→5ms/8 图、CPU 缓冲 97→49MB）；
@@ -488,7 +497,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 245 passed, 7 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 261 passed, 7 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

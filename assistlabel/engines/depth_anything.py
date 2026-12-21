@@ -54,7 +54,8 @@ class DepthAnythingEngine(BaseEngine):
 
         # weights: ModelScope first (source=auto), HuggingFace fallback
         self.resolved_dir = resolve_model_dir(
-            self.hf_id, self.params.get("ms_id", ""), source=source
+            self.hf_id, self.params.get("ms_id", ""), source=source,
+            revision=self.params.get("revision", ""),
         )
         # local snapshot -> never touch the network; hf_id -> transformers downloads
         offline = self.resolved_dir != self.hf_id

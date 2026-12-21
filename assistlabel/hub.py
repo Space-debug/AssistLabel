@@ -15,6 +15,9 @@ names on both hubs — verified 2026-09).
 from __future__ import annotations
 
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
 
 SOURCE_AUTO = "auto"
 SOURCE_MODELSCOPE = "modelscope"
@@ -79,7 +82,19 @@ def _latest_cached_snapshot(repo_dir, required: list[str]) -> str | None:
         return None
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     for snap in candidates:
-        if all((snap / name).is_file() for name in required):
+        ok = True
+        for name in required:
+            target = snap / name
+            try:
+                # A truncated/zero-byte file (interrupted download) must not
+                # count as a complete cache hit.
+                if not target.is_file() or target.stat().st_size <= 0:
+                    ok = False
+                    break
+            except OSError:
+                ok = False
+                break
+        if ok:
             return str(snap)
     return None
 
@@ -92,6 +107,7 @@ def _find_cached_files(kind: str, repo_id: str, filenames: list[str]) -> str | N
         return None
     if kind == SOURCE_MODELSCOPE:
         folder = repo_id.replace("/", "--")
+        owner, _sep, name = repo_id.partition("/")
         bases = []
         env = os.environ.get("MODELSCOPE_CACHE")
         if env:
@@ -104,9 +120,17 @@ def _find_cached_files(kind: str, repo_id: str, filenames: list[str]) -> str | N
             if base in seen:
                 continue
             seen.add(base)
-            hit = _latest_cached_snapshot(base / folder, filenames)
-            if hit:
-                return hit
+            candidates = [base / folder, base / "models" / folder]
+            if owner and name:
+                # Older SDK layouts (pre-"models/" restructuring / flat caches)
+                candidates.extend([
+                    base / "hub" / owner / name,
+                    base / owner / name,
+                ])
+            for candidate in candidates:
+                hit = _latest_cached_snapshot(candidate, filenames)
+                if hit:
+                    return hit
         return None
     # HuggingFace hub cache layout
     folder = "models--" + repo_id.replace("/", "--")
@@ -126,34 +150,83 @@ def _find_cached_files(kind: str, repo_id: str, filenames: list[str]) -> str | N
 
 
 # -- thin download wrappers (isolated for monkeypatching) --------------------
-def _ms_snapshot(repo_id: str) -> str:
+def _ms_snapshot(repo_id: str, revision: str | None = None) -> str:
     from modelscope import snapshot_download
 
+    kwargs = {"revision": revision} if revision else {}
     try:
-        return snapshot_download(repo_id)
+        return snapshot_download(repo_id, **kwargs)
     except TypeError:  # older signature
-        return snapshot_download(model_id=repo_id)
+        return snapshot_download(model_id=repo_id, **kwargs)
 
 
-def _ms_file(repo_id: str, filename: str) -> str:
+def _ms_file(repo_id: str, filename: str, revision: str | None = None) -> str:
     from modelscope.hub.file_download import model_file_download
 
+    kwargs = {"revision": revision} if revision else {}
     try:
-        return model_file_download(repo_id, filename)
+        return model_file_download(repo_id, filename, **kwargs)
     except TypeError:
-        return model_file_download(model_id=repo_id, file_path=filename)
+        return model_file_download(
+            model_id=repo_id, file_path=filename, **kwargs
+        )
 
 
-def _hf_snapshot(repo_id: str) -> str:
+def _hf_snapshot(repo_id: str, revision: str | None = None) -> str:
     from huggingface_hub import snapshot_download
 
-    return snapshot_download(repo_id)
+    kwargs = {"revision": revision} if revision else {}
+    return snapshot_download(repo_id, **kwargs)
 
 
-def _hf_file(repo_id: str, filename: str) -> str:
+def _hf_file(repo_id: str, filename: str, revision: str | None = None) -> str:
     from huggingface_hub import hf_hub_download
 
-    return hf_hub_download(repo_id=repo_id, filename=filename)
+    kwargs = {"revision": revision} if revision else {}
+    return hf_hub_download(repo_id=repo_id, filename=filename, **kwargs)
+
+
+ProgressFn = Callable[[str], None] | None
+
+
+def _download_files(
+    fn: Callable[..., str],
+    repo_id: str,
+    filenames: list[str],
+    revision: str | None = None,
+    progress: ProgressFn = None,
+    retries: int = 3,
+) -> list[str]:
+    """Fetch multiple files concurrently with per-file retries.
+
+    The single large weights file dominates wall time, but tokenizer/config
+    downloads previously ran serially with one API round-trip after another.
+    All wrappers keep their 2-arg call shape when no revision is requested so
+    existing monkeypatched test doubles remain compatible.
+    """
+    def fetch_one(name: str) -> str:
+        last: Exception | None = None
+        for attempt in range(max(1, retries)):
+            if progress is not None:
+                try:
+                    progress(name)
+                except Exception:  # noqa: BLE001 - UI callback must not fail downloads
+                    pass
+            try:
+                if revision:
+                    return fn(repo_id, name, revision)
+                return fn(repo_id, name)
+            except Exception as exc:  # noqa: BLE001 - retry transient network errors
+                last = exc
+                if attempt + 1 < retries:
+                    time.sleep(min(2.0, 0.2 * (2 ** attempt)))
+        assert last is not None
+        raise last
+
+    if len(filenames) <= 1:
+        return [fetch_one(filenames[0])] if filenames else []
+    with ThreadPoolExecutor(max_workers=min(4, len(filenames))) as pool:
+        return list(pool.map(fetch_one, filenames))
 
 
 def _order(source: str) -> list[str]:
@@ -169,7 +242,12 @@ def _order(source: str) -> list[str]:
 
 
 # -- public API --------------------------------------------------------------
-def resolve_model_dir(hf_id: str, ms_id: str = "", source: str = SOURCE_AUTO) -> str:
+def resolve_model_dir(
+    hf_id: str,
+    ms_id: str = "",
+    source: str = SOURCE_AUTO,
+    revision: str = "",
+) -> str:
     """Local directory usable by ``transformers.from_pretrained``.
 
     Tries sources in order; as the last resort returns ``hf_id`` itself so
@@ -192,9 +270,13 @@ def resolve_model_dir(hf_id: str, ms_id: str = "", source: str = SOURCE_AUTO) ->
             if src == SOURCE_MODELSCOPE:
                 if not has_modelscope():
                     raise HubError("package 'modelscope' not installed (pip install modelscope)")
+                if revision:
+                    return _ms_snapshot(ms_id, revision)
                 return _ms_snapshot(ms_id)
             # HuggingFace
             if has_huggingface_hub():
+                if revision:
+                    return _hf_snapshot(hf_id, revision)
                 return _hf_snapshot(hf_id)
             return hf_id  # no huggingface_hub: transformers will try itself
         except Exception as exc:  # noqa: BLE001
@@ -209,14 +291,17 @@ def resolve_model_dir_files(
     ms_id: str = "",
     filenames: list[str] | None = None,
     source: str = SOURCE_AUTO,
+    revision: str = "",
+    progress: ProgressFn = None,
 ) -> str | None:
     """Ensure a specific set of files exists locally and return the snapshot
     directory that contains them.
 
     Unlike ``resolve_model_dir`` (full snapshot download), this pulls only the
-    named files — useful when the mirror hosts extra large files a loader does
-    not need. Returns None when unreachable under ``source="auto"``; raises
-    for hard-requested sources.
+    named files — useful when the mirror hosts extra large files a loader
+    does not need. Files are fetched concurrently with per-file retries.
+    Returns None when unreachable under ``source="auto"``; raises for
+    hard-requested sources.
     """
     filenames = filenames or []
     if not filenames:
@@ -232,24 +317,37 @@ def resolve_model_dir_files(
         )
         if cached:
             return cached
-    first: str | None = None
     errors: list[str] = []
+    rev = revision or None
     for src in order:
         try:
             if src == SOURCE_MODELSCOPE:
                 if not has_modelscope():
                     raise HubError("package 'modelscope' not installed (pip install modelscope)")
-                for name in filenames:
-                    first = _ms_file(ms_id, name)
-                return os.path.dirname(first) if first else None
+                paths = _download_files(
+                    _ms_file, ms_id, filenames, rev, progress
+                )
+                return _common_parent(paths)
             if has_huggingface_hub():
-                for name in filenames:
-                    first = _hf_file(hf_id, name)
-                return os.path.dirname(first) if first else None
+                paths = _download_files(
+                    _hf_file, hf_id, filenames, rev, progress
+                )
+                return _common_parent(paths)
             return None
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{src}: {exc}")
-            first = None
     if source == SOURCE_AUTO:
         return None
     raise HubError(f"File resolution failed -> {'; '.join(errors)}")
+
+
+def _common_parent(paths: list[str]) -> str | None:
+    """Directory containing downloaded files (they normally share a snapshot)."""
+    usable = [p for p in paths if p]
+    if not usable:
+        return None
+    parents = {os.path.dirname(p) for p in usable}
+    if len(parents) == 1:
+        return os.path.dirname(usable[0]) or None
+    # Fall back to the directory of the last file (previous behavior).
+    return os.path.dirname(usable[-1]) or None
