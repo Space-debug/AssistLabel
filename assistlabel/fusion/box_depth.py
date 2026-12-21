@@ -40,11 +40,22 @@ def mask_depth_stats(
         raw_region = np.asarray(mask)
         if raw_region.dtype != np.bool_:
             raw_region = raw_region > 0
-        region = raw_region & valid
-        values = depth[region]
+        # Crop to the mask's bounding box before the valid-depth AND/extract
+        # (large objects avoid full-frame temporaries; tiny objects avoid
+        # scanning almost the whole depth map).
+        rows = np.flatnonzero(raw_region.any(axis=1))
+        if rows.size == 0:
+            return {}
+        cols = np.flatnonzero(raw_region.any(axis=0))
+        y1, y2 = int(rows[0]), int(rows[-1]) + 1
+        x1, x2 = int(cols[0]), int(cols[-1]) + 1
+        sub_mask = raw_region[y1:y2, x1:x2]
+        sub_valid = valid[y1:y2, x1:x2]
+        region = sub_mask & sub_valid
+        values = depth[y1:y2, x1:x2][region]
         if values.size == 0:
             return {}
-        total = int(np.count_nonzero(raw_region))
+        total = int(np.count_nonzero(sub_mask))
     elif box is not None:
         x1, y1, x2, y2 = [int(round(v)) for v in box]
         x1, y1 = max(x1, 0), max(y1, 0)

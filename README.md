@@ -354,8 +354,9 @@ mask 批量 D2H 按 64MB 字节预算分块，并复制为独立数组（避免�
 后处理批量拷贝 scores/boxes、按目标尺寸分组只对幸存实例上采样掩码；写盘阶段
 检测 future 按 `write_workers*2` 背压，只传递 `(h, w)` 而不持有完整 RGB 解码图；
 bbox 用行列投影（替代 `np.nonzero`）、RLE 直接编码 bool Fortran 数组、面积从
-RLE 计算，单图写盘 CPU 开销约降 8 倍。write 线程按批合并 journal append+fsync，
-journal 通过惰性偏移索引（`LazyFragmentStore`）流式生成/合并 COCO，
+RLE 计算，单图写盘 CPU 开销约降 8 倍。write 线程按批合并 journal append+fsync
+（阶段内复用持久句柄），journal 通过惰性偏移索引（`LazyFragmentStore`）流式生成/
+合并 COCO（resume 合并旧 COCO 也按行流式处理，不整文件载入），
 detect 阶段不再把所有 fragment 常驻内存；仅在存在重复/过期/损坏行时才压缩重写
 journal（全新运行唯一行时跳过末尾重写）。`detect.conf_thres` 调高可进一步减少
 候选与写盘量。`viz` 的 semantic 渲染对 polygon 直接栅格化到类别画布，不再为每个
@@ -419,7 +420,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 205 passed, 4 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 208 passed, 4 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

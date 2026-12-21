@@ -54,10 +54,12 @@ from .core.registry import ModelRegistry
 from .engines.mock import MockDepthEngine, MockDetectEngine
 from .fusion.box_depth import annotate_detections_with_depth
 from .io.annotations import (
+    FragmentJournalWriter,
     MergedFragmentStore,
     apply_fragments_to_coco,
     coco_header_streamable,
     coco_load,
+    coco_merge_fragments_streamed,
     coco_save,
     coco_write_from_fragments,
     fragment_store_append,
@@ -787,6 +789,20 @@ def build_viz(
     files are consumed image-group by image-group without loading all
     annotations; other layouts fall back to full load.
     """
+    workers = max(1, int(workers))
+    prev_cv2 = _set_cv2_threads(1) if workers > 1 else None
+    try:
+        return _build_viz(cfg, kinds=kinds, limit=limit, workers=workers)
+    finally:
+        _restore_cv2_threads(prev_cv2)
+
+
+def _build_viz(
+    cfg: RunConfig,
+    kinds: list[str] | None = None,
+    limit: int | None = None,
+    workers: int = 1,
+) -> dict:
     tasks = set(kinds or ["depth", "detect", "semantic"])
     out_dir = Path(cfg.dataset.out_dir)
     image_dir = Path(cfg.dataset.image_dir)
@@ -1552,6 +1568,7 @@ class _DetectPhase:
         # rebuilt once at the end (full rewrites here were O(N^2) on big datasets).
         self.durable = durable_writes_enabled()
         self.journal_path = fragment_store_path(coco_path)
+        self.journal_writer = FragmentJournalWriter(self.journal_path)
         self.fragments = fragment_store_lazy(
             self.journal_path, ontology_hash=ontology_hash,
             ontology_order_hash=self.order_hash,
@@ -1592,8 +1609,8 @@ class _DetectPhase:
         positions: list[tuple[int, int]] | None = None
         if to_append:
             try:
-                positions = fragment_store_append_many(
-                    self.journal_path, to_append, durable=self.durable
+                positions = self.journal_writer.append_many(
+                    to_append, durable=self.durable
                 )
             except Exception as exc:  # noqa: BLE001 - disk full, etc.
                 if _is_disk_full_error(exc):
@@ -1649,20 +1666,34 @@ class _DetectPhase:
 
     def _persist_coco(self) -> None:
         """Merge the journal once and write annotations.json atomically."""
+        self.journal_writer.close()
         if not self.drop_stale_ontology and self.coco_path.exists():
             if not _coco_images_covered(
                 self.coco_path, self.fragments, self.stale_fragment_names
             ):
-                old = _load_coco_or_recover(self.coco_path)
-                if old.get("images") or old.get("annotations"):
-                    old["categories"] = self.coco["categories"]
-                    apply_fragments_to_coco(
-                        old, self.fragments, drop_names=self.stale_fragment_names
+                try:
+                    coco_merge_fragments_streamed(
+                        self.coco_path, self.fragments,
+                        self.coco["categories"],
+                        drop_names=self.stale_fragment_names,
                     )
-                    coco_save(old, self.coco_path)
                     if getattr(self.fragments, "needs_rewrite", True):
                         fragment_store_rewrite(self.journal_path, self.fragments)
                     return
+                except json.JSONDecodeError:
+                    # unreadable old aggregate: back it up and fall through to
+                    # streaming a fresh file from the journal fragments
+                    old = _load_coco_or_recover(self.coco_path)
+                    if old.get("images") or old.get("annotations"):
+                        old["categories"] = self.coco["categories"]
+                        apply_fragments_to_coco(
+                            old, self.fragments,
+                            drop_names=self.stale_fragment_names,
+                        )
+                        coco_save(old, self.coco_path)
+                        if getattr(self.fragments, "needs_rewrite", True):
+                            fragment_store_rewrite(self.journal_path, self.fragments)
+                        return
         # fresh run / redo / recovered from corrupt file / journal already
         # covers every image in the old aggregate: stream straight from journal
         # fragments without loading the (potentially huge) old COCO file.
@@ -1898,20 +1929,24 @@ def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> No
     stale_names = fragments.stale_names
     if not fragments and not stale_names:
         return
+    categories = _detect_categories(cfg)
     if coco_path.exists() and not _coco_images_covered(
         coco_path, fragments, stale_names
     ):
-        coco = _load_coco_or_recover(coco_path)
-        coco["categories"] = _detect_categories(cfg)
-        if not coco.get("images") and not coco.get("annotations"):
-            coco_write_from_fragments(coco_path, fragments, coco["categories"])
-        else:
-            apply_fragments_to_coco(coco, fragments, drop_names=stale_names)
-            coco_save(coco, coco_path)
+        try:
+            coco_merge_fragments_streamed(
+                coco_path, fragments, categories, drop_names=stale_names
+            )
+        except json.JSONDecodeError:
+            coco = _load_coco_or_recover(coco_path)
+            coco["categories"] = categories
+            if not coco.get("images") and not coco.get("annotations"):
+                coco_write_from_fragments(coco_path, fragments, categories)
+            else:
+                apply_fragments_to_coco(coco, fragments, drop_names=stale_names)
+                coco_save(coco, coco_path)
     else:
-        coco_write_from_fragments(
-            coco_path, fragments, _detect_categories(cfg)
-        )
+        coco_write_from_fragments(coco_path, fragments, categories)
     if getattr(fragments, "needs_rewrite", True):
         fragment_store_rewrite(journal_path, fragments)
 

@@ -79,7 +79,7 @@ detect:
   # prompt_batch: 8             # prompts decoded per forward (default 8; lower on <16GB)
   # image_batch: 8              # images sharing one vision forward (default: auto by VRAM)
   seg_format: polygon           # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
-  # polygon_simplify: 0.0      # polygon Douglas-Peucker epsilon (0=exact; 0.002 shrinks JSON)
+  # polygon_simplify: 0.002    # recommended 0.002 for large datasets (default 0 = exact)
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   prefetch: 2                  # decoded images kept ready ahead of the GPU
   prefetch_workers: 2          # parallel decode threads feeding the prefetch queue

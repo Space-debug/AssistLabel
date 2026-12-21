@@ -167,6 +167,62 @@ def fragment_store_load(path: str | Path) -> dict[str, dict]:
     return out
 
 
+class FragmentJournalWriter:
+    """Persistent append handle for the journal, with batched fsync.
+
+    Opens the journal once per phase instead of per write and remembers
+    whether the existing file needs a separating newline (torn tail repair).
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._fh = None
+        self._needs_newline = False
+
+    def _open(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._needs_newline = False
+        if self.path.exists() and self.path.stat().st_size > 0:
+            with open(self.path, "rb") as rf:
+                rf.seek(-1, os.SEEK_END)
+                self._needs_newline = rf.read(1) != b"\n"
+        self._fh = open(self.path, "ab")
+
+    def append_many(
+        self, fragments: list[dict], *, durable: bool = False
+    ) -> list[tuple[int, int]]:
+        if not fragments:
+            return []
+        if self._fh is None:
+            self._open()
+        positions: list[tuple[int, int]] = []
+        try:
+            if self._needs_newline:
+                self._fh.write(b"\n")
+                self._needs_newline = False
+            for fragment in fragments:
+                line = (json.dumps(fragment, ensure_ascii=False) + "\n").encode("utf-8")
+                start = self._fh.tell()
+                self._fh.write(line)
+                positions.append((start, len(line)))
+            self._fh.flush()
+            if durable:
+                os.fsync(self._fh.fileno())
+        except BaseException:
+            # A partial write may have left the tail mid-line; close so the
+            # next open re-checks the file's trailing byte.
+            self.close()
+            raise
+        return positions
+
+    def close(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            finally:
+                self._fh = None
+
+
 def fragment_store_append_many(
     path: str | Path, fragments: list[dict], *, durable: bool = False
 ) -> list[tuple[int, int]]:
@@ -177,26 +233,11 @@ def fragment_store_append_many(
     per image) while preserving the torn-tail repair and durability contract
     of :func:`fragment_store_append`.
     """
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    needs_newline = False
-    if p.exists() and p.stat().st_size > 0:
-        with open(p, "rb") as rf:
-            rf.seek(-1, os.SEEK_END)
-            needs_newline = rf.read(1) != b"\n"
-    positions: list[tuple[int, int]] = []
-    with open(p, "ab") as f:
-        if needs_newline:
-            f.write(b"\n")
-        for fragment in fragments:
-            line = (json.dumps(fragment, ensure_ascii=False) + "\n").encode("utf-8")
-            start = f.tell()
-            f.write(line)
-            positions.append((start, len(line)))
-        f.flush()
-        if durable:
-            os.fsync(f.fileno())
-    return positions
+    writer = FragmentJournalWriter(path)
+    try:
+        return writer.append_many(fragments, durable=durable)
+    finally:
+        writer.close()
 
 
 def fragment_store_append(
@@ -745,6 +786,117 @@ def coco_write_from_fragments(
                 json.dump(item, f, ensure_ascii=False)
 
         f.write("]}")
+
+
+def coco_merge_fragments_streamed(
+    path: str | Path,
+    fragments: dict[str, dict],
+    categories: list[dict],
+    drop_names: set[str] | None = None,
+) -> None:
+    """Stream-merge fragments into an existing COCO file in place.
+
+    Equivalent to ``coco_load`` + ``apply_fragments_to_coco`` + ``coco_save``
+    but keeps only image metadata and the set of covered image IDs in RAM,
+    streaming kept old annotations and fragment payloads one at a time.
+    """
+    p = Path(path)
+    old_images: list[dict] = []
+    extra: dict[str, Any] = {}
+    for event, key, value in iter_coco(p):
+        if key == "images":
+            if event == "item" and isinstance(value, dict):
+                old_images.append(value)
+        elif key in ("categories", "annotations"):
+            continue
+        elif event == "value":
+            extra[key] = value
+
+    by_name = {im["file_name"]: im for im in old_images}
+    drop = set(drop_names or ())
+    stale_ids: set = set()
+    if drop:
+        stale_ids = {
+            by_name[name]["id"]
+            for name in drop
+            if name in by_name and name not in fragments
+        }
+        if stale_ids:
+            old_images = [
+                im for im in old_images if im.get("id") not in stale_ids
+            ]
+            by_name = {im["file_name"]: im for im in old_images}
+    next_image_id = max((im["id"] for im in old_images), default=0) + 1
+    names = sorted(fragments)
+    for name in names:
+        if hasattr(fragments, "image_info"):
+            image = fragments.image_info(name)
+        else:
+            image = fragments[name].get("image") or {}
+        entry = by_name.get(name)
+        if entry is None:
+            entry = {
+                "id": next_image_id,
+                "file_name": name,
+                "width": int(image.get("width", 0)),
+                "height": int(image.get("height", 0)),
+            }
+            next_image_id += 1
+            by_name[name] = entry
+            old_images.append(entry)
+        else:
+            entry["width"] = int(image.get("width", entry.get("width", 0)))
+            entry["height"] = int(image.get("height", entry.get("height", 0)))
+
+    remove_ids = {by_name[name]["id"] for name in names} | stale_ids
+    with atomic_write(
+        p, prefix=".coco_", suffix=".json",
+        durable=durable_writes_enabled(),
+    ) as f:
+        f.write('{"categories": ')
+        json.dump(categories, f, ensure_ascii=False)
+        f.write(', "images": [')
+        for i, im in enumerate(old_images):
+            if i:
+                f.write(",")
+            json.dump(im, f, ensure_ascii=False)
+        f.write('], "annotations": [')
+        first = True
+        next_ann_id = 1
+        for event, key, value in iter_coco(p):
+            if key != "annotations" or event != "item" or not isinstance(value, dict):
+                continue
+            if value.get("image_id") in remove_ids:
+                continue
+            if not first:
+                f.write(",")
+            first = False
+            json.dump(value, f, ensure_ascii=False)
+            try:
+                ann_id = int(value.get("id", 0) or 0)
+            except (TypeError, ValueError):
+                ann_id = 0
+            if ann_id >= next_ann_id:
+                next_ann_id = ann_id + 1
+        image_ids = {name: by_name[name]["id"] for name in names}
+        for name in names:
+            iid = image_ids[name]
+            for ann in fragments[name].get("annotations", []):
+                item = dict(ann)
+                item["image_id"] = iid
+                item["id"] = next_ann_id
+                next_ann_id += 1
+                if not first:
+                    f.write(",")
+                first = False
+                json.dump(item, f, ensure_ascii=False)
+        f.write("]")
+        for key, value in extra.items():
+            f.write(", ")
+            json.dump(key, f, ensure_ascii=False)
+            f.write(": ")
+            json.dump(value, f, ensure_ascii=False)
+        f.write("}")
 
 
 def apply_fragments_to_coco(

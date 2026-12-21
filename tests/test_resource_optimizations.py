@@ -599,6 +599,112 @@ def test_da3_shape_bucket_compile_wrapper():
     assert fallback(*a) == "eager"
 
 
+def test_streaming_coco_merge_matches_in_memory_merge(tmp_path):
+    import json
+
+    from assistlabel.io.annotations import (
+        coco_merge_fragments_streamed,
+        coco_save,
+    )
+
+    cats = [
+        {"id": 1, "name": "car", "supercategory": ""},
+        {"id": 2, "name": "person", "supercategory": ""},
+    ]
+    old = {
+        "info": {"description": "old"},
+        "images": [
+            {"id": 5, "file_name": "old1.png", "width": 10, "height": 8},
+            {"id": 9, "file_name": "old2.png", "width": 10, "height": 8},
+            {"id": 12, "file_name": "old3.png", "width": 10, "height": 8},
+        ],
+        "annotations": [
+            {"id": 40, "image_id": 5, "category_id": 1,
+             "segmentation": [], "bbox": [1, 1, 2, 2], "area": 4,
+             "iscrowd": 0, "score": 0.9},
+            {"id": 44, "image_id": 9, "category_id": 2,
+             "segmentation": [], "bbox": [2, 2, 2, 2], "area": 4,
+             "iscrowd": 0, "score": 0.8},
+            {"id": 47, "image_id": 12, "category_id": 1,
+             "segmentation": [], "bbox": [3, 3, 2, 2], "area": 4,
+             "iscrowd": 0, "score": 0.7},
+        ],
+        "categories": cats,
+    }
+    fragments = {
+        "new1.png": {
+            "image": {"file_name": "new1.png", "width": 20, "height": 16},
+            "annotations": [{
+                "category_id": 2, "segmentation": [], "bbox": [1, 1, 3, 3],
+                "area": 9, "iscrowd": 0, "score": 0.95,
+            }],
+        },
+        "old1.png": {
+            "image": {"file_name": "old1.png", "width": 12, "height": 9},
+            "annotations": [{
+                "category_id": 1, "segmentation": [], "bbox": [0, 0, 4, 4],
+                "area": 16, "iscrowd": 0, "score": 0.85,
+            }],
+        },
+    }
+    for drop in (set(), {"old2.png"}):
+        # header-first and legacy (annotations before images) layouts
+        for order in ("header", "legacy"):
+            path = tmp_path / f"old_{order}_{len(drop)}.json"
+            ordered = old if order == "header" else {
+                "images": old["images"], "annotations": old["annotations"],
+                "categories": old["categories"], "info": old["info"],
+            }
+            path.write_text(json.dumps(ordered), encoding="utf-8")
+            ref = json.loads(json.dumps(old))
+            ref["categories"] = cats
+            apply_fragments_to_coco(ref, fragments, drop_names=drop)
+            coco_save(ref, tmp_path / "ref.json")
+            coco_merge_fragments_streamed(path, fragments, cats, drop_names=drop)
+            assert json.loads(path.read_text(encoding="utf-8")) == json.loads(
+                (tmp_path / "ref.json").read_text(encoding="utf-8")
+            )
+
+
+def test_fragment_journal_writer_persistent_handle(tmp_path):
+    from assistlabel.io.annotations import FragmentJournalWriter
+
+    p = tmp_path / "annotations.jsonl"
+    p.write_text('{"image": {"file_name": "torn.png"}, "annotations": [',
+                 encoding="utf-8")
+    writer = FragmentJournalWriter(p)
+    try:
+        frag_a = {"image": {"file_name": "a.png", "width": 2, "height": 2},
+                  "annotations": []}
+        frag_b = {"image": {"file_name": "b.png", "width": 2, "height": 2},
+                  "annotations": []}
+        pos_a = writer.append_many([frag_a])
+        pos_b = writer.append_many([frag_b])
+    finally:
+        writer.close()
+    store = fragment_store_lazy(p)
+    assert store["a.png"] == frag_a and store["b.png"] == frag_b
+    assert len(pos_a) == 1 and len(pos_b) == 1
+
+
+def test_mask_depth_stats_crops_to_mask_bbox():
+    from assistlabel.fusion.box_depth import mask_depth_stats
+
+    depth = np.arange(40 * 40, dtype=np.float32).reshape(40, 40)
+    depth[5:10, 25:35] = 0.0  # invalid region inside mask
+    mask = np.zeros((40, 40), dtype=bool)
+    mask[4:14, 24:36] = True
+    stats = mask_depth_stats(depth, mask=mask)
+    region = mask & (depth > 0)
+    values = depth[region]
+    assert stats["depth_median_m"] == round(float(np.median(values)), 3)
+    assert stats["depth_min_m"] == round(float(values.min()), 3)
+    assert stats["depth_max_m"] == round(float(values.max()), 3)
+    assert stats["valid_ratio"] == round(
+        float(values.size) / float(np.count_nonzero(mask)), 4
+    )
+
+
 def test_hub_prefers_any_local_cache_before_network(tmp_path, monkeypatch):
     from assistlabel import hub
 
