@@ -80,6 +80,19 @@ def test_compile_env_flag(monkeypatch):
         assert _compile_enabled() is False
 
 
+def test_stream_overlap_env_flag(monkeypatch):
+    from assistlabel.engines.sam3 import _stream_overlap_enabled
+
+    monkeypatch.delenv("ASSISTLABEL_STREAM_OVERLAP", raising=False)
+    assert _stream_overlap_enabled() is False
+    for value in ("1", "true", "yes", "on"):
+        monkeypatch.setenv("ASSISTLABEL_STREAM_OVERLAP", value)
+        assert _stream_overlap_enabled() is True
+    for value in ("0", "false", "off", ""):
+        monkeypatch.setenv("ASSISTLABEL_STREAM_OVERLAP", value)
+        assert _stream_overlap_enabled() is False
+
+
 def test_da3_cudnn_benchmark_opt_in(monkeypatch):
     from assistlabel.engines.depth_anything3 import (
         _compile_enabled,

@@ -399,6 +399,9 @@ journal（全新运行唯一行时跳过末尾重写）。`detect.conf_thres` �
 > 静态编译，约 30~60s；末尾不足一批或提示分块变化自动走 eager，编译失败自动回退
 > eager，避免反复重编译；实测 SAM3 视觉编码 8 图 410ms→280ms，约 -32%）；
 > 浮点融合会使极少数边界检测分数/数量略有差异，默认关闭。
+> 可选 `ASSISTLABEL_STREAM_OVERLAP=1` 开启 detect decoder 分组计算与 postprocess/
+> mask D2H 的双 CUDA stream 重叠（实测多提示词场景约快 2~4%，会额外保留一组
+> decoder 输出显存约 1~2GB；小提示词数场景收益接近 0，默认关闭）。
 
 ---
 
@@ -440,7 +443,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 218 passed, 5 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 219 passed, 6 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

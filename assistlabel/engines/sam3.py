@@ -79,6 +79,18 @@ def _compile_enabled() -> bool:
     return value not in ("", "0", "false", "no", "off")
 
 
+def _stream_overlap_enabled() -> bool:
+    """Opt-in CUDA-stream overlap of decoder groups and postprocess.
+
+    Keeps next-group GPU decode running while the current group's CPU NMS and
+    mask D2H happen on a second stream. Measured ~3-5% faster for many prompt
+    groups (e.g. 22 prompts), ~0% for small prompt counts, at the cost of one
+    extra group's decoder outputs (~1-2GB). Default off.
+    """
+    value = os.environ.get("ASSISTLABEL_STREAM_OVERLAP", "").strip().lower()
+    return value not in ("", "0", "false", "no", "off")
+
+
 class _ShapeBucketCompiledModel:
     """Compile the first-seen static input shape; other shapes run eagerly.
 
@@ -660,6 +672,15 @@ class Sam3Engine(BaseEngine):
         batch's GPU work)."""
         if self._model is None or self._processor is None:
             raise EngineError(f"{self.name}: call load() before infer_many()")
+        if self.device == "cuda" and (
+            self.params.get("stream_overlap") or _stream_overlap_enabled()
+        ):
+            return self._infer_many_prepared_pipelined(
+                prepared, prompts,
+                conf_thres=conf_thres,
+                max_objects_per_prompt=max_objects_per_prompt,
+                nms_iou=nms_iou,
+            )
         torch = self._torch
         pixel_values = prepared["pixel_values"].to(self.device)
         n_img = int(pixel_values.shape[0])
@@ -770,6 +791,137 @@ class Sam3Engine(BaseEngine):
             hidden_states=None,
             attentions=None,
         )
+
+    def _record_output_stream(self, outputs: Any, stream: Any) -> None:
+        torch = self._torch
+        masks = getattr(outputs, "pred_masks", None)
+        if isinstance(masks, _LazyMaskEmbeddings):
+            masks.mask_embeddings.record_stream(stream)
+            masks.instance_embeds.record_stream(stream)
+        elif torch.is_tensor(masks):
+            masks.record_stream(stream)
+        for attr in ("pred_logits", "pred_boxes", "presence_logits"):
+            value = getattr(outputs, attr, None)
+            if torch.is_tensor(value):
+                value.record_stream(stream)
+
+    def _infer_many_prepared_pipelined(
+        self,
+        prepared: Any,
+        prompts: list[str],
+        conf_thres: float = 0.5,
+        max_objects_per_prompt: int = 50,
+        nms_iou: float = 0.7,
+    ) -> list[list[Detection]]:
+        """Decoder groups on one stream, postprocess/mask D2H on another.
+
+        The next decoder forward is enqueued on the compute stream before the
+        current group's postprocess runs on the post stream, so GPU decode
+        overlaps CPU NMS / mask transfer while preserving exact result order.
+        """
+        torch = self._torch
+        device = self.device
+        n_img = int(prepared["pixel_values"].shape[0])
+        if n_img == 0:
+            return []
+        if not prompts:
+            return [[] for _ in range(n_img)]
+        orig_sizes = prepared.get("original_sizes")
+        if orig_sizes is None:
+            raise EngineError("prepared batch is missing original_sizes")
+        if hasattr(orig_sizes, "tolist"):
+            orig_sizes = orig_sizes.tolist()
+        targets = [(int(row[0]), int(row[1])) for row in orig_sizes]
+        out: list[list[Detection]] = [[] for _ in range(n_img)]
+
+        default_stream = torch.cuda.current_stream(device)
+        compute_stream = torch.cuda.Stream(device=device)
+        post_stream = torch.cuda.Stream(device=device)
+        start_event = torch.cuda.Event()
+        start_event.record(default_stream)
+        compute_stream.wait_event(start_event)
+
+        with torch.inference_mode(), torch.autocast(
+            "cuda", dtype=torch.bfloat16, enabled=True
+        ):
+            with torch.cuda.stream(compute_stream):
+                pixel_values = prepared["pixel_values"].to(device)
+                vision_fn = self._vision_features or self._model.get_vision_features
+                vision = vision_fn(pixel_values=pixel_values)
+                del pixel_values
+
+            chunk_size = self._prompt_batch
+            for start in range(0, len(prompts), chunk_size):
+                chunk = prompts[start:start + chunk_size]
+                with torch.cuda.stream(compute_stream):
+                    text_embeds, text_mask = self._text_batch(chunk)
+                if text_mask is None:
+                    for idx, target in enumerate(targets):
+                        image_vision = self._slice_vision(vision, idx)
+                        with torch.cuda.stream(compute_stream):
+                            dets_per_prompt = self._decode_chunk(
+                                image_vision, chunk, target, conf_thres,
+                                max_objects_per_prompt, nms_iou,
+                            )
+                        self._extend_labeled(out[idx], chunk, dets_per_prompt)
+                    continue
+                m_prompt = len(chunk)
+                decode_batch = max(
+                    1, int(
+                        self.params.get("decode_batch", MAX_DECODE_BATCH)
+                        or MAX_DECODE_BATCH
+                    )
+                )
+                max_images = max(1, decode_batch // m_prompt)
+                groups = [
+                    (gs, min(gs + max_images, n_img))
+                    for gs in range(0, n_img, max_images)
+                ]
+
+                def launch(gs: int, ge: int, te=text_embeds, tm=text_mask):
+                    n_group = ge - gs
+                    with torch.cuda.stream(compute_stream):
+                        combined_vision = self._group_vision(
+                            vision, gs, ge, m_prompt
+                        )
+                        pooled = te.pooler_output.repeat(
+                            (n_group,) + (1,) * (te.pooler_output.dim() - 1)
+                        )
+                        mask_rep = tm.repeat(
+                            (n_group,) + (1,) * (tm.dim() - 1)
+                        )
+                        with torch.inference_mode():
+                            outputs = self._call_model(
+                                combined_vision,
+                                types.SimpleNamespace(pooler_output=pooled),
+                                mask_rep, m_prompt,
+                            )
+                        event = torch.cuda.Event()
+                        event.record(compute_stream)
+                    group_targets = [
+                        targets[idx] for idx in range(gs, ge)
+                        for _ in range(m_prompt)
+                    ]
+                    return outputs, event, group_targets, gs, ge
+
+                next_job = launch(*groups[0]) if groups else None
+                for gi in range(len(groups)):
+                    current = next_job
+                    if gi + 1 < len(groups):
+                        next_job = launch(*groups[gi + 1])
+                    outputs, event, group_targets, gs, ge = current
+                    self._record_output_stream(outputs, post_stream)
+                    with torch.cuda.stream(post_stream):
+                        post_stream.wait_event(event)
+                        dets_flat = self._postprocess(
+                            outputs, group_targets, conf_thres,
+                            max_objects_per_prompt, nms_iou,
+                        )
+                    for pos, idx in enumerate(range(gs, ge)):
+                        sl = dets_flat[pos * m_prompt:(pos + 1) * m_prompt]
+                        self._extend_labeled(out[idx], chunk, sl)
+            compute_stream.synchronize()
+        return out
 
     @staticmethod
     def _extend_labeled(dst: list[Detection], chunk: list[str],

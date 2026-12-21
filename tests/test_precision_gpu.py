@@ -195,6 +195,33 @@ def test_da3_batch_matches_single_image():
     assert float(np.percentile(rel, 99)) < 1e-2
 
 
+def test_sam3_stream_overlap_matches_eager():
+    _require_cuda()
+    from assistlabel.engines.sam3 import Sam3Engine
+
+    images = _images(n=2)
+    if len(images) < 2:
+        pytest.skip("need at least two images")
+    prompts = [p.strip() for p in PROMPTS.split(",") if p.strip()]
+    engine = Sam3Engine(params={"prompt_batch": 4, "decode_batch": 16})
+    engine.load(device="cuda", half=True)
+    try:
+        prep = engine.prepare_images(images[:2])
+        base = engine.infer_many_prepared(prep, prompts, conf_thres=0.4)
+        engine.params["stream_overlap"] = True
+        over = engine.infer_many_prepared(prep, prompts, conf_thres=0.4)
+    finally:
+        engine.unload()
+    for a, b in zip(base, over):
+        assert len(a) == len(b)
+        for x, y in zip(a, b):
+            assert x.label == y.label
+            assert abs(x.score - y.score) < 1e-6
+            assert np.allclose(x.box, y.box, atol=1e-3)
+            if x.mask is not None and y.mask is not None:
+                assert np.array_equal(x.mask, y.mask)
+
+
 def test_da3_preprocessed_batch_matches_infer_batch():
     _require_cuda()
     from assistlabel.engines.depth_anything3 import DepthAnything3Engine
