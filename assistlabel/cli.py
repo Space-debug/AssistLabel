@@ -211,7 +211,10 @@ def init(
                   "  assistlabel run -c run.yaml")
 
 
-def _select_gpu_devices(count: int) -> list[str]:
+def _select_gpu_devices(
+    count: int, cfg: "RunConfig | None" = None,
+    task_list: list[str] | None = None,
+) -> list[str]:
     env = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if env:
         devices = [d.strip() for d in env.split(",") if d.strip()]
@@ -222,8 +225,29 @@ def _select_gpu_devices(count: int) -> list[str]:
             )
             raise typer.Exit(code=2)
         return devices[:count]
+    # No explicit visibility list: respect explicit cuda:N device pins in the
+    # config (e.g. a single-worker config pinned to cuda:3) instead of silently
+    # falling back to GPU 0.
+    explicit: list[str] = []
+    if cfg is not None:
+        sections = []
+        if not task_list or "depth" in task_list:
+            sections.append(cfg.depth)
+        if not task_list or "detect" in task_list:
+            sections.append(cfg.detect)
+        for section in sections:
+            dev = str(getattr(section, "device", "") or "").strip().lower()
+            if not dev.startswith("cuda:"):
+                continue
+            try:
+                idx = int(dev.split(":", 1)[1])
+            except ValueError:
+                continue
+            if idx >= 0 and str(idx) not in explicit:
+                explicit.append(str(idx))
+    if len(explicit) >= count:
+        return explicit[:count]
     return [str(i) for i in range(count)]
-
 
 def _prefetch_weights(cfg: "RunConfig", task_list: list[str]) -> None:
     """Resolve/download model weights once in the parent before dynamic GPU workers.
@@ -288,8 +312,8 @@ def _run_multi_gpu(
         finalize_dynamic_run, initialize_dynamic_run,
     )
 
-    devices = _select_gpu_devices(gpus)
     task_list = _parse_task_list(tasks, cfg.tasks)
+    devices = _select_gpu_devices(gpus, cfg=cfg, task_list=task_list)
     _prefetch_weights(cfg, task_list)
     root_out = Path(cfg.dataset.out_dir)
     logs_dir = root_out / "workers" / "logs"
@@ -322,36 +346,104 @@ def _run_multi_gpu(
         _report(report)
         return
 
+    worker_count = int(gpus)
+    pending_images = info.get("pending_images")
+    if isinstance(pending_images, int) and pending_images > 0:
+        worker_count = max(1, min(gpus, pending_images))
+    if worker_count < gpus:
+        console.print(
+            f"[yellow]Only {pending_images} pending image(s); launching "
+            f"{worker_count} of {gpus} dynamic worker(s).[/]"
+        )
+    devices = devices[:worker_count]
     cmd_base = [
         sys.executable, "-m", "assistlabel", "run",
         "-c", str(config.resolve()), "--tasks", ",".join(task_list),
     ]
     console.print(
-        f"Launching [cyan]{gpus}[/] dynamic GPU workers "
+        f"Launching [cyan]{worker_count}[/] dynamic GPU workers "
         f"(devices: {', '.join(devices)}) -> {root_out}\n"
         f"[dim]shared store: {store_path(root_out)} | "
         f"pending work items: {total_items}[/]"
     )
     procs: list[dict] = []
-    for i, dev in enumerate(devices):
-        env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = dev
-        env.setdefault("ASSISTLABEL_CPU_SHARDS", str(gpus))
-        log_path = logs_dir / f"worker_{i}.log"
-        log_fh = open(log_path, "w", encoding="utf-8")
-        worker_id = f"worker-{i}"
-        cmd = [*cmd_base, "--worker-id", worker_id]
-        proc = subprocess.Popen(
-            cmd, stdout=log_fh, stderr=subprocess.STDOUT,
-            cwd=str(Path.cwd()), env=env,
-        )
-        procs.append({
-            "index": i, "proc": proc, "log": log_fh,
-            "log_path": log_path, "worker_id": worker_id,
-            "done": False, "rc": None, "requeued": 0,
-        })
-
     worker_failed: list[dict] = []
+
+    def _cleanup_workers(recs: list[dict], *, requeue: bool = True) -> None:
+        for rec in recs:
+            proc = rec["proc"]
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+        for rec in recs:
+            proc = rec["proc"]
+            rc = proc.poll()
+            if rc is None:
+                try:
+                    rc = proc.wait(timeout=10)
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    rc = -1
+            rec["done"] = True
+            rec["rc"] = int(rc) if rc is not None else -1
+            try:
+                if not rec["log"].closed:
+                    rec["log"].close()
+            except Exception:  # noqa: BLE001
+                pass
+            if requeue:
+                try:
+                    rec["requeued"] = int(store.requeue_owner(rec["worker_id"]))
+                except Exception:  # noqa: BLE001
+                    rec["requeued"] = 0
+
+    try:
+        for i, dev in enumerate(devices):
+            env = os.environ.copy()
+            env["CUDA_VISIBLE_DEVICES"] = dev
+            env.setdefault("ASSISTLABEL_CPU_SHARDS", str(worker_count))
+            env["ASSISTLABEL_COORDINATOR_PID"] = str(os.getpid())
+            log_path = logs_dir / f"worker_{i}.log"
+            log_fh = open(log_path, "w", encoding="utf-8")
+            worker_id = f"worker-{i}"
+            cmd = [*cmd_base, "--worker-id", worker_id]
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=log_fh, stderr=subprocess.STDOUT,
+                    cwd=str(Path.cwd()), env=env,
+                )
+            except BaseException:
+                log_fh.close()
+                raise
+            procs.append({
+                "index": i, "proc": proc, "log": log_fh,
+                "log_path": log_path, "worker_id": worker_id,
+                "done": False, "rc": None, "requeued": 0,
+            })
+    except BaseException:
+        _cleanup_workers([r for r in procs if not r["done"]])
+        try:
+            store.save()
+            store.release()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+
+    stall_timeout = 1800.0
+    raw_stall = os.environ.get("ASSISTLABEL_DYNAMIC_STALL_TIMEOUT", "").strip()
+    if raw_stall:
+        try:
+            stall_timeout = max(0.0, float(raw_stall))
+        except ValueError:
+            pass
+    last_state: tuple | None = None
+    last_change = time.monotonic()
+    stalled = False
     from rich.progress import (
         BarColumn, MofNCompleteColumn, Progress, TextColumn,
         TimeElapsedColumn,
@@ -362,7 +454,7 @@ def _run_multi_gpu(
     )
     try:
         with Progress(*columns, console=console) as progress:
-            pid = progress.add_task(f"dynamic ×{gpus}", total=total_items)
+            pid = progress.add_task(f"dynamic ×{worker_count}", total=total_items)
             while True:
                 alive = False
                 for rec in procs:
@@ -395,34 +487,35 @@ def _run_multi_gpu(
                     pid,
                     completed=min(completed, total_items),
                     description=(
-                        f"dynamic ×{gpus} pending={st.get('pending', 0)} "
+                        f"dynamic ×{worker_count} pending={st.get('pending', 0)} "
                         f"running={st.get('claimed', 0)}"
                     ),
                 )
+                now = time.monotonic()
+                snapshot = (
+                    st.get("done", 0), st.get("pending", 0), st.get("claimed", 0)
+                )
+                if snapshot != last_state:
+                    last_state = snapshot
+                    last_change = now
+                if (
+                    alive and stall_timeout > 0
+                    and now - last_change >= stall_timeout
+                ):
+                    stalled = True
+                    err_console.print(
+                        f"[red]No work progress for {stall_timeout:.0f}s; "
+                        "terminating stalled GPU workers.[/]"
+                    )
+                    alive_recs = [r for r in procs if not r["done"]]
+                    _cleanup_workers(alive_recs)
+                    worker_failed.extend(alive_recs)
+                    break
                 if not alive:
                     break
                 time.sleep(0.15)
     except KeyboardInterrupt:
-        for rec in procs:
-            proc = rec["proc"]
-            if proc.poll() is None:
-                proc.terminate()
-        for rec in procs:
-            proc = rec["proc"]
-            if proc.poll() is None:
-                try:
-                    proc.wait(timeout=10)
-                except Exception:  # noqa: BLE001
-                    proc.kill()
-            try:
-                if not rec["log"].closed:
-                    rec["log"].close()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                store.requeue_owner(rec["worker_id"])
-            except Exception:  # noqa: BLE001
-                pass
+        _cleanup_workers([r for r in procs if not r["done"]])
         try:
             store.save()
             store.release()
@@ -467,7 +560,7 @@ def _run_multi_gpu(
                 pass
     console.print(f"Worker logs: {logs_dir}")
     _report(report)
-    if report.failed:
+    if report.failed or stalled:
         raise typer.Exit(code=1)
 
 

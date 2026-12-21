@@ -293,15 +293,22 @@ assistlabel merge-shards -c run.yaml
   dynamic fallback），同一队列在 GPU 间动态均衡，慢卡/快卡自动多劳。
 - 每个 worker 定期续租（`ASSISTLABEL_DYNAMIC_LEASE` 默认 300s）；worker 异常退出时父进程
   立即 `requeue` 它的未完成任务，由存活 worker 接管；进程崩溃后下轮 `--resume` 直接从
-  SQLite 重建未完成任务，不需要处理半成品 shard。
+  SQLite 重建未完成任务（之前失败的 task 也会重试），不需要处理半成品 shard。
+  worker 会监控父进程 PID，coordinator 异常消失后自动退出，避免孤儿进程继续写输出；
+  父进程超过 `ASSISTLABEL_DYNAMIC_STALL_TIMEOUT`（默认 1800s，0 禁用）无进度会终止卡死
+  worker 并上报失败。
+- worker 数自动按 pending 图像数裁剪（例如 1 张图配 `--gpus 2` 只启动 1 个 worker）；
+  未设置 `CUDA_VISIBLE_DEVICES` 时显式 `depth.device/detect.device: cuda:N` 会用于选择设备。
 - 空闲显存满足双模型驻留策略（同卡 ≥24GB 且空闲 ≥16GB；mock/CPU 直接启用）时，worker 使用
-  **image-centric 融合流水线**：同批图像只解码+哈希一次，SAM3 CPU 预处理与 DA3 GPU 推理重叠，
-  depth PNG 异步写盘与 detect GPU 推理重叠；`fuse_depth` 直接使用内存中的深度图（不再回读
+  **image-centric 融合流水线**：同批图像只解码+哈希一次；DA3 预处理与 SAM3 CPU 预处理在
+  后台解码/prefetch 线程并行执行，depth PNG 异步写盘与 detect GPU 推理重叠；`fuse_depth`
+  直接使用内存中的深度图（先按 PNG 的 uint16 毫米量化语义对齐，再计算统计，不再回读
   16-bit PNG）；否则自动回退为逐任务阶段动态调度，每卡一次只驻留一个模型。
+- 融合流水线遵守显式 `prefetch_workers` 配置并按 CPU 预算自动扩展解码线程；claim 批大小
+  根据首批图片平均像素数在 512MB RGB 总预算内自适应（默认上限 32，可用
+  `ASSISTLABEL_DYNAMIC_BATCH` 覆盖），避免 4K/8K 数据集主机内存膨胀同时充分发挥大 batch。
 - 输出直接写到根目录（`depth/`、`state.sqlite3`、按需兼容导出），每个 worker 日志在
   `out_dir/workers/logs/worker_<i>.log`；`--limit`/`--redo-*` 由父进程统一作用于队列。
-- 可用 `ASSISTLABEL_DYNAMIC_BATCH` 调整单次 claim 的图像批大小（默认取
-  depth/detect 自动批大小的较小上限 16）。
 
 **手动分片/`merge-shards`**（兼容模式）：每个 shard 写
 `<out_dir>/shards/shard_<i>/`，`merge-shards` 幂等合并（depth PNG 优先硬链接；detect
@@ -430,7 +437,10 @@ assistlabel help models download  # 多级子命令
     `encoding` 标记，压缩率不高时保留原始字节，读取兼容旧未压缩行；同时维护
     `n_annotations`/`min_score`/`category_counts`/`score_hist` 轻量统计列）、`phase_stats`、
     `work_items`（v3 动态调度队列：`(image_key, task)` 主键、权重、状态、owner、心跳租约/
-    attempts，供多进程原子 claim/requeue）、`meta`（schema/类别/stamp）。
+    attempts，供多进程原子 claim/requeue）、`work_counters`（按 task/status 物化计数，使进度
+    查询与队列剩余判断 O(1)）、`meta`（schema/类别/stamp）。v5 增加按
+    `(status, weight DESC, image_key)`、`(task, status, weight DESC, image_key)`、
+    `(image_key, status, task)` 的索引，消除大队列 claim 的 `GROUP BY + MAX` 临时排序。
   - 每个 detect 结果与 `detect=done` 状态在同一事务提交；depth 写盘批次通过
     `mark_many` 合并为单事务（legacy manifest 仍逐条 mark）；崩溃后由 SQLite 恢复，
     `--resume` 不再扫描/压缩 JSONL 日志。WAL 配置 `journal_size_limit`、`wal_autocheckpoint`，
@@ -442,7 +452,7 @@ assistlabel help models download  # 多级子命令
     JSON 编码与 zlib 压缩都在写线程池并行完成，ingest 线程只做事务提交。
   - `validate` QA 直接读取 `n_annotations`/`min_score`/`category_counts`/`score_hist`
     统计列聚合类别分布、置信度直方图和复核清单，不再解压/解析标注 payload；
-    schema v2 旧库首次打开自动一次性回填统计列（schema_version=3）。
+    schema v2 旧库首次打开自动一次性回填统计列（当前 schema_version=5）。
   - 磁盘占用：128 图真实 SAM3 标注（raw journal 19.3MB）zlib 压缩后约 6.1MB（3.15×）；8 图真实
     v2.0 三文件共 4.5MB → v2.1 单 `state.sqlite3` 约 524KB（约 8.6× 减少）。
   - 按需导出：`status`/`verify`/`validate`/`viz`/`export --format yolo|yolo-seg|labelme` 直接读 SQLite；
@@ -677,6 +687,12 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 >   逐位一致（score/box/mask 最大差异 0）；共享 GPU 环境多轮中位延迟约
 >   1230→1105ms（约 -10%，最佳 1096→1073ms），profile 中每批同步阻塞约 0.39s
 >   降至 0；`torch.compile` 路径已验证正常编译运行。
+> - v3.0.1 动态队列/融合流水线修复：v3 200k `work_items` 行下 `claim_work_items` 约
+>   201ms→0.6~1.2ms，`work_status(task)` 约 13.7ms→0.04ms（物化计数器）；
+>   resume 会重试上次 failed 任务；DA3 预处理移入并行解码 worker（真实 1080p 约
+>   3.96ms/张，16 张一批由主线程串行 63ms 改为后台并行）；动态 run 补写 phase_stats，
+>   `status` 的 wall s/img 列恢复；`fuse_depth` 内存深度按 PNG uint16 毫米量化语义对齐；
+>   worker 孤儿看门狗、stall watchdog、pending 图像数裁剪和设备 pin 解析已覆盖测试。
 > - v3 动态调度/image-centric 融合流水线（真实 A100 验证）：4 张 1080p 实图 × 8 提示，
 >   单卡 `--gpus 1` 融合模式与单进程阶段式输出一致（63 个标注的类别/score/bbox/depth 中位数
 >   逐项相同；depth PNG 最大差 ≤26mm，仅浮点批处理微小差异），且每张源图只解码/哈希一次
@@ -732,7 +748,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 346 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 354 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -484,3 +485,276 @@ def test_v3_dynamic_single_task_worker(tmp_path, task):
             store.release()
         except Exception:
             pass
+
+
+def test_v3_dynamic_resume_retries_previously_failed_tasks(tmp_path):
+    cfg, _ = _v3_project(tmp_path, n_images=1)
+    tasks = ["depth", "detect"]
+    out = Path(cfg.dataset.out_dir)
+    st = RunStore(store_path(out), lock=False, migrate_legacy=False)
+    try:
+        img = str(cfg.dataset.image_dir / "img0.png")
+        st.mark(img, "depth", "failed", error="transient depth")
+        st.mark(img, "detect", "failed", error="transient detect")
+    finally:
+        st.release()
+    info = R.initialize_dynamic_run(cfg, tasks, resume=True, force=True)
+    store = info["store"]
+    try:
+        assert info["total_items"] == 2
+        R.run_dynamic_worker(cfg, tasks, "retry-worker")
+        report = R.finalize_dynamic_run(
+            cfg, store, tasks=tasks, total_items=info["total_items"],
+            skipped=info["skipped"], elapsed=0.2,
+        )
+        assert report.processed == 2 and report.failed == 0
+        assert len(list((out / "depth").glob("*.png"))) == 1
+    finally:
+        try:
+            store.release()
+        except Exception:
+            pass
+
+
+def test_v3_dynamic_run_records_phase_wall_stats(tmp_path):
+    cfg, _ = _v3_project(tmp_path, n_images=2)
+    tasks = ["depth", "detect"]
+    info = R.initialize_dynamic_run(cfg, tasks, resume=False, force=True)
+    store = info["store"]
+    R.run_dynamic_worker(cfg, tasks, "stats-worker")
+    report = R.finalize_dynamic_run(
+        cfg, store, tasks=tasks, total_items=info["total_items"],
+        skipped=0, elapsed=1.5,
+    )
+    assert report.processed == 4 and report.failed == 0
+    out = Path(cfg.dataset.out_dir)
+    check = RunStore(store_path(out), lock=False, migrate_legacy=False)
+    try:
+        stats = check.read_phase_stats()
+        assert stats["depth"]["processed"] == 2
+        assert stats["detect"]["processed"] == 2
+        assert stats["depth"]["seconds"] == pytest.approx(1.5)
+        assert stats["detect"]["seconds"] == pytest.approx(1.5)
+    finally:
+        check.release()
+    from assistlabel.runner import load_phase_wall_seconds
+    wall = load_phase_wall_seconds(out)
+    assert wall["depth"] == pytest.approx(0.75)
+    assert wall["detect"] == pytest.approx(0.75)
+
+
+def test_v3_fused_pipeline_depth_preprocess_runs_in_decode_workers(
+    tmp_path, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    cfg, _ = _v3_project(tmp_path, n_images=3)
+    threads: list[str] = []
+
+    class _PreDepthEngine(R.MockDepthEngine):
+        _inline_ready = True
+
+        def preprocess_image(self, image_rgb):
+            threads.append(threading.current_thread().name)
+            h, w = image_rgb.shape[:2]
+            depth = self.infer(image_rgb)["depth_m"]
+            # Payload shape matches a preprocessed (tensor, original_size) item.
+            return depth, (h, w)
+
+        def infer_batch_preprocessed(self, items):
+            return self.infer_batch_preprocessed_raw(items)
+
+        def infer_batch_preprocessed_raw(self, items):
+            return [
+                {"depth_m": item[0], "meta": {"model": "mock-pre"}}
+                for item in items
+            ]
+
+    R._ENGINE_CACHE.clear()
+    monkeypatch.setattr(R, "MockDepthEngine", _PreDepthEngine)
+    tasks = ["depth", "detect"]
+    info = R.initialize_dynamic_run(cfg, tasks, resume=False, force=True)
+    store = info["store"]
+    try:
+        R.run_dynamic_worker(cfg, tasks, "pre-worker")
+        report = R.finalize_dynamic_run(
+            cfg, store, tasks=tasks, total_items=info["total_items"],
+            skipped=0, elapsed=0.3,
+        )
+        assert report.processed == 6 and report.failed == 0
+        assert len(threads) == 3
+        assert all(t.startswith("assistlabel-fused-decode") for t in threads)
+        assert len(list((cfg.dataset.out_dir / "depth").glob("*.png"))) == 3
+    finally:
+        try:
+            store.release()
+        except Exception:
+            pass
+        R._ENGINE_CACHE.clear()
+
+
+def test_v3_fused_depth_stats_match_phased_png_path(tmp_path):
+    cfg, _ = _v3_project(tmp_path, n_images=2, fuse_depth=True)
+    tasks = ["depth", "detect"]
+    info = R.initialize_dynamic_run(cfg, tasks, resume=False, force=True)
+    store = info["store"]
+    try:
+        R.run_dynamic_worker(cfg, tasks, "fused-parity")
+        report = R.finalize_dynamic_run(
+            cfg, store, tasks=tasks, total_items=info["total_items"],
+            skipped=0, elapsed=0.2,
+        )
+        assert report.failed == 0
+    finally:
+        try:
+            store.release()
+        except Exception:
+            pass
+    fused_coco = json.loads(
+        (Path(cfg.dataset.out_dir) / "annotations.json").read_text(encoding="utf-8")
+    )
+    # Phased run of the same inputs/out_dir copy for comparison.
+    phased_cfg = cfg.model_copy(deep=True)
+    phased_cfg.dataset.out_dir = tmp_path / "out_phased"
+    R.run_pipeline(phased_cfg, tasks, resume=False, force=True)
+    phased_coco = json.loads(
+        (Path(phased_cfg.dataset.out_dir) / "annotations.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    def summary(coco):
+        by_name = {im["id"]: im["file_name"] for im in coco["images"]}
+        out = {}
+        for ann in coco["annotations"]:
+            row = (
+                ann["category_id"], ann["score"], tuple(ann["bbox"]),
+                ann.get("depth_median_m"), ann.get("depth_min_m"),
+                ann.get("depth_max_m"), ann.get("depth_valid_ratio"),
+            )
+            out.setdefault(by_name[ann["image_id"]], []).append(row)
+        return {k: sorted(v) for k, v in out.items()}
+
+    assert summary(fused_coco) == summary(phased_coco)
+
+
+def test_v3_select_gpu_devices_respects_explicit_config_and_env(
+    tmp_path, monkeypatch
+):
+    from assistlabel import cli
+
+    cfg, _ = _v3_project(tmp_path, n_images=1)
+    cfg.depth.device = "cuda:3"
+    cfg.detect.device = "cuda:3"
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert cli._select_gpu_devices(1, cfg=cfg, task_list=["depth", "detect"]) == ["3"]
+    cfg.detect.device = "cuda:4"
+    assert cli._select_gpu_devices(2, cfg=cfg, task_list=["depth", "detect"]) == ["3", "4"]
+    # Explicit CUDA_VISIBLE_DEVICES takes precedence and pins the prefix.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "7,6")
+    assert cli._select_gpu_devices(2, cfg=cfg, task_list=["depth", "detect"]) == ["7", "6"]
+    assert cli._select_gpu_devices(1, cfg=cfg, task_list=["depth"]) == ["7"]
+
+
+def test_v3_worker_exits_if_coordinator_already_gone(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("process-parent check is POSIX-specific")
+    cfg, _ = _v3_project(tmp_path, n_images=1)
+    tasks = ["depth", "detect"]
+    info = R.initialize_dynamic_run(cfg, tasks, resume=False, force=True)
+    store = info["store"]
+    try:
+        monkeypatch.setenv("ASSISTLABEL_COORDINATOR_PID", str(os.getpid() + 999999))
+        summary = R.run_dynamic_worker(cfg, tasks, "orphan")
+        assert summary.get("orphan") is True
+        assert store.work_status()["pending"] == 2
+    finally:
+        store.release()
+
+
+def test_v3_work_counters_rebuild_after_upgrade(tmp_path):
+    db = store_path(tmp_path / "out")
+    st = RunStore(db)
+    st.replace_work_items([
+        ("/x/a.png", "depth", 2),
+        ("/x/a.png", "detect", 2),
+        ("/x/b.png", "depth", 1),
+    ])
+    claimed = st.claim_work_items("w", task=None, limit=1)
+    assert claimed
+    # Simulate a v4 database upgrading to v5: counters table empty/no marker.
+    with st._mu:
+        st._conn.execute("DELETE FROM work_counters")
+        st._conn.execute(
+            "DELETE FROM meta WHERE key='work_counters_version'"
+        )
+    st.release()
+    st2 = RunStore(db, lock=False, migrate_legacy=False)
+    try:
+        status = st2.work_status()
+        assert status == {"total": 3, "pending": 1, "claimed": 2, "done": 0}
+        assert st2.work_active_tasks() == ["depth", "detect"]
+    finally:
+        st2.release()
+
+
+def test_v3_cli_gpus_caps_worker_count_and_stall_watchdog(
+    tmp_path, monkeypatch
+):
+    from assistlabel import cli
+    import typer
+
+    cfg, cfg_path = _v3_project(tmp_path, n_images=1)
+    calls = []
+
+    class _Proc:
+        def __init__(self, cmd):
+            self.cmd = cmd
+            self._done = False
+            calls.append(self)
+
+        def poll(self):
+            if not self._done:
+                self._done = True
+                worker_id = self.cmd[self.cmd.index("--worker-id") + 1]
+                R.run_dynamic_worker(cfg, ["depth", "detect"], worker_id)
+                return 0
+            return 0
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd, **kw: _Proc(cmd))
+    cli._run_multi_gpu(
+        cfg_path, cfg, gpus=2, tasks=None, resume=False, limit=None,
+        redo_detect=False, redo_depth=False, force=True, wait_lock=0.0,
+    )
+    assert len(calls) == 1  # only one pending image -> one worker launched
+
+    # Stall watchdog: a worker that never exits and makes no progress is
+    # terminated, its work counted as failed, and the command exits non-zero.
+    cfg2, cfg_path2 = _v3_project(tmp_path / "stall", n_images=1)
+
+    class _HungProc:
+        def __init__(self):
+            self.terminated = False
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return -15
+
+        def kill(self):
+            self.terminated = True
+
+    monkeypatch.setattr(
+        cli.subprocess, "Popen", lambda cmd, **kw: _HungProc()
+    )
+    monkeypatch.setenv("ASSISTLABEL_DYNAMIC_STALL_TIMEOUT", "0.01")
+    with pytest.raises(typer.Exit) as excinfo:
+        cli._run_multi_gpu(
+            cfg_path2, cfg2, gpus=1, tasks=None, resume=False, limit=None,
+            redo_detect=False, redo_depth=False, force=True, wait_lock=0.0,
+        )
+    assert excinfo.value.exit_code == 1

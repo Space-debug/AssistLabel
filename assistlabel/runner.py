@@ -97,10 +97,12 @@ from .io.dataset import (
 )
 from .io.depth_io import (
     decode_png_rgb,
+    dequantize_uint16_to_m,
     imread_unchanged,
     imwrite_safe,
     pseudocolor,
     pseudocolor_u16,
+    quantize_m_to_uint16,
     read_depth_png,
     save_depth_png,
 )
@@ -2274,7 +2276,12 @@ def make_detect_writer(
                     d = np.asarray(depth_m, dtype=np.float32)
                     if d.shape != (h, w):
                         d = cv2.resize(d, (w, h), interpolation=cv2.INTER_LINEAR)
-                    depth_to_use = d
+                    # Match the phased path exactly: depth PNG stores uint16
+                    # millimetres (invalid -> 0, clipped to 65535) and detect
+                    # reads the quantized map back.
+                    depth_to_use = dequantize_uint16_to_m(
+                        quantize_m_to_uint16(d, inplace=False)
+                    )
                 except Exception:  # noqa: BLE001 - corrupt depth must not fail detect
                     depth_to_use = None
             else:
@@ -3698,8 +3705,39 @@ class _ImageCentricPipeline:
                 producer=self._producer,
             )
         self.pending_jobs: dict[str, list[str]] = {}
-        cpu = _cpu_budget(1.0)
-        self.decode_workers = max(1, min(8, max(2, cpu // 4)))
+        self.depth_preprocess = (
+            self.depth_phase.preprocess_fn
+            if self.depth_phase is not None else None
+        )
+        # Explicit prefetch_workers from either phase is honored; otherwise
+        # scale with the CPU budget like the standalone phases (the previous
+        # hard-coded cap of 8 underutilized large hosts for 4K inputs).
+        explicit_workers: list[int] = []
+        for section in (cfg.depth, cfg.detect):
+            if "prefetch_workers" in getattr(section, "model_fields_set", set()):
+                try:
+                    explicit_workers.append(max(1, int(section.prefetch_workers)))
+                except (TypeError, ValueError):
+                    pass
+        if explicit_workers:
+            self.decode_workers = max(explicit_workers)
+        else:
+            cpu = _cpu_budget(1.0)
+            if cpu >= 16:
+                self.decode_workers = max(
+                    4, min(max_auto_workers(cpu), max(4, cpu // 4))
+                )
+            else:
+                self.decode_workers = max(
+                    1,
+                    min(
+                        max(2, cpu),
+                        max(
+                            int(cfg.depth.prefetch_workers),
+                            int(cfg.detect.prefetch_workers),
+                        ),
+                    ),
+                )
         self.decode_pool = ThreadPoolExecutor(
             max_workers=self.decode_workers,
             thread_name_prefix="assistlabel-fused-decode",
@@ -3725,10 +3763,17 @@ class _ImageCentricPipeline:
         raw_batch = max(1, int(depth_batch), int(detect_batch))
         configured = os.environ.get("ASSISTLABEL_DYNAMIC_BATCH", "").strip()
         try:
-            cap = max(1, int(configured)) if configured else 16
+            configured_cap = max(1, int(configured)) if configured else 0
         except ValueError:
-            cap = 16
-        self.claim_batch = max(1, min(raw_batch, cap))
+            configured_cap = 0
+        self._claim_cap = (
+            configured_cap if configured_cap else max(1, min(32, raw_batch))
+        )
+        # Start conservative (16) and adapt after the first decoded batch
+        # using its average pixel count against a ~512MB total RGB budget
+        # (current + one prefetched batch, ~256MB each).
+        self._claim_memory_budget = _DECODE_MEMORY_BUDGET_BYTES // 2
+        self.claim_batch = max(1, min(self._claim_cap, 16))
 
     # -- helpers -----------------------------------------------------------
     def _mark_failed(
@@ -3743,11 +3788,21 @@ class _ImageCentricPipeline:
             {"image": image_key, "task": task, "error": error}
         )
 
-    def _decode_one(self, path: Path) -> tuple[np.ndarray, str]:
-        return _decode_rgb_and_hash(
+    def _decode_one(
+        self, path: Path, need_depth: bool = False
+    ) -> tuple[np.ndarray, str, Any, str | None]:
+        rgb, digest = _decode_rgb_and_hash(
             path, self._decode_override,
             png_backend=getattr(self.cfg, "png_backend", "auto"),
         )
+        depth_payload = None
+        depth_error = None
+        if need_depth and self.depth_preprocess is not None:
+            try:
+                depth_payload = self.depth_preprocess(rgb)
+            except Exception as exc:  # noqa: BLE001 - depth only; detect continues
+                depth_error = str(exc)
+        return rgb, digest, depth_payload, depth_error
 
     def _prepare_detect(self, rgbs: list[np.ndarray]) -> Any:
         try:
@@ -3842,9 +3897,11 @@ class _ImageCentricPipeline:
                 for key, task in rows:
                     if task not in self.tasks:
                         continue
-                    if store.task_status(key, task) in (
-                        STATUS_DONE, STATUS_FAILED
-                    ):
+                    # A previously failed task is still pending in the work
+                    # queue on resume and must be retried (only done tasks
+                    # are skipped, e.g. completed by a crashed worker before
+                    # its claim could be cleared).
+                    if store.task_status(key, task) == STATUS_DONE:
                         store.complete_work_item(key, task, owner=owner)
                         continue
                     jobs.setdefault(key, []).append(task)
@@ -3852,24 +3909,53 @@ class _ImageCentricPipeline:
                     continue
                 keys = list(jobs)
                 futs = [
-                    self.decode_pool.submit(self._decode_one, Path(key))
+                    self.decode_pool.submit(
+                        self._decode_one, Path(key),
+                        self.depth_preprocess is not None
+                        and "depth" in jobs[key],
+                    )
                     for key in keys
                 ]
                 rgb_by_key: dict[str, np.ndarray] = {}
                 digest_by_key: dict[str, str] = {}
+                depth_payloads: dict[str, Any] = {}
+                depth_errors: dict[str, str] = {}
                 errors: dict[str, str] = {}
                 for key, fut in zip(keys, futs):
                     try:
-                        rgb, digest = fut.result()
+                        rgb, digest, depth_payload, depth_error = fut.result()
                     except Exception as exc:  # noqa: BLE001 - corrupt file
                         errors[key] = str(exc)
                     else:
                         rgb_by_key[key] = rgb
                         digest_by_key[key] = digest
+                        if depth_payload is not None:
+                            depth_payloads[key] = depth_payload
+                        if depth_error is not None:
+                            depth_errors[key] = depth_error
                 if stop.is_set():
                     return
+                # Adapt claim batch to average pixel size (bounds the decoded
+                # RGB held by current + prefetched batches).
+                if rgb_by_key:
+                    total_px = sum(
+                        int(rgb.shape[0]) * int(rgb.shape[1])
+                        for rgb in rgb_by_key.values()
+                    )
+                    avg_px = total_px / max(1, len(rgb_by_key))
+                    mem_cap = max(
+                        1, int(self._claim_memory_budget // max(1.0, avg_px * 3.0))
+                    )
+                    self.claim_batch = max(
+                        1, min(self._claim_cap, mem_cap)
+                    )
                 if not self._queue_put(
-                    out_q, (jobs, rgb_by_key, digest_by_key, errors), stop
+                    out_q,
+                    (
+                        jobs, rgb_by_key, digest_by_key, errors,
+                        depth_payloads, depth_errors,
+                    ),
+                    stop,
                 ):
                     return
         except BaseException as exc:  # noqa: BLE001 - surface in consumer
@@ -3882,6 +3968,8 @@ class _ImageCentricPipeline:
         rgb_by_key: dict[str, np.ndarray],
         digest_by_key: dict[str, str],
         errors: dict[str, str],
+        depth_payloads: dict[str, Any],
+        depth_errors: dict[str, str],
         store: RunStore,
         owner: str,
     ) -> None:
@@ -3889,6 +3977,9 @@ class _ImageCentricPipeline:
             for task in jobs.get(key, []):
                 self._mark_failed(store, owner, key, task, error)
                 store.complete_work_item(key, task, owner=owner)
+        for key, error in depth_errors.items():
+            if "depth" in jobs.get(key, []):
+                self._mark_failed(store, owner, key, "depth", error)
         for key in rgb_by_key:
             if key in jobs:
                 self.pending_jobs[key] = list(jobs[key])
@@ -3921,17 +4012,28 @@ class _ImageCentricPipeline:
         depth_maps: dict[str, np.ndarray] = {}
         dp = self.depth_phase
         if depth_keys and dp is not None:
-            prep_fn = dp.preprocess_fn
             payloads: dict[str, Any] = {}
             for key in depth_keys:
+                if key in depth_errors:
+                    continue
                 rgb = rgb_by_key[key]
-                if prep_fn is None:
+                if not dp.preprocess_mode:
                     payloads[key] = rgb
                     continue
-                try:
-                    payloads[key] = prep_fn(rgb)
-                except Exception as exc:  # noqa: BLE001
-                    self._mark_failed(store, owner, key, "depth", str(exc))
+                payload = depth_payloads.get(key)
+                if payload is None:
+                    # Safety fallback when a custom engine path omitted the
+                    # producer payload.
+                    prep_fn = dp.preprocess_fn
+                    if prep_fn is None:
+                        payloads[key] = rgb
+                        continue
+                    try:
+                        payload = prep_fn(rgb)
+                    except Exception as exc:  # noqa: BLE001
+                        self._mark_failed(store, owner, key, "depth", str(exc))
+                        continue
+                payloads[key] = payload
             buckets: dict[tuple[int, int], list[tuple[str, Any]]] = {}
             for key, payload in payloads.items():
                 try:
@@ -4103,9 +4205,13 @@ class _ImageCentricPipeline:
                     and item[0] == "__error__"
                 ):
                     raise item[1]
-                jobs, rgb_by_key, digest_by_key, errors = item
+                (
+                    jobs, rgb_by_key, digest_by_key, errors,
+                    depth_payloads, depth_errors,
+                ) = item
                 self._process_decoded_batch(
-                    jobs, rgb_by_key, digest_by_key, errors, store, owner
+                    jobs, rgb_by_key, digest_by_key, errors,
+                    depth_payloads, depth_errors, store, owner,
                 )
             self._poll_completions(store, owner)
             self._finalize(store, owner)
@@ -4233,6 +4339,21 @@ def run_dynamic_worker(
             "dynamic multi-GPU workers require storage: sqlite "
             "(shared state.sqlite3 work queue)"
         )
+    owner = str(worker_id)
+    coordinator_pid: int | None = None
+    raw_coord = os.environ.get("ASSISTLABEL_COORDINATOR_PID", "").strip()
+    if raw_coord:
+        try:
+            coordinator_pid = int(raw_coord)
+        except ValueError:
+            coordinator_pid = None
+    if coordinator_pid is not None and os.name != "nt":
+        try:
+            if os.getppid() != coordinator_pid:
+                # Parent already gone before we started (orphan prevention).
+                return {"worker": owner, "processed": 0, "failed": 0, "orphan": True}
+        except Exception:  # noqa: BLE001
+            pass
     store = RunStore(
         store_path(cfg.dataset.out_dir), lock=False, migrate_legacy=False
     )
@@ -4245,7 +4366,6 @@ def run_dynamic_worker(
             dev = str(getattr(section, "device", "") or "")
             if dev.lower().startswith("cuda") and ":" in dev:
                 section.device = "cuda"
-    owner = str(worker_id)
     report = RunReport()
     registry = ModelRegistry.load()
     lease = 300.0
@@ -4256,6 +4376,30 @@ def run_dynamic_worker(
     except ValueError:
         lease = 300.0
     stop_hb = threading.Event()
+
+    def coordinator_watch() -> None:
+        while not stop_hb.wait(1.0):
+            gone = False
+            if os.name != "nt":
+                try:
+                    gone = os.getppid() != coordinator_pid
+                except Exception:  # noqa: BLE001
+                    gone = False
+            else:
+                try:
+                    os.kill(int(coordinator_pid), 0)
+                except OSError:
+                    gone = True
+            if gone:
+                try:
+                    print(
+                        f"[assistlabel] coordinator {coordinator_pid} exited; "
+                        f"worker {owner} stopping",
+                        flush=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                os._exit(1)
 
     def heartbeat() -> None:
         interval = max(2.0, lease / 3.0)
@@ -4269,6 +4413,11 @@ def run_dynamic_worker(
         target=heartbeat, daemon=True, name=f"assistlabel-hb-{owner}"
     )
     hb_thread.start()
+    if coordinator_pid is not None:
+        threading.Thread(
+            target=coordinator_watch, daemon=True,
+            name=f"assistlabel-parent-watch-{owner}",
+        ).start()
     try:
         active = set(store.work_active_tasks())
         tasks_needed = [t for t in tasks if t in active]
@@ -4361,6 +4510,8 @@ def initialize_dynamic_run(
     tasks = list(tasks)
     if "detect" in tasks and not cfg.detect.classes:
         raise EngineError("detect task requires non-empty detect.classes in run.yaml")
+    if "detect" in tasks and cfg.detect.seg_format == "rle":
+        _check_rle_dependency()
     if getattr(cfg, "storage", "sqlite") != "sqlite":
         raise EngineError(
             "dynamic multi-GPU scheduling requires storage: sqlite"
@@ -4459,11 +4610,13 @@ def initialize_dynamic_run(
                     f"{free / 1e9:.1f} GB free at {out_dir}. "
                     "Free space or rerun with --force."
                 )
+        pending_images = len({key for key, _task, _w in items})
         store.replace_work_items(items)
         store.save()
         return {
             "store": store,
             "total_items": len(items),
+            "pending_images": pending_images,
             "pending_by_task": pending_by_task,
             "skipped": skipped,
             "redo": redo,
@@ -4488,6 +4641,7 @@ def finalize_dynamic_run(
 ) -> RunReport:
     """Collect results/failures from the shared queue and finalize exports."""
     done = 0
+    done_by_task: dict[str, int] = {}
     failures: list[dict[str, str]] = []
     with store._mu:
         rows = store._conn.execute(
@@ -4499,6 +4653,7 @@ def finalize_dynamic_run(
     for key, task, status, error in rows:
         if status == STATUS_DONE:
             done += 1
+            done_by_task[str(task)] = done_by_task.get(str(task), 0) + 1
         elif status == STATUS_FAILED:
             failures.append(
                 {"image": str(key), "task": str(task), "error": str(error or "failed")}
@@ -4518,6 +4673,15 @@ def finalize_dynamic_run(
     )
     redo = set(redo_tasks or [])
     try:
+        if float(elapsed) > 0:
+            for task_name, count in done_by_task.items():
+                if count > 0:
+                    try:
+                        store.record_phase_stats(
+                            task_name, int(count), float(elapsed)
+                        )
+                    except Exception:  # noqa: BLE001 - stats best effort
+                        pass
         store.clear_work_items()
         store.save()
         if getattr(cfg, "compat_exports", False):

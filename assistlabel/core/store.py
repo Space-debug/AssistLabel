@@ -34,7 +34,7 @@ STATUS_FAILED = "failed"
 STATUS_PENDING = "pending"
 
 STORE_FILENAME = "state.sqlite3"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 from .pipeline import ManifestLockedError
@@ -521,10 +521,20 @@ class RunStore:
                         updated REAL NOT NULL DEFAULT 0,
                         PRIMARY KEY (image_key, task)
                     );
+                    CREATE TABLE IF NOT EXISTS work_counters (
+                        task TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (task, status)
+                    );
                     CREATE INDEX IF NOT EXISTS idx_tasks_task ON tasks(task, status);
                     CREATE INDEX IF NOT EXISTS idx_annotations_image ON annotations(image_key);
-                    CREATE INDEX IF NOT EXISTS idx_work_items_status
-                        ON work_items(status, task, weight DESC);
+                    CREATE INDEX IF NOT EXISTS idx_work_items_pending
+                        ON work_items(status, weight DESC, image_key);
+                    CREATE INDEX IF NOT EXISTS idx_work_items_task
+                        ON work_items(task, status, weight DESC, image_key);
+                    CREATE INDEX IF NOT EXISTS idx_work_items_image_status
+                        ON work_items(image_key, status, task);
                     """
                 )
                 cols = {
@@ -559,6 +569,9 @@ class RunStore:
                 )
             except BaseException:
                 raise
+        # Existing v4 databases may still have work_items rows from a crashed
+        # run; rebuild the materialized counters once on upgrade.
+        self._ensure_work_counters()
         self._backfill_annotation_stats_if_needed()
 
     def _migrate_legacy_if_needed(self) -> None:
@@ -1658,12 +1671,52 @@ class RunStore:
         return count
 
     # -- dynamic multi-worker work queue (v3) -----------------------------
+    @staticmethod
+    def _adjust_counter_tx(
+        conn: sqlite3.Connection, task: str, status: str, delta: int
+    ) -> None:
+        if not delta:
+            return
+        cur = conn.execute(
+            "UPDATE work_counters SET count=count+? WHERE task=? AND status=?",
+            (int(delta), str(task), str(status)),
+        )
+        if cur.rowcount == 0:
+            conn.execute(
+                "INSERT INTO work_counters(task, status, count) "
+                "VALUES(?, ?, ?)",
+                (str(task), str(status), int(delta)),
+            )
+
+    def _ensure_work_counters(self) -> None:
+        if self._meta("work_counters_version") == "1":
+            return
+        with self._mu:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute("DROP INDEX IF EXISTS idx_work_items_status")
+                self._conn.execute("DELETE FROM work_counters")
+                self._conn.execute(
+                    "INSERT INTO work_counters(task, status, count) "
+                    "SELECT task, status, COUNT(*) FROM work_items "
+                    "GROUP BY task, status"
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) "
+                    "VALUES('work_counters_version','1')"
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def replace_work_items(self, items: list[tuple[str, str, int]]) -> int:
         """Atomically replace the dynamic-scheduler work queue.
 
         ``items`` is ``[(image_key, task, weight), ...]``. The coordinator
         calls this once before launching GPU workers; stale claims from a
-        crashed previous run are dropped along with the old queue.
+        crashed previous run are dropped along with the old queue. Materialized
+        ``work_counters`` are rebuilt in the same transaction.
         """
         now = time.time()
         unique: dict[tuple[str, str], int] = {}
@@ -1673,6 +1726,7 @@ class RunStore:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 self._conn.execute("DELETE FROM work_items")
+                self._conn.execute("DELETE FROM work_counters")
                 if unique:
                     self._conn.executemany(
                         "INSERT INTO work_items(image_key, task, weight, "
@@ -1682,11 +1736,44 @@ class RunStore:
                             for (key, task), weight in unique.items()
                         ],
                     )
+                    self._conn.execute(
+                        "INSERT INTO work_counters(task, status, count) "
+                        "SELECT task, 'pending', COUNT(*) FROM work_items "
+                        "GROUP BY task"
+                    )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) "
+                    "VALUES('work_counters_version','1')"
+                )
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
         return len(unique)
+
+    def _requeue_expired_tx(self, now: float) -> int:
+        """Requeue expired claims inside an open write transaction."""
+        rows = self._conn.execute(
+            "SELECT task, COUNT(*) FROM work_items WHERE status='claimed' "
+            "AND lease_until <= ? GROUP BY task",
+            (now,),
+        ).fetchall()
+        if not rows:
+            return 0
+        cur = self._conn.execute(
+            "UPDATE work_items SET status='pending', owner=NULL, "
+            "lease_until=0, updated=? WHERE status='claimed' "
+            "AND lease_until <= ?",
+            (now, now),
+        )
+        for task, count in rows:
+            self._adjust_counter_tx(
+                self._conn, str(task), "claimed", -int(count)
+            )
+            self._adjust_counter_tx(
+                self._conn, str(task), "pending", int(count)
+            )
+        return int(cur.rowcount or 0)
 
     def claim_work_items(
         self,
@@ -1705,6 +1792,10 @@ class RunStore:
         Expired claims from crashed workers are requeued inside the same
         ``BEGIN IMMEDIATE`` transaction, so concurrent workers never double
         claim the same row. Returns ``[(image_key, task), ...]``.
+
+        The image-wise claim streams the ``(status, weight DESC, image_key)``
+        index in order and deduplicates in Python, avoiding an expensive
+        SQL ``GROUP BY + MAX`` temporary B-tree on large queues.
         """
         now = time.time() if now is None else float(now)
         owner = str(owner)
@@ -1713,20 +1804,30 @@ class RunStore:
         with self._mu:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                self._conn.execute(
-                    "UPDATE work_items SET status='pending', owner=NULL, "
-                    "lease_until=0, updated=? WHERE status='claimed' "
-                    "AND lease_until <= ?",
-                    (now, now),
-                )
+                self._requeue_expired_tx(now)
                 if task is None:
-                    image_rows = self._conn.execute(
+                    keys: list[str] = []
+                    seen: set[str] = set()
+                    cur = self._conn.execute(
                         "SELECT image_key FROM work_items "
-                        "WHERE status='pending' GROUP BY image_key "
-                        "ORDER BY MAX(weight) DESC, image_key LIMIT ?",
-                        (limit,),
-                    ).fetchall()
-                    keys = [str(row[0]) for row in image_rows]
+                        "WHERE status='pending' "
+                        "ORDER BY weight DESC, image_key"
+                    )
+                    try:
+                        while len(keys) < limit:
+                            chunk = cur.fetchmany(max(64, limit * 4))
+                            if not chunk:
+                                break
+                            for (image_key,) in chunk:
+                                key_s = str(image_key)
+                                if key_s in seen:
+                                    continue
+                                seen.add(key_s)
+                                keys.append(key_s)
+                                if len(keys) >= limit:
+                                    break
+                    finally:
+                        cur.close()
                     rows: list[tuple[str, str]] = []
                     if keys:
                         placeholders = ",".join("?" for _ in keys)
@@ -1739,16 +1840,26 @@ class RunStore:
                 else:
                     rows = self._conn.execute(
                         "SELECT image_key, task FROM work_items "
-                        "WHERE status='pending' AND task=? "
+                        "WHERE task=? AND status='pending' "
                         "ORDER BY weight DESC, image_key LIMIT ?",
                         (str(task), limit),
                     ).fetchall()
+                claimed_by_task: dict[str, int] = {}
                 for key, row_task in rows:
                     self._conn.execute(
                         "UPDATE work_items SET status='claimed', owner=?, "
                         "claimed_at=?, lease_until=?, attempts=attempts+1, "
                         "updated=? WHERE image_key=? AND task=?",
                         (owner, now, now + lease, now, key, row_task),
+                    )
+                    task_s = str(row_task)
+                    claimed_by_task[task_s] = claimed_by_task.get(task_s, 0) + 1
+                for task_s, count in claimed_by_task.items():
+                    self._adjust_counter_tx(
+                        self._conn, task_s, "pending", -count
+                    )
+                    self._adjust_counter_tx(
+                        self._conn, task_s, "claimed", count
                     )
                 self._conn.execute("COMMIT")
             except BaseException:
@@ -1761,6 +1872,7 @@ class RunStore:
     ) -> bool:
         """Mark a claimed work row done (only the owning worker unless None)."""
         now = time.time()
+        task_s = str(task)
         with self._mu:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1769,20 +1881,24 @@ class RunStore:
                         "UPDATE work_items SET status='done', owner=NULL, "
                         "lease_until=0, updated=? WHERE image_key=? AND task=? "
                         "AND status='claimed'",
-                        (now, str(image_key), str(task)),
+                        (now, str(image_key), task_s),
                     )
                 else:
                     cur = self._conn.execute(
                         "UPDATE work_items SET status='done', owner=NULL, "
                         "lease_until=0, updated=? WHERE image_key=? AND task=? "
                         "AND status='claimed' AND owner=?",
-                        (now, str(image_key), str(task), str(owner)),
+                        (now, str(image_key), task_s, str(owner)),
                     )
+                changed = int(cur.rowcount or 0) > 0
+                if changed:
+                    self._adjust_counter_tx(self._conn, task_s, "claimed", -1)
+                    self._adjust_counter_tx(self._conn, task_s, "done", 1)
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
-        return int(cur.rowcount or 0) > 0
+        return changed
 
     def requeue_owner(self, owner: str, now: float | None = None) -> int:
         """Return all claimed rows of a dead worker to the pending pool."""
@@ -1790,11 +1906,26 @@ class RunStore:
         with self._mu:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                rows = self._conn.execute(
+                    "SELECT task, COUNT(*) FROM work_items "
+                    "WHERE status='claimed' AND owner=? GROUP BY task",
+                    (str(owner),),
+                ).fetchall()
+                if not rows:
+                    self._conn.execute("COMMIT")
+                    return 0
                 cur = self._conn.execute(
                     "UPDATE work_items SET status='pending', owner=NULL, "
                     "lease_until=0, updated=? WHERE status='claimed' AND owner=?",
                     (now, str(owner)),
                 )
+                for task_s, count in rows:
+                    self._adjust_counter_tx(
+                        self._conn, str(task_s), "claimed", -int(count)
+                    )
+                    self._adjust_counter_tx(
+                        self._conn, str(task_s), "pending", int(count)
+                    )
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
@@ -1807,17 +1938,12 @@ class RunStore:
         with self._mu:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                cur = self._conn.execute(
-                    "UPDATE work_items SET status='pending', owner=NULL, "
-                    "lease_until=0, updated=? WHERE status='claimed' "
-                    "AND lease_until <= ?",
-                    (now, now),
-                )
+                changed = self._requeue_expired_tx(now)
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
-        return int(cur.rowcount or 0)
+        return int(changed)
 
     def renew_work_lease(
         self, owner: str, lease_seconds: float = 300.0,
@@ -1841,32 +1967,39 @@ class RunStore:
         return int(cur.rowcount or 0)
 
     def work_status(self, task: str | None = None) -> dict[str, int]:
-        """Counts of work rows by status (optionally for one task)."""
+        """Counts of work rows by status (optionally for one task).
+
+        Reads the materialized counters maintained transactionally by
+        claim/complete/requeue/replace, so progress polling is O(tasks)
+        regardless of queue size.
+        """
         counts = {"total": 0, "pending": 0, "claimed": 0, "done": 0}
         with self._mu:
             if task is None:
                 rows = self._conn.execute(
-                    "SELECT status, COUNT(*) FROM work_items GROUP BY status"
+                    "SELECT status, SUM(count) FROM work_counters "
+                    "GROUP BY status"
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT status, COUNT(*) FROM work_items WHERE task=? "
-                    "GROUP BY status",
+                    "SELECT status, count FROM work_counters WHERE task=?",
                     (str(task),),
                 ).fetchall()
         for status, count in rows:
             status_s = str(status)
-            if status_s in counts:
-                counts[status_s] += int(count)
-                counts["total"] += int(count)
+            value = int(count or 0)
+            if status_s in counts and value > 0:
+                counts[status_s] += value
+                counts["total"] += value
         return counts
 
     def work_active_tasks(self) -> list[str]:
         """Tasks that still have pending or claimed work rows."""
         with self._mu:
             rows = self._conn.execute(
-                "SELECT DISTINCT task FROM work_items "
-                "WHERE status IN ('pending', 'claimed') ORDER BY task"
+                "SELECT DISTINCT task FROM work_counters "
+                "WHERE status IN ('pending', 'claimed') AND count > 0 "
+                "ORDER BY task"
             ).fetchall()
         return [str(row[0]) for row in rows]
 
@@ -1890,6 +2023,7 @@ class RunStore:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = self._conn.execute("DELETE FROM work_items")
+                self._conn.execute("DELETE FROM work_counters")
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
