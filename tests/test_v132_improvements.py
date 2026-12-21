@@ -368,3 +368,79 @@ def test_bench_suite_and_regression_gate(tmp_path):
     assert res.exit_code == 0, res.output
     assert out_json.is_file()
     assert "jpeg_decode_ms" in json.loads(out_json.read_text(encoding="utf-8"))["metrics"]
+
+
+def test_download_resumes_partial_and_verifies_sha256(tmp_path):
+    import hashlib
+
+    payload = bytes((i * 11) % 256 for i in range(64 * 1024))
+    calls: list[str | None] = []
+
+    class _Shared:
+        state = {"truncated": False}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            return
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            calls.append(rng)
+            if rng and rng.startswith("bytes="):
+                start = int(rng[len("bytes="):].split("-", 1)[0])
+                body = payload[start:]
+                self.send_response(206)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header(
+                    "Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}"
+                )
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if not _Shared.state["truncated"]:
+                _Shared.state["truncated"] = True
+                self.wfile.write(payload[: len(payload) // 3])
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            self.wfile.write(payload)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/file"
+        dest = tmp_path / "out.bin"
+        part = tmp_path / "out.bin.part"
+        with pytest.raises(Exception):
+            hub.download_file_parallel(
+                url, dest, connections=1, retries=1, chunk_size=4096,
+            )
+        assert not dest.exists()
+        assert part.is_file() and part.stat().st_size > 0
+        partial_size = part.stat().st_size
+        calls.clear()
+        good_sha = hashlib.sha256(payload).hexdigest()
+        hub.download_file_parallel(
+            url, dest, connections=1, retries=1, chunk_size=4096,
+            expected_sha256=good_sha,
+        )
+        assert dest.read_bytes() == payload
+        assert calls and calls[0] == f"bytes={partial_size}-"
+        assert not part.exists()
+
+        # checksum mismatch is rejected before touching destination
+        bad_dest = tmp_path / "bad.bin"
+        with pytest.raises(hub.HubError, match="sha256 mismatch"):
+            hub.download_file_parallel(
+                url, bad_dest, connections=1, retries=1,
+                expected_sha256="0" * 64,
+            )
+        assert not bad_dest.exists()
+        assert not bad_dest.with_name("bad.bin.part").exists()
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -114,8 +114,9 @@ def test_viz_depth_max_side_resizes_before_pseudocolor(tmp_path):
 def test_cpu_budget_shared_between_parallel_phases(monkeypatch):
     from types import SimpleNamespace
 
-    monkeypatch.setattr("os.cpu_count", lambda: 64)
+    monkeypatch.setattr("assistlabel.runner.available_cpu_count", lambda: 64)
     monkeypatch.delenv("ASSISTLABEL_CPU_SHARDS", raising=False)
+    monkeypatch.delenv("ASSISTLABEL_MAX_WORKERS", raising=False)
     depth_cfg = SimpleNamespace(
         model_fields_set=set(), prefetch=4, prefetch_workers=2, write_workers=4
     )
@@ -129,7 +130,7 @@ def test_cpu_budget_shared_between_parallel_phases(monkeypatch):
     assert _effective_depth_prefetch(depth_cfg, True, cpu_divisor=2.0)[1] == 8
     assert _effective_detect_prefetch(detect_cfg)[1] == 16
     assert _effective_detect_prefetch(detect_cfg, cpu_divisor=2.0)[1] == 8
-    assert _effective_write_workers(depth_cfg) == 16
+    assert _effective_write_workers(depth_cfg) == 32
     # Explicit values always win, and multi-GPU shards still divide the budget.
     explicit = SimpleNamespace(
         model_fields_set={"prefetch_workers", "write_workers"},

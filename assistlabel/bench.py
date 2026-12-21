@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import statistics
 import sys
 import tempfile
 import time
@@ -28,14 +27,20 @@ import numpy as np
 
 
 def _time_ms(fn, repeats: int, warmup: int = 1) -> float:
+    """Best-of-N timing in milliseconds.
+
+    Minimum is much less sensitive to OS scheduling/CPU migration jitter than
+    median for sub-millisecond microbenchmarks; a real regression raises all
+    samples and still trips the gate.
+    """
     for _ in range(warmup):
         fn()
     times = []
-    for _ in range(repeats):
+    for _ in range(max(1, repeats)):
         t0 = time.perf_counter()
         fn()
         times.append((time.perf_counter() - t0) * 1000.0)
-    return round(float(statistics.median(times)), 3)
+    return round(float(min(times)), 3)
 
 
 def _bench_decode_jpeg(tmp: Path, quick: bool, results: dict[str, float]) -> None:

@@ -18,6 +18,7 @@ import os
 import shutil
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -321,6 +322,19 @@ def _parse_content_range(value: str | None) -> int | None:
     return total if total >= 0 else None
 
 
+def _sha256_file(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def download_file_parallel(
     url: str,
     dest: str | Path,
@@ -332,13 +346,19 @@ def download_file_parallel(
     timeout: float = 30.0,
     chunk_size: int = _DOWNLOAD_CHUNK,
     min_range_bytes: int = _RANGE_MIN_BYTES,
+    expected_sha256: str | None = None,
+    resume: bool = True,
 ) -> str:
     """Download ``url`` to ``dest`` atomically, using HTTP Range chunks.
 
     Large files are split across up to ``connections`` concurrent Range
     requests (each resuming from its current offset on retry); servers that
     ignore Range or fail the probe transparently use one streaming request.
-    ``progress(done, total)`` is called with cumulative bytes.
+    A partial ``.part`` file from an interrupted single-stream download is
+    resumed via ``Range: bytes=<offset>-`` (kept across calls when
+    ``resume=True``). ``progress(done, total)`` is called with cumulative
+    bytes; optional ``expected_sha256`` verifies content before the atomic
+    rename. ETag/size changes between range requests abort the download.
     """
     destination = Path(dest)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -347,6 +367,7 @@ def download_file_parallel(
     connections = max(1, int(connections))
     lock = threading.Lock()
     state = {"done": 0, "total": 0}
+    preserve_partial = False
 
     def report(inc: int = 0, total: int | None = None, reset: bool = False) -> None:
         with lock:
@@ -365,10 +386,26 @@ def download_file_parallel(
 
     def validate_and_commit(expected_size: int = 0) -> str:
         if expected_size and tmp.exists() and tmp.stat().st_size != expected_size:
+            actual = tmp.stat().st_size
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
             raise HubError(
                 f"downloaded size mismatch for {destination.name}: "
-                f"{tmp.stat().st_size} != {expected_size}"
+                f"{actual} != {expected_size}"
             )
+        if expected_sha256 and tmp.exists():
+            actual_hash = _sha256_file(tmp)
+            if actual_hash.lower() != expected_sha256.strip().lower():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise HubError(
+                    f"downloaded sha256 mismatch for {destination.name}: "
+                    f"{actual_hash} != {expected_sha256}"
+                )
         os.replace(tmp, destination)
         if not _file_looks_complete(destination):
             try:
@@ -381,7 +418,7 @@ def download_file_parallel(
     # Probe Range support with a 1-byte request when concurrency is possible.
     total = 0
     range_ok = False
-    probe_done = False
+    probe_etag: str | None = None
     if connections > 1:
         try:
             with _open_url(url, headers, "bytes=0-0", timeout) as resp:
@@ -391,11 +428,11 @@ def download_file_parallel(
                 if parsed is not None:
                     total = parsed
                     range_ok = True
+                    probe_etag = resp.headers.get("ETag")
                     try:
                         resp.read(1)
                     except Exception:  # noqa: BLE001
                         pass
-                    probe_done = True
                 elif status == 206:
                     length = resp.headers.get("Content-Length")
                     try:
@@ -405,7 +442,7 @@ def download_file_parallel(
                     if parsed_len > 0:
                         total = parsed_len
                         range_ok = True
-                        probe_done = True
+                        probe_etag = resp.headers.get("ETag")
                         try:
                             resp.read(1)
                         except Exception:  # noqa: BLE001
@@ -415,6 +452,8 @@ def download_file_parallel(
 
     try:
         if range_ok and total >= max(1, int(min_range_bytes)):
+            if tmp.exists():
+                tmp.unlink()
             parts = min(
                 connections,
                 max(1, (total + max(1, int(chunk_size)) - 1) // max(1, int(chunk_size))),
@@ -437,8 +476,23 @@ def download_file_parallel(
                             url, headers, f"bytes={pos}-{end - 1}", timeout
                         ) as resp:
                             status = getattr(resp, "status", None) or resp.getcode()
-                            if status == 200 and not resp.headers.get("Content-Range"):
-                                raise IOError("server ignored Range on chunk request")
+                            cr = resp.headers.get("Content-Range")
+                            if status == 200 and not cr:
+                                raise IOError(
+                                    "server ignored Range on chunk request"
+                                )
+                            cr_total = _parse_content_range(cr)
+                            if cr_total is not None and cr_total != total:
+                                raise IOError(
+                                    f"remote size changed during download "
+                                    f"({total} -> {cr_total})"
+                                )
+                            if probe_etag:
+                                etag = resp.headers.get("ETag")
+                                if etag and etag != probe_etag:
+                                    raise IOError(
+                                        "remote ETag changed during download"
+                                    )
                             with open(tmp, "r+b") as f:
                                 f.seek(pos)
                                 while pos < end:
@@ -473,39 +527,99 @@ def download_file_parallel(
                 raise
             return validate_and_commit(total)
 
-        # Single streaming request (with retries).
+        # Single streaming request with resume + retries.
+        if tmp.exists() and (not resume or tmp.stat().st_size == 0):
+            tmp.unlink()
+        partial = tmp.stat().st_size if tmp.exists() else 0
+        if partial:
+            report(reset=True)
+            report(partial)
+        pos = partial
         last: BaseException | None = None
         for attempt in range(max(1, int(retries))):
             try:
-                if tmp.exists():
-                    tmp.unlink()
-                report(reset=True, total=0)
-                with _open_url(url, headers, None, timeout) as resp:
+                range_header = f"bytes={pos}-" if pos > 0 else None
+                with _open_url(url, headers, range_header, timeout) as resp:
+                    status = getattr(resp, "status", None) or resp.getcode()
+                    cr = resp.headers.get("Content-Range")
+                    cr_total = _parse_content_range(cr)
                     length = resp.headers.get("Content-Length")
                     try:
                         declared = int(length or 0)
                     except ValueError:
                         declared = 0
-                    with open(tmp, "wb") as f:
+                    if probe_etag:
+                        etag = resp.headers.get("ETag")
+                        if etag and etag != probe_etag:
+                            raise IOError("remote ETag changed during download")
+                    if pos > 0 and status == 206:
+                        mode = "ab"
+                        total_expected = cr_total or (pos + declared)
+                        report(reset=True, total=total_expected)
+                        report(pos)
+                    else:
+                        # Fresh response (200) or server ignored Range: restart.
+                        pos = 0
+                        mode = "wb"
+                        total_expected = (
+                            declared if declared > 0
+                            else (cr_total or 0)
+                        )
+                        report(reset=True, total=total_expected)
+                    with open(tmp, mode) as f:
                         while True:
                             data = resp.read(int(chunk_size))
                             if not data:
                                 break
                             f.write(data)
-                            report(len(data), total=declared or None)
-                expected = declared if declared > 0 else 0
-                return validate_and_commit(expected)
-            except Exception as exc:  # noqa: BLE001
+                            n = len(data)
+                            pos += n
+                            report(n)
+                    actual_size = tmp.stat().st_size
+                    if total_expected > 0:
+                        if actual_size < total_expected:
+                            raise IOError(
+                                f"short read: got {actual_size} of "
+                                f"{total_expected} bytes"
+                            )
+                        if actual_size > total_expected:
+                            raise IOError(
+                                f"downloaded more bytes than expected "
+                                f"({actual_size} > {total_expected})"
+                            )
+                return validate_and_commit(total_expected)
+            except HubError:
+                raise
+            except urllib.error.HTTPError as exc:
                 last = exc
+                if exc.code == 416 and pos > 0:
+                    # Range start beyond remote size: local partial is stale.
+                    pos = 0
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
                 if attempt + 1 < max(1, int(retries)):
                     time.sleep(min(2.0, 0.2 * (2 ** attempt)))
+                continue
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                try:
+                    preserve_partial = (
+                        resume and tmp.exists() and tmp.stat().st_size > 0
+                    )
+                except OSError:
+                    preserve_partial = False
+                if attempt + 1 < max(1, int(retries)):
+                    time.sleep(min(2.0, 0.2 * (2 ** attempt)))
+                continue
         assert last is not None
         raise last
     finally:
-        # Successful commits moved tmp onto destination; remove partial files
-        # from failed attempts/retries so they cannot be mistaken for fresh
-        # downloads or waste disk space.
-        if tmp.exists():
+        # Successful commits moved tmp onto destination. Keep a non-empty
+        # partial file on interrupted single-stream downloads so the next call
+        # can continue from it; remove all other leftovers.
+        if tmp.exists() and not preserve_partial:
             try:
                 tmp.unlink()
             except OSError:
@@ -733,6 +847,77 @@ def cached_model_dir(
         if cached:
             return cached
     return None
+
+
+def _cached_repo_dirs(kind: str, repo_id: str) -> list[Path]:
+    """Candidate local repo cache directories for one source."""
+    if not repo_id:
+        return []
+    dirs: list[Path] = []
+    if kind == SOURCE_MODELSCOPE:
+        folder = repo_id.replace("/", "--")
+        owner, _sep, name = repo_id.partition("/")
+        bases: list[Path] = []
+        env = os.environ.get("MODELSCOPE_CACHE")
+        if env:
+            base = Path(env)
+            bases.extend([base, base / "models"])
+        home = Path.home() / ".cache" / "modelscope"
+        bases.extend([home, home / "models"])
+        seen: set[Path] = set()
+        for base in bases:
+            if base in seen:
+                continue
+            seen.add(base)
+            candidates = [base / folder, base / "models" / folder]
+            if owner and name:
+                candidates.extend([
+                    base / "hub" / owner / name,
+                    base / owner / name,
+                ])
+            for c in candidates:
+                if c.is_dir() and c not in dirs:
+                    dirs.append(c)
+        return dirs
+    folder = "models--" + repo_id.replace("/", "--")
+    bases = []
+    env_cache = os.environ.get("HF_HUB_CACHE") or os.environ.get(
+        "HUGGINGFACE_HUB_CACHE"
+    )
+    if env_cache:
+        bases.append(Path(env_cache))
+    if os.environ.get("HF_HOME"):
+        bases.append(Path(os.environ["HF_HOME"]) / "hub")
+    bases.append(Path.home() / ".cache" / "huggingface" / "hub")
+    for base in bases:
+        c = base / folder
+        if c.is_dir() and c not in dirs:
+            dirs.append(c)
+    return dirs
+
+
+def prune_cached_snapshots(
+    kind: str, repo_id: str, keep: int = 2, *, dry_run: bool = True
+) -> list[str]:
+    """Remove old snapshot directories for one repo, keeping newest ``keep``.
+
+    Only directories under ``<repo>/snapshots`` are removed (active/current
+    snapshot stays). ``dry_run`` is the default; pass ``dry_run=False`` (CLI
+    ``--delete``) to actually delete. Returns paths selected for removal.
+    """
+    keep = max(1, int(keep))
+    removed: list[str] = []
+    for repo_dir in _cached_repo_dirs(kind, repo_id):
+        snaps_root = repo_dir / "snapshots"
+        if not snaps_root.is_dir():
+            continue
+        snaps = [p for p in snaps_root.iterdir() if p.is_dir()]
+        snaps.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in snaps[keep:]:
+            removed.append(str(old))
+            if not dry_run:
+                shutil.rmtree(old, ignore_errors=True)
+    return removed
 
 
 def resolve_model_dir(

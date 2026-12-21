@@ -211,7 +211,9 @@ def test_effective_write_workers_and_preload_vram(tmp_path):
         "dataset": {"image_dir": "raw", "out_dir": "out"},
     }), encoding="utf-8")
     cfg2 = load_run_config(auto_path)
-    assert _effective_write_workers(cfg2.depth) == max(2, min(16, (os.cpu_count() or 4) // 2))
+    from assistlabel.core.resources import available_cpu_count, max_auto_workers
+    cpu = available_cpu_count() // max(1, int(os.environ.get("ASSISTLABEL_CPU_SHARDS", "1")))
+    assert _effective_write_workers(cfg2.depth) == max(2, min(max_auto_workers(cpu), cpu // 2))
     # detect defaults to 2 writer threads even on many-core hosts (less GIL contention)
     assert _effective_write_workers(cfg2.detect, detect=True) == 2
 
@@ -864,10 +866,12 @@ def test_effective_depth_prefetch_auto_tuning(tmp_path):
         "depth": {},
     }), encoding="utf-8")
     cfg = load_run_config(auto_path)
-    cpu = max(1, (os.cpu_count() or 4) // 1)
+    from assistlabel.core.resources import available_cpu_count, max_auto_workers
+    cpu = max(1, available_cpu_count() // max(1, int(os.environ.get("ASSISTLABEL_CPU_SHARDS", "1"))))
     if cpu >= 16:
-        workers = min(16, max(4, cpu // 4))
-        prefetch = max(4, min(16, max(8, workers)))
+        cap = max_auto_workers(cpu)
+        workers = min(cap, max(4, cpu // 4))
+        prefetch = max(4, min(cap, max(8, workers)))
         expected = (prefetch, workers)
     else:
         expected = (4, 2)
@@ -1432,7 +1436,9 @@ def test_validate_single_coco_pass_and_auto_workers(tmp_path, monkeypatch):
     assert len(calls) == 1
     assert stats == qa.collect_stats(out, coco=coco)
     assert review == qa.sample_review_list(out, n=2, seed=3, coco=coco)
-    expected = max(2, min(16, (os.cpu_count() or 4) // 2))
+    from assistlabel.core.resources import available_cpu_count, max_auto_workers
+    cpu = available_cpu_count()
+    expected = max(2, min(max_auto_workers(cpu), cpu // 2))
     assert cli._auto_workers(0) == expected
     assert cli._auto_workers(3) == 3
 
@@ -1570,12 +1576,14 @@ def test_cpu_shards_divides_auto_worker_budget(tmp_path, monkeypatch):
         "depth": {"model": "mock-depth"},
     })
     monkeypatch.setenv("ASSISTLABEL_CPU_SHARDS", "4")
-    cpu = (os.cpu_count() or 4) // 4
-    assert _effective_write_workers(cfg.depth) == max(2, min(16, cpu // 2))
+    from assistlabel.core.resources import available_cpu_count, max_auto_workers
+    cpu = (available_cpu_count() or 4) // 4
+    assert _effective_write_workers(cfg.depth) == max(2, min(max_auto_workers(cpu), cpu // 2))
     prefetch, workers = _effective_depth_prefetch(cfg.depth, True)
     if cpu >= 16:
-        expected_workers = min(16, max(4, cpu // 4))
-        expected_prefetch = max(4, min(16, max(8, expected_workers)))
+        cap = max_auto_workers(cpu)
+        expected_workers = min(cap, max(4, cpu // 4))
+        expected_prefetch = max(4, min(cap, max(8, expected_workers)))
         assert (prefetch, workers) == (expected_prefetch, expected_workers)
     else:
         assert (prefetch, workers) == (4, 2)

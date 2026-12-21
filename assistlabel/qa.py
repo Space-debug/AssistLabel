@@ -15,6 +15,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .core.resources import available_cpu_count
+
 from .io.annotations import iter_coco
 from .io.dataset import out_paths
 from .io.depth_io import imread_unchanged
@@ -208,7 +210,7 @@ def _sample_depth_valid_ratios(out_dir: Path, limit: int = 200) -> list[float]:
 
     if len(files) >= 4:
         # PNG decode releases the GIL; parallelize the sampled reads.
-        workers = min(8, len(files), max(1, os.cpu_count() or 1))
+        workers = min(8, len(files), available_cpu_count())
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 results = list(ex.map(one, files))

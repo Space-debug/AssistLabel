@@ -20,6 +20,7 @@ from rich.table import Table
 
 from . import __version__
 from .core.pipeline import ManifestLockedError
+from .core.resources import available_cpu_count, max_auto_workers
 from .core.registry import ModelRegistry
 from .io.dataset import out_paths, scan_images
 
@@ -66,12 +67,12 @@ depth:
   half: true                   # bf16 weights (CUDA); DA3 keeps fp32 weights, bf16 autocast
   # batch_size: 4              # GPU batch; omitted = auto (>=70GB:32, >=40GB:16, >=20GB:8, else 4/2)
   # process_res: 504           # DA3 processing resolution (longest edge)
-  # prefetch: 4                # buffered items ahead of GPU; omitted = auto (8-16 on >=16 cores)
-  # prefetch_workers: 2        # parallel decode+preprocess threads; omitted = auto (up to 16 by CPU/RAM)
-  # write_workers: 4           # PNG write threads; omitted = auto min(16, max(2, cpu//2))
+  # prefetch: 4                # buffered items ahead of GPU; omitted = auto (8-32 on >=16 cores)
+  # prefetch_workers: 2        # parallel decode+preprocess threads; omitted = auto (cap 16, 32 on >=64 cores; ASSISTLABEL_MAX_WORKERS)
+  # write_workers: 4           # PNG write threads; omitted = auto min(cap, max(2, cpu//2)) (cap 32 on >=64 cores)
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
   # png_strategy: auto         # auto/default/filtered/rle/huffman/fixed (auto adapts to depth smoothness)
-  # compile: false              # torch.compile (None = ASSISTLABEL_COMPILE env; cached under ~/.cache/assistlabel)
+  # compile: false              # torch.compile: false/true/auto (auto: >=5000 pending images; None = env; cached)
   # compile_mode: default      # torch.compile mode (ASSISTLABEL_COMPILE_MODE env; e.g. reduce-overhead)
 
 detect:
@@ -89,10 +90,10 @@ detect:
   # polygon_simplify: 0.002    # recommended 0.002 for large datasets (default 0 = exact)
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false     # optional cv2 SAM3 preprocessing (~7x faster on 4K; verify IoU first)
-  # compile: false              # torch.compile vision+model (None = ASSISTLABEL_COMPILE env; cached)
+  # compile: false              # torch.compile vision+model: false/true/auto (auto: >=1000 pending; None = env)
   # compile_mode: default      # torch.compile mode (ASSISTLABEL_COMPILE_MODE env; e.g. reduce-overhead)
   prefetch: 2                  # decoded images kept ready ahead of the GPU
-  # prefetch_workers: 2        # parallel decode threads; omitted = auto (up to 16 by CPU/RAM)
+  # prefetch_workers: 2        # parallel decode threads; omitted = auto (cap 16, 32 on >=64 cores; ASSISTLABEL_MAX_WORKERS)
   # write_workers: 2           # COCO fragment/RLE write threads (default 2; higher contends with inference)
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
     car: "car"
@@ -589,6 +590,54 @@ def merge_shards_cmd(
         )
 
 
+@models_app.command("prune")
+def models_prune(
+    key: str = typer.Argument(None, help="Model key to prune (default: all registered models)."),
+    keep: int = typer.Option(2, "--keep", min=1, help="Keep newest N snapshots per repo."),
+    delete: bool = typer.Option(
+        False, "--delete", help="Actually delete old snapshots (default: dry run).",
+    ),
+):
+    """List/delete old cached model snapshots beyond the newest N."""
+    from . import hub
+    from .core.registry import ModelRegistry
+
+    registry = ModelRegistry.load()
+    specs = [registry.get(key)] if key else [
+        s for s in registry.all() if not s.provider.startswith("mock")
+    ]
+    rows: list[tuple[str, str, str]] = []
+    for spec in specs:
+        hf_id = spec.hf_id
+        ms_id = spec.ms_id or hf_id
+        if not hf_id:
+            continue
+        for src, repo in (
+            (hub.SOURCE_MODELSCOPE, ms_id), (hub.SOURCE_HF, hf_id),
+        ):
+            for path in hub.prune_cached_snapshots(
+                src, repo, keep=keep, dry_run=not delete
+            ):
+                rows.append((spec.key, src, path))
+    if not rows:
+        console.print(f"No cached snapshots beyond keep={keep} to prune.")
+        return
+    table = Table(title=(
+        "Cached snapshots selected for removal"
+        if delete else "Cached snapshots that would be removed (dry run)"
+    ))
+    table.add_column("model")
+    table.add_column("source")
+    table.add_column("snapshot")
+    for key_name, src, path in rows:
+        table.add_row(key_name, src, path)
+    console.print(table)
+    if not delete:
+        console.print("[yellow]Dry run: rerun with --delete to remove these snapshots.[/]")
+    else:
+        console.print(f"Removed [cyan]{len(rows)}[/] old snapshot(s).")
+
+
 @app.command(help="Run reproducible performance benchmarks and regression gate")
 def bench(
     quick: bool = typer.Option(False, "--quick", help="Use smaller inputs for a faster run."),
@@ -833,11 +882,11 @@ def status(
 
 
 def _auto_workers(workers: int) -> int:
-    """Explicit worker count wins; 0 = auto from CPU cores (same cap as depth PNG writes)."""
+    """Explicit worker count wins; 0 = auto from available CPUs."""
     if workers > 0:
         return int(workers)
-    cpu = os.cpu_count() or 4
-    return max(2, min(16, cpu // 2))
+    cpu = available_cpu_count()
+    return max(2, min(max_auto_workers(cpu), cpu // 2))
 
 
 def _fmt_eta(seconds: float) -> str:

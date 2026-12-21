@@ -143,7 +143,7 @@ def test_effective_decode_workers_scale_and_respect_memory_cap(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("ASSISTLABEL_CPU_SHARDS", "1")
-    monkeypatch.setattr(runner_mod.os, "cpu_count", lambda: 128)
+    monkeypatch.setattr(runner_mod, "available_cpu_count", lambda: 128)
 
     cfg = RunConfig.model_validate({
         "dataset": {"image_dir": str(tmp_path / "raw"),
@@ -152,10 +152,10 @@ def test_effective_decode_workers_scale_and_respect_memory_cap(
         "depth": {"model": "mock-depth"},
         "detect": {"classes": {"car": "car"}},
     })
-    # 1080p-sized images: CPU cap wins (16 workers)
+    # 1080p-sized images: high-core cap (32 workers on 128 CPUs) wins
     monkeypatch.setattr(runner_mod, "image_dimensions", lambda p: (1080, 1920))
-    assert _effective_depth_prefetch(cfg.depth, True, [tmp_path / "x.png"]) == (16, 16)
-    assert _effective_detect_prefetch(cfg.detect, [tmp_path / "x.png"]) == (2, 16)
+    assert _effective_depth_prefetch(cfg.depth, True, [tmp_path / "x.png"]) == (32, 32)
+    assert _effective_detect_prefetch(cfg.detect, [tmp_path / "x.png"]) == (2, 32)
 
     # 8K images (~100MB RGB): 512MB budget caps worker count
     monkeypatch.setattr(runner_mod, "image_dimensions", lambda p: (4320, 7680))

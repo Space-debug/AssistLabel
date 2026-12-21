@@ -51,6 +51,8 @@ from .core.config import RunConfig
 from .core.engine import BaseEngine, Detection, EngineError, crop_detection_masks
 from .core.geometry import mask_to_coco_segmentation_with_bbox
 from .core.pipeline import STATUS_DONE, STATUS_FAILED, Manifest, RunReport, run_image_tasks
+from .core.resources import available_cpu_count, max_auto_workers
+
 from .core.registry import ModelRegistry
 from .engines.mock import MockDepthEngine, MockDetectEngine
 from .fusion.box_depth import annotate_detections_with_depth
@@ -124,7 +126,7 @@ def _cpu_shards() -> int:
 
 
 def _cpu_budget(cpu_divisor: float = 1.0) -> int:
-    raw = (os.cpu_count() or 4) / max(1.0, float(cpu_divisor))
+    raw = available_cpu_count() / max(1.0, float(cpu_divisor))
     return max(1, int(raw // max(1, _cpu_shards())))
 
 
@@ -145,7 +147,7 @@ def _effective_write_workers(
     if detect:
         return max(1, int(depth_or_detect_cfg.write_workers))
     cpu = _cpu_budget(cpu_divisor)
-    return max(2, min(16, cpu // 2))
+    return max(2, min(max_auto_workers(cpu), cpu // 2))
 
 
 def _effective_depth_batch_size(
@@ -254,14 +256,15 @@ def _effective_depth_prefetch(
     fields = getattr(depth_cfg, "model_fields_set", set())
     cpu = _cpu_budget(cpu_divisor)
     if cpu >= 16:
+        worker_cap = max_auto_workers(cpu)
         if "prefetch_workers" not in fields:
-            desired = min(16, max(4, cpu // 4))
+            desired = min(worker_cap, max(4, cpu // 4))
             cap = _decode_worker_memory_cap(images, prefetch, transient_only=True)
             if cap is not None:
                 desired = min(desired, cap)
             workers = desired
         if "prefetch" not in fields:
-            prefetch = max(prefetch, min(16, max(8, workers)))
+            prefetch = max(prefetch, min(worker_cap, max(8, workers)))
     return prefetch, workers
 
 
@@ -280,7 +283,7 @@ def _effective_detect_prefetch(
     fields = getattr(detect_cfg, "model_fields_set", set())
     if "prefetch_workers" not in fields:
         cpu = _cpu_budget(cpu_divisor)
-        desired = min(16, max(2, cpu // 4))
+        desired = min(max_auto_workers(cpu), max(2, cpu // 4))
         cap = _decode_worker_memory_cap(images, prefetch, transient_only=False)
         if cap is not None:
             desired = min(desired, cap)
@@ -459,9 +462,43 @@ def _engine_kind(provider: str) -> str:
     return "detect" if provider in ("sam3", "mock_detect") else "depth"
 
 
+_COMPILE_AUTO_MIN_DEFAULT = {"depth": 5000, "detect": 1000}
+
+
+def compile_auto_min_images(kind: str) -> int:
+    """Image-count threshold used to resolve ``compile: auto``."""
+    raw = os.environ.get(
+        f"ASSISTLABEL_COMPILE_AUTO_MIN_{kind.upper()}", ""
+    ).strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return _COMPILE_AUTO_MIN_DEFAULT.get(kind, 1000)
+
+
+def resolve_compile_param(
+    value: Any, kind: str, pending_images: int | None = None
+) -> Any:
+    """Resolve config ``compile: auto`` using the pending image count.
+
+    Explicit bool/None values pass through unchanged (None still means
+    ``ASSISTLABEL_COMPILE`` env default). Auto uses the ~30% throughput gain
+    from real A100 measurements and conservative break-even thresholds.
+    """
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        return bool(
+            pending_images is not None
+            and int(pending_images) >= compile_auto_min_images(kind)
+        )
+    return value
+
+
 def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device: str,
                  half: bool, source: str, extra_params: dict | None = None,
-                 announce: bool = True) -> BaseEngine:
+                 announce: bool = True,
+                 pending_images: int | None = None) -> BaseEngine:
     """engine.load with a one-line status; reuses an already-loaded identical
     checkpoint (e.g. consecutive configs in ``run-batch``).
 
@@ -472,7 +509,12 @@ def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device
     spec = registry.get(model_key)
     params = _engine_params(spec)
     if extra_params:
-        params.update({k: v for k, v in extra_params.items() if v is not None})
+        extra = dict(extra_params)
+        if "compile" in extra:
+            extra["compile"] = resolve_compile_param(
+                extra.get("compile"), _engine_kind(spec.provider), pending_images
+            )
+        params.update({k: v for k, v in extra.items() if v is not None})
     engine = build_engine(spec.provider, spec.hf_id, params)
     # Reset per-run parameters on cached engines (run-batch switches configs):
     # auto-tuned values written by a previous config must not leak into this one.
@@ -3781,6 +3823,16 @@ def run_pipeline(
                     + " to refresh them consistently."
                 )
                 raise RuntimeError(msg)
+        pending_by_task = {
+            t: [im for im in images if not (resume and manifest.is_done(str(im), t))]
+            for t in tasks
+        }
+        detect_pending = bool(pending_by_task.get("detect"))
+        preload_ok = (
+            "depth" in tasks and detect_pending
+            and tasks.index("depth") < tasks.index("detect")
+        )
+
         def _preload_detect_engine() -> None:
             try:
                 preload_state["engine"] = _load_engine(
@@ -3794,22 +3846,10 @@ def run_pipeline(
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
                     announce=False,
+                    pending_images=len(pending_by_task.get("detect", [])),
                 )
             except Exception as exc:  # noqa: BLE001 - normal detect task retries/reports
                 preload_state["error"] = exc
-
-        detect_pending = (
-            "detect" in tasks
-            and any(not (resume and manifest.is_done(str(im), "detect")) for im in images)
-        )
-        preload_ok = (
-            "depth" in tasks and detect_pending
-            and tasks.index("depth") < tasks.index("detect")
-        )
-        pending_by_task = {
-            t: [im for im in images if not (resume and manifest.is_done(str(im), t))]
-            for t in tasks
-        }
         parallel_bridge = (
             len(tasks) == 2 and set(tasks) == {"depth", "detect"}
             and not cfg.detect.fuse_depth
@@ -3835,6 +3875,7 @@ def run_pipeline(
                     "compile": cfg.depth.compile,
                     "compile_mode": cfg.depth.compile_mode,
                 },
+                pending_images=len(pending_by_task["depth"]),
             )
             try:
                 detect_engine = _load_engine(
@@ -3847,6 +3888,7 @@ def run_pipeline(
                         "compile_mode": cfg.detect.compile_mode,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
+                    pending_images=len(pending_by_task["detect"]),
                 )
             except BaseException:
                 if unload_engines:
@@ -4023,6 +4065,7 @@ def run_pipeline(
                         "compile": cfg.depth.compile,
                         "compile_mode": cfg.depth.compile_mode,
                     },
+                    pending_images=len(pending),
                 )
                 # High-VRAM cards can hold both models: overlap detect model
                 # loading with the depth phase instead of paying ~2s serially.
@@ -4055,6 +4098,7 @@ def run_pipeline(
                         "compile_mode": cfg.detect.compile_mode,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
+                    pending_images=len(pending),
                 )
             else:
                 raise EngineError(f"Unknown task: {task}")

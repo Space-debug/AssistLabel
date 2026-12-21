@@ -130,7 +130,10 @@ def configure_compile_cache() -> str | None:
 def compile_setting(params: dict | None, env_default: bool) -> bool:
     """Explicit engine ``compile`` param wins over the env-var default."""
     if isinstance(params, dict) and params.get("compile") is not None:
-        return bool(params["compile"])
+        value = params["compile"]
+        if isinstance(value, str) and value.strip().lower() == "auto":
+            return bool(env_default)
+        return bool(value)
     return bool(env_default)
 
 

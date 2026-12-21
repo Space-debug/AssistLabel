@@ -43,8 +43,10 @@ assistlabel models download da3-metric-L   # DA3 米制深度 ~1.3GB（默认深
 缓存位置：`%USERPROFILE%\.cache\modelscope`（可用 `MODELSCOPE_CACHE` 改）。
 文件下载优先走内置直连 Range 下载器：大文件（默认 ≥8MB）最多 4 路并发分块下载并
 支持每块重试（`ASSISTLABEL_DOWNLOAD_CONNECTIONS=1..16` 可调，`0` 关闭直连回退官方
-SDK）；`models download` 显示文件名与已下载字节/MB/百分比进度；任意网络/鉴权/镜像
-异常自动回退官方 SDK 下载。缓存查找优先匹配请求的 revision 快照，缺少部分文件的
+SDK）；中断的单流下载保留 `.part` 并在下次调用用 `Range: bytes=<offset>-` 续传；
+分块下载校验 Content-Range 总大小与 ETag 一致性，支持可选 `expected_sha256` 校验；
+`models download` 显示文件名与已下载字节/MB/百分比进度；任意网络/鉴权/镜像异常自动
+回退官方 SDK 下载。缓存查找优先匹配请求的 revision 快照，缺少部分文件的
 新快照会从同一仓库其他缓存快照硬链接/复制复用完整文件，避免重复下载。
 
 | 命令 | 说明 |
@@ -53,6 +55,7 @@ SDK）；`models download` 显示文件名与已下载字节/MB/百分比进度�
 | `assistlabel models info KEY` | 查看单个模型规格 |
 | `assistlabel models download KEY` | 预下载权重（字节进度、单文件多连接 Range 下载） |
 | `assistlabel models check` | 环境体检（含已注册权重缓存状态、默认模型离线可用性与缓存路径） |
+| `assistlabel models prune [--keep N] [--delete]` | 预览/删除旧缓存快照（默认 dry-run，每仓库保留最新 N 个） |
 
 已收录模型：
 
@@ -119,12 +122,12 @@ depth:
   half: true                     # bf16 权重（CUDA；DA3 权重仍为 fp32，计算已是 bf16）
   # batch_size: 4                # GPU 批量；省略时按显存自动（≥70GB→32，≥40GB→16，≥20GB→8，≥8GB→4，否则 2）
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
-  # prefetch: 4                  # 预取队列深度；省略时高核数自动用 8-16
-  # prefetch_workers: 2          # 并行解码/预处理线程；省略时按 CPU/内存自动（最多 16）
-  # write_workers: 4             # PNG 写盘线程（省略时按 CPU 核数自动：min(16, max(2, cpu//2))）
+  # prefetch: 4                  # 预取队列深度；省略时高核数自动用 8-32
+  # prefetch_workers: 2          # 并行解码/预处理线程；省略时按 CPU/内存自动（cap 16；≥64 核 32；可用 ASSISTLABEL_MAX_WORKERS 覆盖）
+  # write_workers: 4             # PNG 写盘线程（省略时自动 min(cap, max(2, cpu//2))；≥64 核 cap 32）
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
   # png_strategy: auto           # auto/default/filtered/rle/huffman/fixed（auto 按深度图平滑度自适应）
-  # compile: false               # torch.compile（None=读 ASSISTLABEL_COMPILE 环境变量；缓存持久化）
+  # compile: false               # false/true/auto（auto: 待处理 ≥5000 图时启用；None=ASSISTLABEL_COMPILE 环境变量；缓存持久化）
   # compile_mode: default      # torch.compile 模式（ASSISTLABEL_COMPILE_MODE；如 reduce-overhead）
 
 detect:
@@ -142,10 +145,10 @@ detect:
   # polygon_simplify: 0.002      # 大标注量/大目标场景推荐 0.002，可显著减小 JSON/fragment 体积（默认 0 保持精确）
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false       # 可选 cv2 快速预处理（4K 约 7x 提速；启用前先核对检测 IoU）
-  # compile: false               # torch.compile vision+model（None=环境变量；缓存持久化）
+  # compile: false               # false/true/auto（auto: 待处理 ≥1000 图时启用；None=环境变量；缓存持久化）
   # compile_mode: default      # torch.compile 模式（ASSISTLABEL_COMPILE_MODE；如 reduce-overhead）
   prefetch: 2                    # 解码预取队列深度
-  # prefetch_workers: 2          # 并行解码线程数；省略时按 CPU/内存自动（最多 16）
+  # prefetch_workers: 2          # 并行解码线程数；省略时按 CPU/内存自动（cap 16；≥64 核 32；ASSISTLABEL_MAX_WORKERS 覆盖）
   # write_workers: 2             # COCO 片段编码/RLE 线程（默认 2；线程过多会与推理争用 CPU）
   classes:                       # 类别名 -> SAM3 提示词（按此顺序分配 category_id）
     car: "car"                   # 字符串写法：用全局 conf_thres
@@ -314,7 +317,8 @@ assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N] [--worker
 从已有标注产物生成/刷新三个可视化目录（不重新推理，可重复执行）：
 `depth_viz/`（深度伪彩）、`detect_viz/`（检测叠加）、`semantic_viz/`（语义彩色）。
 适合在 `run` 之后按需生成，也可随时重刷；`--workers N` 可用多线程并行渲染，
-省略或传 `0` 时按 CPU 核数自动（`min(16, max(2, cpu//2))`）；`--skip-empty`
+省略或传 `0` 时按可用 CPU 自动（`min(cap, max(2, cpu//2))`，cap 默认 16、≥64 核 32，
+可用 `ASSISTLABEL_MAX_WORKERS` 覆盖）；`--skip-empty`
 在 semantic/detect 渲染中跳过零标注图像；`--max-side N` 把预览图等比缩小到最长边 ≤N
 （只影响 viz 预览，不改变 COCO/深度真值；polygon 标注在 semantic/detect 中直接按目标
 分辨率缩放坐标并渲染，不再先生成全分辨率大图再缩小）。
@@ -356,6 +360,7 @@ assistlabel models info KEY                             # 单个模型完整规�
 assistlabel models download KEY [--source auto]         # 预下载权重
 assistlabel models verify [KEY] [--hash]                # 校验本地缓存完整性（可算 SHA-256）
 assistlabel models check                                # 环境体检
+assistlabel models prune [KEY] [--keep 2] [--delete]    # 清理旧缓存快照（默认 dry-run）
 ```
 
 ### 3.9 bench — 性能回归基准
@@ -391,9 +396,15 @@ assistlabel help models download  # 多级子命令
 | `batch_size` | 4 | 显存允许尽量调大（8~32）；OOM 则减半。配置省略时按显存自动：≥70GB→32、≥40GB→16、≥20GB→8、≥8GB→4、否则 2 |
 | `half` | true | bf16 权重（SAM3 生效；DA3 权重固定 fp32、计算走 bf16 autocast） |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
-| `prefetch_workers` | 2 | 并行解码/预处理线程；省略时按 CPU/内存自动（≥16 核最多 16，4K PNG 解码可达 ~200ms/张） |
-| `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；低核数 CPU 可降为 2；配置省略时按 `min(16, max(2, cpu//2))` 自动，多线程时 OpenCV 内部线程自动降为 1 |
+| `prefetch_workers` | 2 | 并行解码/预处理线程；省略时按 CPU/内存自动（cap 16，≥64 核 32，`ASSISTLABEL_MAX_WORKERS` 覆盖，4K PNG 解码可达 ~200ms/张） |
+| `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；低核数 CPU 可降为 2；省略时按 `min(cap, max(2, cpu//2))` 自动（≥64 核 cap 32），多线程时 OpenCV 内部线程自动降为 1 |
 | `png_compression` | 1 | 0 最快但文件大 6-7 倍；1 平衡（推荐）；9 很慢 |
+
+自动 worker 数基于 `available_cpu_count()`：Linux 下优先 `os.sched_getaffinity(0)`，
+再取 cgroup v2/v1 CPU quota 较小值，避免容器/taskset 下按宿主机核数过度开线程；
+`ASSISTLABEL_MAX_WORKERS` 可覆盖自动上限（2~128）。本机 128 核实测 1080p 解码
+16→24/32 worker 吞吐 1205→1372 img/s（+14%），PNG 写盘 16→32 worker 303→552 img/s
+（+82%），64 worker 反而回落；因此 ≥64 核默认上限设为 32。
 
 其他已在引擎内启用的优化：DA3 预处理改用 cv2/torch 直接实现（跳过 PIL/ToTensor
 往返，实测快约 3-5 倍）、预分配 fp32 batch 并原地归一化（减少 3 份全量临时数组）、
@@ -503,7 +514,9 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > 编码逐字节一致。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
 > 计算 mask）；如需进一步启用内核融合，可在 run.yaml 设 `depth.compile: true` /
-> `detect.compile: true`（或 `ASSISTLABEL_COMPILE=1` 全局开关）使用
+> `detect.compile: true` / `compile: auto`（`auto` 在待处理图像数达到阈值时自动启用，
+> 默认 detect 1000、depth 5000，可用 `ASSISTLABEL_COMPILE_AUTO_MIN_DETECT` /
+> `ASSISTLABEL_COMPILE_AUTO_MIN_DEPTH` 调整；或 `ASSISTLABEL_COMPILE=1` 全局开关）使用
 > `torch.compile`，可用 `compile_mode` / `ASSISTLABEL_COMPILE_MODE` 指定
 > `default` / `reduce-overhead` / `max-autotune` 等模式（建议优先 `default`），
 > 编译缓存默认持久化到 `~/.cache/assistlabel/torchinductor`（可用
@@ -541,7 +554,15 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > - viz 预览（128 图真实 SAM3 标注，单线程）：`--max-side 640` 12.46→3.26s（3.8×），
 >   `--max-side 1280` 12.87→7.18s（1.8×）。
 > - 并行 CPU 半预算（模拟 32 核：old workers 8/16 vs new 4/8）：64 图 depth+detect
->   19.6s vs 19.7s（无明显回退）；128 核机上自动 worker 受 16 上限影响本来不变。
+>   19.6s vs 19.7s（无明显回退）；≥64 核自动上限提升到 32（见性能调优节高核 worker 实测）。
+> - 高核 worker 扩展（128 核，1080p 实图）：JPEG 解码 16→24/32 worker 1205→1372 img/s
+>   （+14%，64 worker 回落 1131）；深度 PNG 写盘 16→32 worker 303→552 img/s（+82%，
+>   64 worker 回落 431）；因此默认自动上限设为 32 并支持 `ASSISTLABEL_MAX_WORKERS` 覆盖。
+> - CPU 资源识别：`available_cpu_count()` 以 `sched_getaffinity` 与 cgroup v2/v1 quota
+>   取较小值，容器/taskset 下不再按宿主机总核数起线程。
+> - `verify --deep`（128 图真实标注、19MB COCO/journal）：摘要从 canonical JSON
+>   （sort_keys）改为排序键后的 pickle protocol 5 + SHA-256 前 16 字节，全流程
+>   1.81s→1.10s（约 -39%，JSON 解析成为主耗时）。
 > - `manifest.save()`（50k 记录）：序列化移出锁后并发 `mark()` 最大阻塞 186ms→约 50ms，
 >   顺序保存因浅拷贝 228ms→284ms（每阶段一次，换写线程不卡顿）。
 > - depth-only JPEG 降分辨率解码评估：1080p JPEG full 6.28ms → half 3.91ms
@@ -589,7 +610,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 305 passed, 8 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 312 passed, 8 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

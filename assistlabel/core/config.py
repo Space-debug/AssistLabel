@@ -36,6 +36,22 @@ UniqueKeyLoader.add_constructor(
 )
 
 
+def _normalize_compile_option(value):
+    """Accept bool, None or 'auto' (auto resolves from pending image count)."""
+    if isinstance(value, str):
+        raw = value.strip().lower()
+        if raw == "auto":
+            return "auto"
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        if raw == "":
+            return None
+        raise ValueError("compile must be true/false/auto or null")
+    return value
+
+
 def load_yaml_unique(stream, source_desc: str):
     """``yaml.safe_load`` with duplicate-key rejection for ``source_desc``."""
 
@@ -89,17 +105,24 @@ class DepthCfg(BaseModel):
         if s not in valid:
             raise ValueError(f"depth.png_strategy must be one of: {', '.join(valid)}")
         return s
-    compile: bool | None = Field(
+    compile: bool | Literal["auto"] | None = Field(
         default=None,
-        description="torch.compile the DA3 forward (None = ASSISTLABEL_COMPILE env, "
-        "default off; first shape compiles ~30-60s, cache persists under "
-        "~/.cache/assistlabel/torchinductor)",
+        description="torch.compile the DA3 inner network (None = ASSISTLABEL_COMPILE "
+        "env, default off; 'auto' enables when pending images >= "
+        "ASSISTLABEL_COMPILE_AUTO_MIN_DEPTH (default 5000); first shape compiles "
+        "~10-85s, cache persists under ~/.cache/assistlabel/torchinductor)",
     )
     compile_mode: str | None = Field(
         default=None,
         description="torch.compile mode (None = ASSISTLABEL_COMPILE_MODE env or "
         "'default'; e.g. 'reduce-overhead' / 'max-autotune')",
     )
+
+
+    @field_validator("compile", mode="before")
+    @classmethod
+    def _check_depth_compile(cls, v):
+        return _normalize_compile_option(v)
 
 
 class DetectClassSpec(BaseModel):
@@ -173,11 +196,13 @@ class DetectCfg(BaseModel):
         "on 4K images) instead of the transformers processor. Check detection "
         "IoU on your data before enabling.",
     )
-    compile: bool | None = Field(
+    compile: bool | Literal["auto"] | None = Field(
         default=None,
         description="torch.compile the SAM3 vision encoder and model "
-        "(None = ASSISTLABEL_COMPILE env, default off; first shape compiles "
-        "~30-60s, cache persists under ~/.cache/assistlabel/torchinductor)",
+        "(None = ASSISTLABEL_COMPILE env, default off; 'auto' enables when "
+        "pending images >= ASSISTLABEL_COMPILE_AUTO_MIN_DETECT (default 1000); "
+        "first shape compiles ~10-85s, cache persists under "
+        "~/.cache/assistlabel/torchinductor)",
     )
     compile_mode: str | None = Field(
         default=None,
@@ -197,6 +222,11 @@ class DetectCfg(BaseModel):
             "值为 {prompt, conf_thres} 时对该类单独设阈值"
         ),
     )
+
+    @field_validator("compile", mode="before")
+    @classmethod
+    def _check_detect_compile(cls, v):
+        return _normalize_compile_option(v)
 
     @field_validator("seg_format")
     @classmethod
