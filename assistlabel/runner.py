@@ -658,8 +658,13 @@ class _DepthPhase:
             self._collect(done_futs)
 
     def run(self) -> int:
-        batch: list[tuple[Path, np.ndarray, str | None]] = []
-        batch_key: tuple | None = None
+        # exact processed-resolution bucketing: DA3 center-crops mixed-size
+        # batches to the smallest member, which would corrupt depth geometry.
+        # Keep separate buckets so interleaved orientations/aspect ratios still
+        # fill batches instead of degenerating to batch_size=1; cap the total
+        # buffered decoded images to bound memory.
+        pending: dict[tuple, list[tuple[Path, np.ndarray, str | None]]] = {}
+        pending_count = 0
         try:
             while True:
                 item = self.q.get()
@@ -673,18 +678,27 @@ class _DepthPhase:
                         "depth", path, str(err),
                     )
                     continue
-                # exact processed-resolution bucketing: DA3 center-crops
-                # mixed-size batches to the smallest member, which would
-                # corrupt depth geometry
                 key = self.engine.batch_key(img)
-                if batch and (
-                    len(batch) >= self.runtime_batch or key != batch_key
-                ):
-                    self._flush(batch)
-                    batch = []
-                batch.append((path, img, digest))
-                batch_key = key
-            self._flush(batch)
+                bucket = pending.setdefault(key, [])
+                bucket.append((path, img, digest))
+                pending_count += 1
+                if len(bucket) >= self.runtime_batch:
+                    flushed = pending.pop(key)
+                    pending_count -= len(flushed)
+                    self._flush(flushed)
+                    continue
+                max_buffered = max(2, self.runtime_batch * 2)
+                if pending_count > max_buffered:
+                    # flush the fullest bucket to maximize useful batching
+                    flush_key = max(pending, key=lambda k: len(pending[k]))
+                    flushed = pending.pop(flush_key)
+                    pending_count -= len(flushed)
+                    self._flush(flushed)
+            while pending:
+                flush_key = max(pending, key=lambda k: len(pending[k]))
+                flushed = pending.pop(flush_key)
+                pending_count -= len(flushed)
+                self._flush(flushed)
             self._drain()
         finally:
             # always drain in-flight writes on Ctrl+C / engine errors so their
@@ -834,13 +848,23 @@ def build_viz(
                     return False, None
                 canvas = np.zeros((h, w), dtype=np.uint8)
                 for ann in anns:
-                    mask = _seg_to_mask(ann["segmentation"], h, w)
-                    if mask is None:
-                        continue
                     cid = ann.get("category_id", 0)
                     ensure_cid(cid)
-                    if 0 <= cid < len(palette_state[0]):
-                        canvas[mask] = cid
+                    if not (0 <= cid < len(palette_state[0])):
+                        continue
+                    seg = ann.get("segmentation")
+                    if isinstance(seg, list) and seg:
+                        # Rasterize polygons straight into the class canvas:
+                        # avoids a full-resolution mask allocation per object.
+                        for poly in seg:
+                            pts = np.asarray(poly, dtype=np.int32).reshape(-1, 2)
+                            if pts.size:
+                                cv2.fillPoly(canvas, [pts], int(cid))
+                        continue
+                    mask = _seg_to_mask(seg, h, w)
+                    if mask is None or mask.shape != (h, w):
+                        continue
+                    canvas[mask] = cid
                 palette = palette_state[0]
                 color = palette[np.clip(canvas, 0, len(palette) - 1)]
                 src = resolve_image_path(image_dir, im.get("file_name", ""))
@@ -1612,7 +1636,8 @@ class _DetectPhase:
                         old, self.fragments, drop_names=self.stale_fragment_names
                     )
                     coco_save(old, self.coco_path)
-                    fragment_store_rewrite(self.journal_path, self.fragments)
+                    if getattr(self.fragments, "needs_rewrite", True):
+                        fragment_store_rewrite(self.journal_path, self.fragments)
                     return
         # fresh run / redo / recovered from corrupt file / journal already
         # covers every image in the old aggregate: stream straight from journal
@@ -1620,7 +1645,8 @@ class _DetectPhase:
         coco_write_from_fragments(
             self.coco_path, self.fragments, self.coco["categories"]
         )
-        fragment_store_rewrite(self.journal_path, self.fragments)
+        if getattr(self.fragments, "needs_rewrite", True):
+            fragment_store_rewrite(self.journal_path, self.fragments)
 
     def _process_batch(
         self,
@@ -1853,7 +1879,8 @@ def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> No
         coco_write_from_fragments(
             coco_path, fragments, _detect_categories(cfg)
         )
-    fragment_store_rewrite(journal_path, fragments)
+    if getattr(fragments, "needs_rewrite", True):
+        fragment_store_rewrite(journal_path, fragments)
 
 
 def ontology_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:

@@ -177,20 +177,23 @@ def resolve_model_dir(hf_id: str, ms_id: str = "", source: str = SOURCE_AUTO) ->
     ``source="modelscope"`` failures raise instead of falling back.
     """
     ms_id = ms_id or hf_id
+    order = _order(source)
+    # Check every local cache before touching the network: an HF-cached model
+    # should be usable offline even when the ModelScope mirror is reachable.
+    for src in order:
+        cached = _find_cached_files(
+            src, ms_id if src == SOURCE_MODELSCOPE else hf_id, ["config.json"]
+        )
+        if cached:
+            return cached
     errors: list[str] = []
-    for src in _order(source):
+    for src in order:
         try:
             if src == SOURCE_MODELSCOPE:
-                cached = _find_cached_files(src, ms_id, ["config.json"])
-                if cached:
-                    return cached
                 if not has_modelscope():
                     raise HubError("package 'modelscope' not installed (pip install modelscope)")
                 return _ms_snapshot(ms_id)
             # HuggingFace
-            cached = _find_cached_files(src, hf_id, ["config.json"])
-            if cached:
-                return cached
             if has_huggingface_hub():
                 return _hf_snapshot(hf_id)
             return hf_id  # no huggingface_hub: transformers will try itself
@@ -219,15 +222,20 @@ def resolve_model_dir_files(
     if not filenames:
         raise HubError("resolve_model_dir_files needs at least one filename")
     ms_id = ms_id or hf_id
+    order = _order(source)
+    # Fast path: check every source's local cache before any network access
+    # (avoids per-file ModelScope API/SSL checks that cost ~10s per load, and
+    # allows an HF-cached snapshot to work offline when MS is reachable).
+    for src in order:
+        cached = _find_cached_files(
+            src, ms_id if src == SOURCE_MODELSCOPE else hf_id, filenames
+        )
+        if cached:
+            return cached
     first: str | None = None
     errors: list[str] = []
-    for src in _order(source):
+    for src in order:
         try:
-            # Fast path: all required files already in the local cache (avoids
-            # per-file ModelScope API/SSL checks that cost ~10s per load).
-            cached = _find_cached_files(src, ms_id if src == SOURCE_MODELSCOPE else hf_id, filenames)
-            if cached:
-                return cached
             if src == SOURCE_MODELSCOPE:
                 if not has_modelscope():
                     raise HubError("package 'modelscope' not installed (pip install modelscope)")

@@ -229,10 +229,15 @@ class LazyFragmentStore:
         path: str | Path,
         entries: dict[str, tuple[int, int, int, int, str | None, str | None]],
         stale_names: set[str],
+        needs_rewrite: bool = False,
     ):
         self.path = Path(path)
         self._entries = entries
         self.stale_names = stale_names
+        # True when the on-disk journal has duplicate/corrupt/stale lines or
+        # an image was overwritten; otherwise the journal is already compact
+        # and the end-of-phase rewrite can be skipped.
+        self.needs_rewrite = needs_rewrite
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -285,6 +290,8 @@ class LazyFragmentStore:
     def record_written(
         self, name: str, offset: int, length: int, fragment: dict
     ) -> None:
+        if name in self._entries:
+            self.needs_rewrite = True
         image = fragment.get("image") or {}
         self._entries[name] = (
             int(offset),
@@ -385,8 +392,9 @@ def fragment_store_lazy(
     p = Path(path)
     entries: dict[str, tuple[int, int, int, int, str | None, str | None]] = {}
     stale_names: set[str] = set()
+    needs_rewrite = False
     if not p.exists():
-        return LazyFragmentStore(p, entries, stale_names)
+        return LazyFragmentStore(p, entries, stale_names, needs_rewrite)
     with open(p, "rb") as f:
         while True:
             offset = f.tell()
@@ -399,13 +407,18 @@ def fragment_store_lazy(
             try:
                 frag = json.loads(line.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
+                needs_rewrite = True
                 continue
             if not isinstance(frag, dict):
+                needs_rewrite = True
                 continue
             image = frag.get("image") or {}
             name = image.get("file_name")
             if not name:
+                needs_rewrite = True
                 continue
+            if name in entries:
+                needs_rewrite = True
             if drop_stale:
                 same_ont = frag.get("ontology_hash") == ontology_hash
                 stored_order = frag.get("ontology_order_hash")
@@ -417,6 +430,7 @@ def fragment_store_lazy(
                 if not (same_ont and same_order):
                     entries.pop(name, None)
                     stale_names.add(name)
+                    needs_rewrite = True
                     continue
                 stale_names.discard(name)
             entries[name] = (
@@ -427,7 +441,7 @@ def fragment_store_lazy(
                 frag.get("ontology_hash"),
                 frag.get("ontology_order_hash"),
             )
-    return LazyFragmentStore(p, entries, stale_names)
+    return LazyFragmentStore(p, entries, stale_names, needs_rewrite)
 
 
 def fragment_store_rewrite(path: str | Path, fragments: dict[str, dict]) -> None:

@@ -331,9 +331,10 @@ assistlabel help models download  # 多级子命令
 往返，实测快约 3-5 倍）、预分配 fp32 batch 并原地归一化（减少 3 份全量临时数组）、
 绕过 `_add_processed_images` 无用反归一化拷贝、
 深度哨兵中位数改用均匀子采样、`quantize_m_to_uint16` 原地运算；
-cuDNN benchmark、TF32、按处理分辨率精确分桶批处理、批量推理 OOM 自动降级
-（OOM 时清理 CUDA 缓存后降批）。权重已缓存时直接从本地 ModelScope/HF
-缓存目录解析，跳过每次 ~10s 的网络校验。
+cuDNN benchmark、TF32、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
+也按 bucket 暂存凑满 batch，缓冲上限 `2*batch_size`）、批量推理 OOM 自动降级
+（OOM 时清理 CUDA 缓存后降批）。权重解析先检查所有下载源的本地缓存再联网，
+跳过每次 ~10s 的网络校验。
 
 解码阶段由 `prefetch_workers` 个线程并行按序解码；同一份文件字节同时用于
 内容哈希，后续写盘/ingest 不再重复读源文件。
@@ -354,8 +355,10 @@ mask 批量 D2H 按 64MB 字节预算分块，并复制为独立数组（避免�
 bbox 用行列投影（替代 `np.nonzero`）、RLE 直接编码 bool Fortran 数组、面积从
 RLE 计算，单图写盘 CPU 开销约降 8 倍。write 线程按批合并 journal append+fsync，
 journal 通过惰性偏移索引（`LazyFragmentStore`）流式生成/合并 COCO，
-detect 阶段不再把所有 fragment 常驻内存。`detect.conf_thres` 调高可进一步减少
-候选与写盘量。
+detect 阶段不再把所有 fragment 常驻内存；仅在存在重复/过期/损坏行时才压缩重写
+journal（全新运行唯一行时跳过末尾重写）。`detect.conf_thres` 调高可进一步减少
+候选与写盘量。`viz` 的 semantic 渲染对 polygon 直接栅格化到类别画布，不再为每个
+对象分配整图 mask；QA manifest 错误汇总也改为流式只保留失败记录。
 
 > 注：`detect.half: true`（bf16 权重）可省约 1.7GB 显存，速度与 fp32 权重接近，
 > 但会带来轻微分数差异（约 0.01~0.03），需要严格复现时保持 `false`。
@@ -415,7 +418,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 196 passed, 4 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 200 passed, 4 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

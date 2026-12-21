@@ -315,3 +315,137 @@ def test_auto_detect_batching_keeps_decode_batch_bounded(tmp_path):
     _auto_detect_batching(cfg, e, 22)
     assert e.params["decode_batch"] == 16
     assert e.params["prompt_batch"] == 22
+
+
+def test_depth_phase_buckets_nonconsecutive_shapes(tmp_path):
+    import io
+
+    from rich.console import Console
+    from rich.progress import Progress
+
+    from assistlabel.core.pipeline import Manifest, RunReport
+    from assistlabel.engines.mock import MockDepthEngine
+    from assistlabel.io.dataset import out_paths, scan_images
+    from assistlabel.runner import _run_depth_phase
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    sizes = [(30, 40), (40, 30)] * 4
+    for i, (h, w) in enumerate(sizes):
+        cv2.imwrite(str(raw / f"img{i}.png"), np.zeros((h, w, 3), np.uint8))
+    cfg_path = tmp_path / "run.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "tasks": ["depth"],
+        "depth": {
+            "model": "mock-depth", "device": "cpu",
+            "batch_size": 2, "prefetch": 6, "write_workers": 1,
+            "prefetch_workers": 1,
+        },
+    }, sort_keys=False), encoding="utf-8")
+    cfg = load_run_config(cfg_path)
+
+    class _RecordingDepth(MockDepthEngine):
+        def __init__(self):
+            super().__init__()
+            self.batches = []
+
+        def infer_batch(self, images, **params):
+            self.batches.append([im.shape[:2] for im in images])
+            return super().infer_batch(images, **params)
+
+    images = scan_images(raw)
+    engine = _RecordingDepth()
+    manifest = Manifest(out_paths(cfg.dataset.out_dir, images[0])["manifest"])
+    report = RunReport(total=len(images))
+    progress = Progress(console=Console(file=io.StringIO()))
+    with progress:
+        pid = progress.add_task("depth", total=len(images))
+        failed = _run_depth_phase(cfg, engine, images, manifest, report, progress, pid)
+    assert failed == 0 and report.processed == 8
+    # Interleaved portrait/landscape images are bucketed: every batch has 2
+    # images of one shape instead of 8 single-image batches.
+    assert len(engine.batches) == 4
+    for batch in engine.batches:
+        assert len(batch) == 2 and batch[0] == batch[1]
+
+
+def test_lazy_store_tracks_compaction_need(tmp_path):
+    journal = tmp_path / "annotations.jsonl"
+    frag = {
+        "image": {"file_name": "a.png", "width": 8, "height": 6},
+        "annotations": [], "ontology_hash": "h",
+    }
+    fragment_store_append(journal, frag)
+    store = fragment_store_lazy(journal)
+    assert store.needs_rewrite is False
+    # overwriting an existing image creates a duplicate line needing compaction
+    store.record_written("a.png", 0, 1, frag)
+    assert store.needs_rewrite is True
+    store2 = fragment_store_lazy(journal)
+    store2.record_written("b.png", 0, 1, {
+        "image": {"file_name": "b.png", "width": 8, "height": 6},
+        "annotations": [],
+    })
+    assert store2.needs_rewrite is False
+    # duplicate line already on disk is detected during indexing
+    fragment_store_append(journal, frag)
+    assert fragment_store_lazy(journal).needs_rewrite is True
+
+
+def test_semantic_viz_fills_polygons_without_mask_buffer(tmp_path):
+    from assistlabel.io.dataset import out_paths
+    from assistlabel.runner import build_viz
+    from assistlabel.viz.overlay import palette_color
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    cv2.imwrite(str(raw / "a.png"), np.zeros((10, 10, 3), np.uint8))
+    out = tmp_path / "out"
+    out.mkdir()
+    coco = {
+        "categories": [{"id": 1, "name": "car", "supercategory": ""}],
+        "images": [{"id": 1, "file_name": "a.png", "width": 10, "height": 10}],
+        "annotations": [{
+            "id": 1, "image_id": 1, "category_id": 1,
+            "segmentation": [[2, 2, 7, 2, 7, 7, 2, 7]],
+            "bbox": [2, 2, 5, 5], "area": 25, "iscrowd": 0, "score": 0.9,
+        }],
+    }
+    import json
+    (out / "annotations.json").write_text(json.dumps(coco), encoding="utf-8")
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(raw), "out_dir": str(out)},
+    })
+    counts = build_viz(cfg, ["semantic"], workers=1)
+    assert counts == {"depth": 0, "detect": 0, "semantic": 1}
+    jpg = cv2.imread(str(out / "semantic_viz" / "a.jpg"))
+    # interior pixel is the class palette color (BGR, JPEG-lossy), outside black
+    assert int(np.max(np.abs(
+        jpg[4, 4].astype(int) - np.array(palette_color(1), dtype=int)
+    ))) <= 30
+    assert int(jpg[0, 0].max()) <= 5
+
+
+def test_hub_prefers_any_local_cache_before_network(tmp_path, monkeypatch):
+    from assistlabel import hub
+
+    ms = tmp_path / "ms"
+    hf = tmp_path / "hf"
+    ms.mkdir()
+    hf.mkdir()
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(ms))
+    monkeypatch.setenv("HF_HUB_CACHE", str(hf))
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(hf))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_home"))
+    snapshot = hf / "models--orbit--x" / "snapshots" / "rev1"
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text("{}", encoding="utf-8")
+    (snapshot / "model.safetensors").write_bytes(b"x")
+    monkeypatch.setattr(hub, "has_modelscope", lambda: True)
+    monkeypatch.setattr(hub, "_ms_snapshot", lambda rid: (_ for _ in ()).throw(AssertionError("network")))
+    monkeypatch.setattr(hub, "_ms_file", lambda rid, fn: (_ for _ in ()).throw(AssertionError("network")))
+    assert hub.resolve_model_dir("orbit/x", "", hub.SOURCE_AUTO) == str(snapshot)
+    assert hub.resolve_model_dir_files(
+        "orbit/x", "", ["config.json", "model.safetensors"], hub.SOURCE_AUTO
+    ) == str(snapshot)

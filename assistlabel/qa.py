@@ -25,12 +25,16 @@ def _coco_path(out_dir: Path) -> Path:
 
 
 def _manifest_errors(out_dir: Path) -> list[str]:
-    """Collect failed task records from manifest.jsonl for the QA report."""
+    """Collect failed task records from manifest.jsonl for the QA report.
+
+    Streamed line by line, retaining only images whose latest record has a
+    failure (tens/hundreds instead of every manifest record).
+    """
     manifest_path = out_dir / "manifest.jsonl"
     if not manifest_path.exists():
         return []
     errors: list[str] = []
-    latest: dict[str, dict] = {}
+    latest_failed: dict[str, tuple[object, list[tuple[str, str]]]] = {}
     try:
         with open(manifest_path, "r", encoding="utf-8") as f:
             for line in f:
@@ -41,15 +45,23 @@ def _manifest_errors(out_dir: Path) -> list[str]:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(rec, dict) and "image" in rec:
-                    latest[rec["image"]] = rec
+                if not (isinstance(rec, dict) and "image" in rec):
+                    continue
+                key = str(rec["image"])
+                failures = []
+                for task, entry in rec.get("tasks", {}).items():
+                    if isinstance(entry, dict) and entry.get("status") == "failed":
+                        failures.append((task, entry.get("error") or "failed"))
+                if failures:
+                    latest_failed[key] = (rec.get("image"), failures)
+                else:
+                    latest_failed.pop(key, None)
     except OSError:
         return errors
-    for rec in latest.values():
-        image = Path(str(rec.get("image", "?"))).name
-        for task, entry in rec.get("tasks", {}).items():
-            if isinstance(entry, dict) and entry.get("status") == "failed":
-                errors.append(f"{image} [{task}]: {entry.get('error') or 'failed'}")
+    for image_raw, failures in latest_failed.values():
+        image = Path(str(image_raw if image_raw is not None else "?")).name
+        for task, error in failures:
+            errors.append(f"{image} [{task}]: {error}")
     if len(errors) > 200:
         extra = len(errors) - 200
         errors = errors[:200] + [f"... and {extra} more failures (see manifest.jsonl)"]
