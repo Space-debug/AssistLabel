@@ -708,6 +708,10 @@ def export(
         0.0, "--simplify",
         help="Polygon simplification epsilon ratio for yolo-seg (0=off, e.g. 0.002).",
     ),
+    workers: int = typer.Option(
+        0, "--workers",
+        help="Parallel worker threads for exporting (0 = auto from CPU cores).",
+    ),
 ):
     """从 detect 的 COCO 标注导出 ultralytics 训练布局。
 
@@ -726,6 +730,10 @@ def export(
     if simplify < 0 or simplify > 0.5:
         err_console.print(f"--simplify must be between 0 and 0.5, got {simplify}")
         raise typer.Exit(code=2)
+    if workers < 0:
+        err_console.print(f"--workers must be >= 0 (0 = auto), got {workers}")
+        raise typer.Exit(code=2)
+    n_workers = _auto_workers(workers)
 
     coco_json = Path(cfg.dataset.out_dir) / "annotations.json"
     if not coco_json.exists():
@@ -745,7 +753,8 @@ def export(
 
         out_dir = root_out / "labelme"
         stats = export_labelme(
-            coco_json, out_dir, image_dir=cfg.dataset.image_dir
+            coco_json, out_dir, image_dir=cfg.dataset.image_dir,
+            workers=n_workers,
         )
         console.print(
             f"LabelMe -> [cyan]{out_dir}[/]: images={stats['images']} "
@@ -756,6 +765,7 @@ def export(
     stats = export_ultralytics(
         coco_json, out_dir, image_dir=cfg.dataset.image_dir, split=split,
         seed=seed, segmentation=(fmt == "yolo-seg"), simplify=simplify,
+        workers=n_workers,
     )
     console.print(
         f"{fmt.upper()} -> [cyan]{out_dir}[/]: train={stats['train']} val={stats['val']} "

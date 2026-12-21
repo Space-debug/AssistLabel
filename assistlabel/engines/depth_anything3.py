@@ -18,6 +18,7 @@ resolved ModelScope-first like every other engine.
 from __future__ import annotations
 
 import os
+import types
 
 import numpy as np
 
@@ -160,6 +161,8 @@ class DepthAnything3Engine(BaseEngine):
         self._forward = None
         self._torch = None
         self._inline_ready = False
+        # reusable pinned host buffer for fast depth D2H transfers
+        self._pinned_depth_buf = None
 
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         try:
@@ -347,6 +350,36 @@ class DepthAnything3Engine(BaseEngine):
             outs.append(out)
         return outs
 
+    def _depth_to_cpu_arrays(self, depth_t) -> list[np.ndarray]:
+        """Copy a (N, H, W) GPU depth tensor to independent numpy arrays.
+
+        Uses a reusable pinned buffer (~20GB/s) instead of pageable ``.cpu()``
+        (~2GB/s); each output copies out so the buffer can be reused.
+        """
+        torch = self._torch
+        if self.device == "cuda" and torch is not None:
+            try:
+                arr = depth_t.float() if depth_t.dtype != torch.float32 else depth_t
+                shape = tuple(int(v) for v in arr.shape)
+                buf = self._pinned_depth_buf
+                if buf is None or tuple(buf.shape) != shape:
+                    buf = torch.empty(shape, dtype=torch.float32, pin_memory=True)
+                    self._pinned_depth_buf = buf
+                buf.copy_(arr)
+                host = buf.numpy()
+                return [
+                    np.array(host[i], dtype=np.float32, copy=True)
+                    for i in range(host.shape[0])
+                ]
+            except Exception:  # noqa: BLE001 - fall back to pageable transfer
+                pass
+        arr = depth_t.float() if depth_t.dtype != torch.float32 else depth_t
+        host = arr.cpu().numpy()
+        return [
+            np.array(host[i], dtype=np.float32, copy=True)
+            for i in range(host.shape[0])
+        ]
+
     def _run_model_batch(
         self, batch, extrinsics, intrinsics, sizes, *, resize: bool = True
     ) -> list[DepthResult]:
@@ -363,6 +396,25 @@ class DepthAnything3Engine(BaseEngine):
             imgs, ex_t_norm, in_t, [], False, False, "saddle_balanced"
         )
         del imgs
+        # Fast path: we only consume depth and no input extrinsics/intrinsics
+        # exist, so skip upstream OutputProcessor's conversions of the unused
+        # sky/conf/extrinsics arrays (the sky map alone costs ~10ms/batch of
+        # pageable D2H at B=32) and transfer depth through pinned memory.
+        if extrinsics is None and intrinsics is None and self._torch is not None:
+            try:
+                raw_depth = raw.get("depth") if hasattr(raw, "get") else None
+                if self._torch.is_tensor(raw_depth):
+                    depth_t = raw_depth.squeeze(0).squeeze(-1)
+                    if (
+                        depth_t.dim() == 3
+                        and int(depth_t.shape[0]) == len(sizes)
+                    ):
+                        pred = types.SimpleNamespace(
+                            depth=self._depth_to_cpu_arrays(depth_t)
+                        )
+                        return self._format_results(pred, sizes, resize=resize)
+            except Exception:  # noqa: BLE001 - fall back to upstream path
+                pass
         prediction = model._convert_to_prediction(raw)
         prediction = model._align_to_input_extrinsics_intrinsics(
             extrinsics, intrinsics, prediction, True
@@ -448,5 +500,6 @@ class DepthAnything3Engine(BaseEngine):
         self._model = None
         self._forward = None
         self._inline_ready = False
+        self._pinned_depth_buf = None
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()

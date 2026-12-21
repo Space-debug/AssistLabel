@@ -17,7 +17,9 @@ import random
 import shutil
 import sys
 import warnings
+from collections import deque
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -1258,6 +1260,23 @@ def _labelme_shapes(anns: list[dict], cats: dict) -> list[dict]:
     return shapes
 
 
+def _map_bounded(fn, items, workers: int):
+    """Yield ``fn(item)`` in order with at most ~2*workers tasks in flight."""
+    workers = max(1, int(workers))
+    if workers <= 1:
+        for item in items:
+            yield fn(item)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        pending: deque = deque()
+        for item in items:
+            pending.append(ex.submit(fn, item))
+            if len(pending) >= workers * 2:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+
+
 def _write_labelme_image(
     im: dict, anns: list[dict], cats: dict,
     out_dir: Path, image_dir: Path,
@@ -1280,7 +1299,7 @@ def _write_labelme_image(
 
 
 def _export_labelme_full(
-    coco_json: str | Path, out_dir: Path, image_dir: Path
+    coco_json: str | Path, out_dir: Path, image_dir: Path, workers: int = 1
 ) -> dict:
     coco = coco_load(coco_json)
     cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
@@ -1289,10 +1308,16 @@ def _export_labelme_full(
         anns_by_img.setdefault(ann["image_id"], []).append(ann)
     n_images = 0
     n_shapes = 0
-    for im in coco.get("images", []):
-        n = _write_labelme_image(
-            im, anns_by_img.get(im["id"], []), cats, out_dir, image_dir
-        )
+
+    def job(item):
+        im, anns = item
+        return _write_labelme_image(im, anns, cats, out_dir, image_dir)
+
+    items = (
+        (im, anns_by_img.get(im["id"], []))
+        for im in coco.get("images", [])
+    )
+    for n in _map_bounded(job, items, workers):
         if n is None:
             continue
         n_images += 1
@@ -1301,7 +1326,8 @@ def _export_labelme_full(
 
 
 def export_labelme(
-    coco_json: str | Path, out_dir: str | Path, image_dir: str | Path
+    coco_json: str | Path, out_dir: str | Path, image_dir: str | Path,
+    *, workers: int = 1,
 ) -> dict:
     """Export a labelme-compatible JSON per image (X-AnyLabeling interop).
 
@@ -1309,14 +1335,16 @@ def export_labelme(
     annotations without usable segmentation fall back to rectangle shapes.
     Output files live in ``out_dir/<flattened_stem>.json``. Streams a
     header-first COCO file image-group by image-group; falls back to full load
-    for files with another layout.
+    for files with another layout. ``workers > 1`` writes images concurrently.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     image_dir = Path(image_dir)
     header = coco_header_streamable(coco_json)
     if header is None:
-        return _export_labelme_full(coco_json, out_dir, image_dir)
+        return _export_labelme_full(
+            coco_json, out_dir, image_dir, workers=workers
+        )
     categories, images = header
     cats = {c["id"]: c["name"] for c in categories if isinstance(c, dict)}
     images_by_id = {
@@ -1324,28 +1352,33 @@ def export_labelme(
     }
     n_images = 0
     n_shapes = 0
-    done: set = set()
-    try:
+
+    def jobs():
+        done: set = set()
         for iid, anns in iter_coco_annotation_groups(coco_json):
             done.add(iid)
             im = images_by_id.get(iid)
-            if im is None:
-                continue
-            n = _write_labelme_image(im, anns, cats, out_dir, image_dir)
+            if im is not None:
+                yield im, anns
+        for im in images:
+            if isinstance(im, dict) and im.get("id") not in done:
+                yield im, []
+
+    def job(item):
+        im, anns = item
+        return _write_labelme_image(im, anns, cats, out_dir, image_dir)
+
+    try:
+        for n in _map_bounded(job, jobs(), workers):
             if n is None:
                 continue
             n_images += 1
             n_shapes += n
-        for im in images:
-            if not isinstance(im, dict) or im.get("id") in done:
-                continue
-            n = _write_labelme_image(im, [], cats, out_dir, image_dir)
-            if n is None:
-                continue
-            n_images += 1
         return {"images": n_images, "shapes": n_shapes}
     except ValueError:
-        return _export_labelme_full(coco_json, out_dir, image_dir)
+        return _export_labelme_full(
+            coco_json, out_dir, image_dir, workers=workers
+        )
 
 
 def _simplify_polygon(poly: np.ndarray, ratio: float) -> np.ndarray:
@@ -1447,7 +1480,7 @@ def _write_ultralytics_image(
 def _export_ultralytics_full(
     coco_json: str | Path, out_dir: Path, image_dir: Path,
     split: float, seed: int, copy_fallback: bool,
-    segmentation: bool, simplify: float,
+    segmentation: bool, simplify: float, workers: int = 1,
 ) -> dict:
     coco = coco_load(coco_json)
     _reset_ultralytics_dirs(out_dir)
@@ -1458,15 +1491,25 @@ def _export_ultralytics_full(
         anns_by_image.setdefault(ann["image_id"], []).append(ann)
     rng = random.Random(seed)
     stats = {"train": 0, "val": 0}
+    jobs_list = []
     for im in coco.get("images", []):
         src_img = resolve_image_path(image_dir, im.get("file_name", ""))
         if src_img is None or not src_img.exists():
             continue  # never emit label sidecars for missing source images
         bucket = "train" if rng.random() < split else "val"
+        jobs_list.append(
+            (im, anns_by_image.get(im["id"], []), src_img, bucket)
+        )
+
+    def job(item):
+        im, anns, src_img, bucket = item
         _write_ultralytics_image(
-            im, anns_by_image.get(im["id"], []), src_img, bucket,
+            im, anns, src_img, bucket,
             out_dir, image_dir, yolo_id, segmentation, simplify, copy_fallback,
         )
+        return bucket
+
+    for bucket in _map_bounded(job, jobs_list, workers):
         stats[bucket] += 1
     return stats
 
@@ -1480,6 +1523,8 @@ def export_ultralytics(
     copy_fallback: bool = True,
     segmentation: bool = False,
     simplify: float = 0.0,
+    *,
+    workers: int = 1,
 ) -> dict:
     """Write a ready-to-train ultralytics dataset layout from the detect
     COCO store::
@@ -1506,7 +1551,7 @@ def export_ultralytics(
     if header is None:
         return _export_ultralytics_full(
             coco_json, out_dir, image_dir, split, seed,
-            copy_fallback, segmentation, simplify,
+            copy_fallback, segmentation, simplify, workers=workers,
         )
     categories, images = header
     _reset_ultralytics_dirs(out_dir)
@@ -1525,30 +1570,35 @@ def export_ultralytics(
         plan[im.get("id")] = (im, src_img, bucket)
         plan_order.append((im, src_img, bucket))
     stats = {"train": 0, "val": 0}
-    done: set = set()
-    try:
+
+    def jobs():
+        done: set = set()
         for iid, anns in iter_coco_annotation_groups(coco_json):
             done.add(iid)
             item = plan.get(iid)
             if item is None:
                 continue
             im, src_img, bucket = item
-            _write_ultralytics_image(
-                im, anns, src_img, bucket, out_dir, image_dir,
-                yolo_id, segmentation, simplify, copy_fallback,
-            )
-            stats[bucket] += 1
+            yield im, anns, src_img, bucket
         for im, src_img, bucket in plan_order:
             if im.get("id") in done:
                 continue
-            _write_ultralytics_image(
-                im, [], src_img, bucket, out_dir, image_dir,
-                yolo_id, segmentation, simplify, copy_fallback,
-            )
+            yield im, [], src_img, bucket
+
+    def job(item):
+        im, anns, src_img, bucket = item
+        _write_ultralytics_image(
+            im, anns, src_img, bucket, out_dir, image_dir,
+            yolo_id, segmentation, simplify, copy_fallback,
+        )
+        return bucket
+
+    try:
+        for bucket in _map_bounded(job, jobs(), workers):
             stats[bucket] += 1
         return stats
     except ValueError:
         return _export_ultralytics_full(
             coco_json, out_dir, image_dir, split, seed,
-            copy_fallback, segmentation, simplify,
+            copy_fallback, segmentation, simplify, workers=workers,
         )

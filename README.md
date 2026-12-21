@@ -260,10 +260,12 @@ assistlabel status -c run.yaml [--tasks depth,detect] [--json]
 ### 3.4 export — 导出训练格式
 
 ```
-assistlabel export -c run.yaml --format yolo [--split 0.75] [--seed 0]      # 检测框
-assistlabel export -c run.yaml --format yolo-seg [--split 0.75] [--simplify 0.002]  # 实例分割
-assistlabel export -c run.yaml --format labelme                             # X-AnyLabeling 互操作
+assistlabel export -c run.yaml --format yolo [--split 0.75] [--seed 0] [--workers N]      # 检测框
+assistlabel export -c run.yaml --format yolo-seg [--split 0.75] [--simplify 0.002] [--workers N]
+assistlabel export -c run.yaml --format labelme [--workers N]               # X-AnyLabeling 互操作
 ```
+
+`--workers N` 按图并行写出（省略或传 `0` 时按 CPU 核数自动）。
 
 从 `annotations.json` 派生 ultralytics 训练布局
 （`images/ labels/ train/val + data.yaml`）。`yolo` 写检测框，
@@ -431,6 +433,10 @@ annotations），旧布局回退兼容；journal 每行将 annotations 置于最
 > 自动开启，`true/false` 显式强制；也可用环境变量 `ASSISTLABEL_STREAM_OVERLAP=1/0`
 > 覆盖自动策略（显式配置优先于环境变量）。CUDA stream 对象按设备缓存在引擎内，
 > 卸载时释放。
+> mask D2H 改用引擎内复用 pinned host buffer（8×4K 掩码实测 36ms→~3ms，pageable
+> `.cpu()` 约 2GB/s、pinned 约 20GB/s）；DA3 深度推理在无外参场景跳过上游
+> OutputProcessor 对未使用 sky/conf 的转换并用 pinned 传输 depth（B=32 实测省约
+> 15ms/批），pinned 缓冲均在引擎卸载时释放。
 
 ---
 
@@ -472,7 +478,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 236 passed, 7 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 237 passed, 7 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

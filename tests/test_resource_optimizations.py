@@ -1702,3 +1702,67 @@ def test_cropped_mask_writer_matches_full_mask_polygon_rle_and_fuse(tmp_path):
         raw / "a.png", (60, 80), [empty]
     )
     assert frag["annotations"] == []
+
+
+def test_export_parallel_workers_matches_sequential(tmp_path):
+    from assistlabel.io.annotations import (
+        coco_save,
+        coco_upsert_image,
+        export_labelme,
+        export_ultralytics,
+    )
+
+    raw = tmp_path / "raw"
+    (raw / "a").mkdir(parents=True)
+    (raw / "b").mkdir(parents=True)
+    for rel in ("a/img0.png", "a/img1.png", "b/img2.png", "b/img3.png", "img4.png"):
+        out = raw / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(out), np.zeros((20, 30, 3), np.uint8))
+    coco = coco_empty_store(["car"])
+    for i, rel in enumerate(
+        ("a/img0.png", "a/img1.png", "b/img2.png", "b/img3.png", "img4.png")
+    ):
+        iid = coco_upsert_image(coco, rel, 30, 20)
+        mask = np.zeros((20, 30), dtype=bool)
+        mask[5:15, 5 + i:15 + i] = True
+        poly = [[5.0, 5.0, 15.0, 5.0, 15.0, 15.0, 5.0, 15.0]]
+        coco["annotations"].append({
+            "id": i + 1, "image_id": iid, "category_id": 1,
+            "segmentation": poly if i % 2 else
+                __import__("assistlabel.io.annotations", fromlist=["rle_encode"]).rle_encode(mask),
+            "bbox": [5.0, 5.0, 10.0, 10.0], "area": 100.0,
+            "iscrowd": 0, "score": 0.9,
+        })
+    coco_path = tmp_path / "annotations.json"
+    coco_save(coco, coco_path)
+
+    for segmentation in (False, True):
+        seq_dir = tmp_path / f"ultra_seq_{segmentation}"
+        par_dir = tmp_path / f"ultra_par_{segmentation}"
+        seq = export_ultralytics(
+            coco_path, seq_dir, raw, split=0.6, seed=3,
+            segmentation=segmentation, workers=1,
+        )
+        par = export_ultralytics(
+            coco_path, par_dir, raw, split=0.6, seed=3,
+            segmentation=segmentation, workers=4,
+        )
+        assert seq == par
+        seq_files = sorted(p.relative_to(seq_dir) for p in seq_dir.rglob("*") if p.is_file())
+        par_files = sorted(p.relative_to(par_dir) for p in par_dir.rglob("*") if p.is_file())
+        assert seq_files == par_files
+        for rel in seq_files:
+            assert (seq_dir / rel).read_bytes() == (par_dir / rel).read_bytes()
+
+    lm_seq = tmp_path / "lm_seq"
+    lm_par = tmp_path / "lm_par"
+    s1 = export_labelme(coco_path, lm_seq, raw, workers=1)
+    s2 = export_labelme(coco_path, lm_par, raw, workers=3)
+    assert s1 == s2
+    f1 = sorted(p.name for p in lm_seq.glob("*.json"))
+    f2 = sorted(p.name for p in lm_par.glob("*.json"))
+    assert f1 == f2
+    for name in f1:
+        assert (lm_seq / name).read_text(encoding="utf-8") == \
+            (lm_par / name).read_text(encoding="utf-8")
