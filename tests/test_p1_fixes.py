@@ -1492,3 +1492,17 @@ def test_run_pipeline_preloads_detect_in_background_on_high_vram(tmp_path, monke
     # depth model is unloaded before detect phase, detect results still complete
     coco = json.loads((cfg.dataset.out_dir / "annotations.json").read_text(encoding="utf-8"))
     assert len(coco["images"]) == 2 and len(coco["annotations"]) == 2
+
+
+def test_qa_manifest_errors_use_last_record_per_image(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "annotations.json").write_text(json.dumps(coco_empty_store(["car"])), encoding="utf-8")
+    lines = [
+        json.dumps({"image": "/data/x/broken.png",
+                    "tasks": {"depth": {"status": "failed", "error": "boom"}}}),
+        json.dumps({"image": "/data/x/broken.png",
+                    "tasks": {"depth": {"status": "done", "error": "fixed"}}}),
+    ]
+    (out / "manifest.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert collect_stats(out)["errors"] == []

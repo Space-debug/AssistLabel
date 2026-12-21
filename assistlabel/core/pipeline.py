@@ -1,9 +1,10 @@
 """Manifest-driven batch pipeline with crash-safe resume.
 
 ``manifest.jsonl`` holds one JSON line per image: path, content hash, per-task
-status/timings and result counts. The file is rewritten atomically (tmp +
-rename) after every image, so an interrupted run can be resumed with
-``--resume`` and completed images are skipped.
+status/timings and result counts. During a run changed records are appended
+incrementally (throttled) so large datasets avoid O(N) full rewrites every few
+seconds; ``save()`` compacts atomically (tmp + rename) on phase/final saves.
+An interrupted run can be resumed with ``--resume``; later lines win.
 """
 
 from __future__ import annotations
@@ -62,6 +63,8 @@ class Manifest:
         self.records: dict[str, ManifestRecord] = {}  # keyed by image path string
         self._last_save = 0.0
         self._lock_fh = None
+        # paths changed since the last persistence (mark/get -> incremental append)
+        self._dirty: set[str] = set()
         # write-pool threads mark() while the main thread save()s
         self._mu = threading.RLock()
         if lock:
@@ -128,6 +131,7 @@ class Manifest:
     # -- persistence -------------------------------------------------------
     def load(self) -> None:
         self.records = {}
+        self._dirty = set()
         if not self.path.exists():
             return
         corrupt_middle = 0
@@ -158,31 +162,76 @@ class Manifest:
             )
 
     def save(self) -> None:
+        """Atomically compact all records into one line per image."""
         # serialize records under the lock (mark() runs on write-pool threads),
         # then write the lines out — file I/O stays outside the critical section
         with self._mu:
             lines = [json.dumps(rec, ensure_ascii=False) for rec in self.records.values()]
-        with atomic_write(
-            self.path, prefix=".manifest_", suffix=".tmp",
-            durable=durable_writes_enabled(),
-        ) as f:
-            f.write("\n".join(lines) + ("\n" if lines else ""))
+            snapshot_dirty = set(self._dirty)
+            self._dirty.clear()
+        try:
+            with atomic_write(
+                self.path, prefix=".manifest_", suffix=".tmp",
+                durable=durable_writes_enabled(),
+            ) as f:
+                f.write("\n".join(lines) + ("\n" if lines else ""))
+        except BaseException:
+            with self._mu:
+                self._dirty |= snapshot_dirty
+            raise
         self._last_save = time.monotonic()
 
-    def maybe_save(self, interval: float = 5.0) -> None:
-        """Save at most once per ``interval`` seconds.
+    def _append_dirty(self, lines: list[str]) -> None:
+        """Append changed records without rewriting the whole manifest."""
+        if not lines:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        needs_newline = False
+        if self.path.exists() and self.path.stat().st_size > 0:
+            with open(self.path, "rb") as rf:
+                rf.seek(-1, os.SEEK_END)
+                needs_newline = rf.read(1) != b"\n"
+        with open(self.path, "a", encoding="utf-8") as f:
+            if needs_newline:
+                f.write("\n")
+            f.write("\n".join(lines) + "\n")
+            f.flush()
+            if durable_writes_enabled():
+                os.fsync(f.fileno())
 
-        The save is a full rewrite, O(number of images); on million-image
-        sets saving after every image would dominate runtime. Losing the last
-        few seconds of status after a crash is harmless — affected images are
-        simply reprocessed on resume.
+    def maybe_save(self, interval: float = 5.0) -> None:
+        """Persist dirty records at most once per ``interval`` seconds.
+
+        Incremental append keeps this O(changed images) instead of rewriting an
+        ever-growing manifest; ``save()`` compacts once at phase/final end.
+        Losing the last few seconds of status after a crash is harmless —
+        affected images are simply reprocessed on resume.
         """
-        if time.monotonic() - self._last_save >= interval:
-            self.save()
+        now = time.monotonic()
+        if now - self._last_save < interval:
+            return
+        with self._mu:
+            if not self._dirty:
+                self._last_save = now
+                return
+            dirty_paths = sorted(self._dirty)
+            lines = [
+                json.dumps(self.records[p], ensure_ascii=False)
+                for p in dirty_paths if p in self.records
+            ]
+            self._dirty.clear()
+        try:
+            self._append_dirty(lines)
+        except BaseException:
+            with self._mu:
+                self._dirty.update(dirty_paths)
+            raise
+        self._last_save = now
 
     # -- record access -----------------------------------------------------
     def get(self, image_path: str) -> ManifestRecord:
         with self._mu:
+            self._dirty.add(image_path)
             return self.records.setdefault(
                 image_path, {"image": image_path, "tasks": {}, "total_objects": 0}
             )

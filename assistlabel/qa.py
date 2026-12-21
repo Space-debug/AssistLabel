@@ -30,6 +30,7 @@ def _manifest_errors(out_dir: Path) -> list[str]:
     if not manifest_path.exists():
         return []
     errors: list[str] = []
+    latest: dict[str, dict] = {}
     try:
         with open(manifest_path, "r", encoding="utf-8") as f:
             for line in f:
@@ -40,12 +41,15 @@ def _manifest_errors(out_dir: Path) -> list[str]:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                image = Path(str(rec.get("image", "?"))).name
-                for task, entry in rec.get("tasks", {}).items():
-                    if isinstance(entry, dict) and entry.get("status") == "failed":
-                        errors.append(f"{image} [{task}]: {entry.get('error') or 'failed'}")
+                if isinstance(rec, dict) and "image" in rec:
+                    latest[rec["image"]] = rec
     except OSError:
         return errors
+    for rec in latest.values():
+        image = Path(str(rec.get("image", "?"))).name
+        for task, entry in rec.get("tasks", {}).items():
+            if isinstance(entry, dict) and entry.get("status") == "failed":
+                errors.append(f"{image} [{task}]: {entry.get('error') or 'failed'}")
     if len(errors) > 200:
         extra = len(errors) - 200
         errors = errors[:200] + [f"... and {extra} more failures (see manifest.jsonl)"]
