@@ -7,6 +7,7 @@ so the package stays importable (and testable) on machines without GPU deps.
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, TypedDict
@@ -103,6 +104,34 @@ def require(import_error: ImportError, package: str, hint: str) -> EngineError:
     return EngineError(
         f"Missing dependency '{package}' ({import_error}). {hint}"
     )
+
+
+def configure_compile_cache() -> str | None:
+    """Point torch.compile's Inductor cache at a persistent per-user dir.
+
+    Without this, compiled kernels can be re-generated after /tmp cleanup or
+    across processes; keeping one cache directory makes repeat runs reuse
+    compiled graphs (still requires torch/triton version match). Honors an
+    existing ``TORCHINDUCTOR_CACHE_DIR``.
+    """
+    if os.environ.get("TORCHINDUCTOR_CACHE_DIR"):
+        return os.environ["TORCHINDUCTOR_CACHE_DIR"]
+    try:
+        from pathlib import Path
+
+        cache = Path.home() / ".cache" / "assistlabel" / "torchinductor"
+        cache.mkdir(parents=True, exist_ok=True)
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(cache)
+        return str(cache)
+    except OSError:
+        return None
+
+
+def compile_setting(params: dict | None, env_default: bool) -> bool:
+    """Explicit engine ``compile`` param wins over the env-var default."""
+    if isinstance(params, dict) and params.get("compile") is not None:
+        return bool(params["compile"])
+    return bool(env_default)
 
 
 def weight_dtype(torch, device: str, half: bool):

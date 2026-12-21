@@ -6,6 +6,7 @@ Every tunable lives in the run config — nothing dataset-specific is hardcoded.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -73,6 +74,12 @@ class DepthCfg(BaseModel):
     png_compression: int = Field(
         default=1, ge=0, le=9,
         description="PNG compression (0 fastest/largest, 1 balanced default, 9 smallest/slowest)",
+    )
+    compile: bool | None = Field(
+        default=None,
+        description="torch.compile the DA3 forward (None = ASSISTLABEL_COMPILE env, "
+        "default off; first shape compiles ~30-60s, cache persists under "
+        "~/.cache/assistlabel/torchinductor)",
     )
 
 
@@ -147,6 +154,12 @@ class DetectCfg(BaseModel):
         "on 4K images) instead of the transformers processor. Check detection "
         "IoU on your data before enabling.",
     )
+    compile: bool | None = Field(
+        default=None,
+        description="torch.compile the SAM3 vision encoder and model "
+        "(None = ASSISTLABEL_COMPILE env, default off; first shape compiles "
+        "~30-60s, cache persists under ~/.cache/assistlabel/torchinductor)",
+    )
     prefetch: int = Field(default=2, ge=1, description="Decoded images kept ahead of the GPU")
     prefetch_workers: int = Field(
         default=2, ge=1,
@@ -220,12 +233,27 @@ class DownloadCfg(BaseModel):
 class RunConfig(BaseModel):
     dataset: DatasetCfg
     tasks: list[str] = Field(default_factory=lambda: ["depth", "detect"])
-    parallel_tasks: bool = Field(
-        default=False,
+    parallel_tasks: bool | Literal["auto"] = Field(
+        default="auto",
         description="Run depth and detect phases concurrently when both tasks "
         "are enabled and detect.fuse_depth is false (depth CPU/write overlaps "
-        "detect GPU; both models stay resident)",
+        "detect GPU; both models stay resident). 'auto' enables it only when "
+        "CUDA devices have enough free VRAM for both models.",
     )
+    @field_validator("parallel_tasks", mode="before")
+    @classmethod
+    def _check_parallel_tasks(cls, v):
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            s = v.strip().lower()
+            if s == "auto":
+                return "auto"
+            if s in ("1", "true", "yes", "on"):
+                return True
+            if s in ("0", "false", "no", "off"):
+                return False
+        raise ValueError("parallel_tasks must be true, false, or 'auto'")
     download: DownloadCfg = Field(default_factory=DownloadCfg)
     depth: DepthCfg = Field(default_factory=DepthCfg)
     detect: DetectCfg = Field(default_factory=DetectCfg)

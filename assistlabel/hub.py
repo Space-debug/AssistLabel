@@ -242,6 +242,24 @@ def _order(source: str) -> list[str]:
 
 
 # -- public API --------------------------------------------------------------
+def cached_model_dir(
+    hf_id: str,
+    ms_id: str = "",
+    filenames: list[str] | None = None,
+    source: str = SOURCE_AUTO,
+) -> str | None:
+    """Return a local cached snapshot containing ``filenames`` (no network)."""
+    filenames = filenames or ["config.json"]
+    ms_id = ms_id or hf_id
+    for src in _order(source):
+        cached = _find_cached_files(
+            src, ms_id if src == SOURCE_MODELSCOPE else hf_id, filenames
+        )
+        if cached:
+            return cached
+    return None
+
+
 def resolve_model_dir(
     hf_id: str,
     ms_id: str = "",

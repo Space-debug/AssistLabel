@@ -54,7 +54,7 @@ dataset:
   patterns: ["*.jpg", "*.jpeg", "*.png", "*.bmp"]
 
 tasks: [depth, detect]          # any of: depth / detect
-# parallel_tasks: false        # run depth/detect concurrently when fuse_depth=false
+# parallel_tasks: auto         # depth/detect concurrency; auto = when CUDA has enough free VRAM
 
 download:
   source: auto                  # auto = ModelScope 优先, HF 兜底; 或 modelscope / huggingface
@@ -69,6 +69,7 @@ depth:
   # prefetch_workers: 2        # parallel decode+preprocess threads; omitted = auto (up to 16 by CPU/RAM)
   # write_workers: 4           # PNG write threads; omitted = auto min(16, max(2, cpu//2))
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
+  # compile: false              # torch.compile (None = ASSISTLABEL_COMPILE env; cached under ~/.cache/assistlabel)
 
 detect:
   model: "{detect_model}"
@@ -85,6 +86,7 @@ detect:
   # polygon_simplify: 0.002    # recommended 0.002 for large datasets (default 0 = exact)
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false     # optional cv2 SAM3 preprocessing (~7x faster on 4K; verify IoU first)
+  # compile: false              # torch.compile vision+model (None = ASSISTLABEL_COMPILE env; cached)
   prefetch: 2                  # decoded images kept ready ahead of the GPU
   # prefetch_workers: 2        # parallel decode threads; omitted = auto (up to 16 by CPU/RAM)
   # write_workers: 2           # COCO fragment/RLE write threads (default 2; higher contends with inference)
@@ -276,7 +278,7 @@ def _run_multi_gpu(
     ]
     if tasks:
         cmd_base += ["--tasks", tasks]
-    if parallel_tasks:
+    if parallel_tasks is True:
         cmd_base.append("--parallel-tasks")
     if not resume:
         cmd_base.append("--no-resume")
@@ -427,7 +429,7 @@ def run(
             config, cfg, gpus=gpus, tasks=tasks, resume=resume, limit=limit,
             redo_detect=redo_detect, redo_depth=redo_depth,
             force=force, wait_lock=wait_lock,
-            parallel_tasks=cfg.parallel_tasks,
+            parallel_tasks=cfg.parallel_tasks is True,
         )
         return
     redo = []
@@ -854,6 +856,10 @@ def viz_cmd(
         0, "--workers",
         help="Parallel worker threads for rendering (0 = auto from CPU cores).",
     ),
+    skip_empty: bool = typer.Option(
+        False, "--skip-empty",
+        help="Skip semantic/detect rendering for images with zero annotations.",
+    ),
 ):
     """从已有标注产物生成/刷新可视化（depth_viz/detect_viz/semantic_viz），不重新推理。"""
     from .runner import build_viz
@@ -867,7 +873,7 @@ def viz_cmd(
         raise typer.Exit(code=2)
     counts = build_viz(
         cfg, [k.strip() for k in kind.split(",")], limit=limit,
-        workers=_auto_workers(workers),
+        workers=_auto_workers(workers), skip_empty=skip_empty,
     )
     console.print(
         f"Generated: depth_viz={counts['depth']}, detect_viz={counts['detect']}, "
@@ -1122,6 +1128,35 @@ def models_check():
                  "not set - only needed when falling back to huggingface.co"))
     rows.append(("Download source", "ok",
                  "run.yaml download.source=auto -> ModelScope 优先, HF 兜底"))
+
+    # Which registered weights are already present in local caches?
+    try:
+        import importlib
+
+        from . import hub
+
+        cached_models: list[str] = []
+        missing_models: list[str] = []
+        for spec in ModelRegistry.load().all():
+            if spec.provider.startswith("mock"):
+                continue
+            try:
+                if spec.provider in _FILE_BASED_PROVIDERS:
+                    mod = importlib.import_module(_FILE_BASED_PROVIDERS[spec.provider])
+                    files = list(mod.REQUIRED_FILES)
+                else:
+                    files = ["config.json"]
+                path = hub.cached_model_dir(spec.hf_id, spec.ms_id, files)
+            except Exception:  # noqa: BLE001 - optional deps/providers
+                path = None
+            (cached_models if path else missing_models).append(spec.key)
+        status = "warn" if missing_models else "ok"
+        detail = f"cached: {', '.join(cached_models) or '-'}"
+        if missing_models:
+            detail += f" | missing: {', '.join(missing_models)}"
+        rows.append(("Weights cache", status, detail))
+    except Exception as exc:  # noqa: BLE001
+        rows.append(("Weights cache", "warn", f"check failed: {exc}"))
 
     table = Table(title="Environment preflight")
     table.add_column("component")

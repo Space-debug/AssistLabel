@@ -44,7 +44,7 @@ assistlabel models download da3-metric-L   # DA3 米制深度 ~1.3GB（默认深
 | `assistlabel models list` | 浏览所有可用模型（含中文说明） |
 | `assistlabel models info KEY` | 查看单个模型规格 |
 | `assistlabel models download KEY` | 预下载权重 |
-| `assistlabel models check` | 环境体检 |
+| `assistlabel models check` | 环境体检（含已注册权重本地缓存状态统计） |
 
 已收录模型：
 
@@ -100,7 +100,7 @@ dataset:
   patterns: ["*.jpg", "*.jpeg", "*.png", "*.bmp"]  # 图像文件匹配模式
 
 tasks: [depth, detect]          # 要执行的任务（任意子集: depth / detect）
-# parallel_tasks: false        # depth/detect 并发执行（需 fuse_depth=false，两模型同时驻留）
+# parallel_tasks: auto         # depth/detect 并发（需 fuse_depth=false；auto=显存足够时自动开启，也可 true/false）
 
 download:
   source: auto                   # auto = ModelScope 优先, HF 兜底; 或 modelscope / huggingface
@@ -115,6 +115,7 @@ depth:
   # prefetch_workers: 2          # 并行解码/预处理线程；省略时按 CPU/内存自动（最多 16）
   # write_workers: 4             # PNG 写盘线程（省略时按 CPU 核数自动：min(16, max(2, cpu//2))）
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
+  # compile: false               # torch.compile（None=读 ASSISTLABEL_COMPILE 环境变量；缓存持久化）
 
 detect:
   model: "sam3"                  # 检测引擎
@@ -131,6 +132,7 @@ detect:
   # polygon_simplify: 0.002      # 大标注量/大目标场景推荐 0.002，可显著减小 JSON/fragment 体积（默认 0 保持精确）
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false       # 可选 cv2 快速预处理（4K 约 7x 提速；启用前先核对检测 IoU）
+  # compile: false               # torch.compile vision+model（None=环境变量；缓存持久化）
   prefetch: 2                    # 解码预取队列深度
   # prefetch_workers: 2          # 并行解码线程数；省略时按 CPU/内存自动（最多 16）
   # write_workers: 2             # COCO 片段编码/RLE 线程（默认 2；线程过多会与推理争用 CPU）
@@ -205,6 +207,9 @@ assistlabel run -c run.yaml [选项]
 | `--gpus N` | 自动拉起 N 个 GPU shard 子进程并等待，全部成功后自动 `merge-shards`；日志写入 `out_dir/shards/logs/`（使用 `CUDA_VISIBLE_DEVICES` 中前 N 个设备）；自动在子进程间按 N 分摊 CPU 线程预算（`ASSISTLABEL_CPU_SHARDS`），并转发 `--parallel-tasks` |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
+`parallel_tasks: auto`（默认）在 CUDA 显存充足时自动并发（同卡需总显存 ≥24GB
+且空闲 ≥16GB；分卡需每卡 ≥12GB 且空闲 ≥8GB；CPU/mock 配置不启用），
+也可显式写 `true/false` 或用 `--parallel-tasks` 强制开启。
 `--parallel-tasks`（或 run.yaml `parallel_tasks: true`）在 `tasks` 同时包含
 depth/detect 且 `fuse_depth=false` 时并发执行两阶段：depth 的 CPU 解码/预处理/写盘
 与 detect 的 GPU 推理重叠；两个模型会同时驻留显存（建议显存 ≥16GB，或分别配置在
@@ -288,13 +293,14 @@ assistlabel export -c run.yaml --format labelme [--workers N]               # X-
 ### 3.5 viz — 生成可视化
 
 ```
-assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N] [--workers N]
+assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N] [--workers N] [--skip-empty]
 ```
 
 从已有标注产物生成/刷新三个可视化目录（不重新推理，可重复执行）：
 `depth_viz/`（深度伪彩）、`detect_viz/`（检测叠加）、`semantic_viz/`（语义彩色）。
 适合在 `run` 之后按需生成，也可随时重刷；`--workers N` 可用多线程并行渲染，
-省略或传 `0` 时按 CPU 核数自动（`min(16, max(2, cpu//2))`）。
+省略或传 `0` 时按 CPU 核数自动（`min(16, max(2, cpu//2))`）；`--skip-empty`
+在 semantic/detect 渲染中跳过零标注图像。
 
 ### 3.6 validate — QA 质检
 
@@ -314,8 +320,10 @@ assistlabel validate -c run.yaml [--sample 50] [--report PATH] [--seed 0]
 assistlabel verify -c run.yaml [--repair] [--json] [--deep] [--workers N]
 ```
 
-逐项检查 "done" 产物的完整性：深度 PNG 可读/uint16/有效率/尺寸一致、
-COCO 可解析与逐图标注数量、源图内容是否变更（stale）。`--deep` 额外交叉
+逐项检查 "done" 产物的完整性：深度 PNG 可读/uint16/有效率（>95% 无效像素标
+suspicious）/尺寸一致、COCO 可解析与逐图标注数量、标注结构/几何（category_id
+是否属于当前类别、bbox 是否越界/尺寸非正、segmentation RLE/polygon 形状、
+score/area 类型）、源图内容是否变更（stale）。`--deep` 额外交叉
 校验 `annotations.jsonl` 与 manifest 的 fragment 一致性；`--workers N` 并行
 读取深度 PNG / 源图哈希（省略或传 `0` 时按 CPU 核数自动）；`--json` 输出机器可读结果。`--repair` 把损坏条目
 重置为待处理，随后 `run --resume` 只重做坏图。
@@ -433,6 +441,8 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > 实测 22 类场景：`prompt_batch` 由 8 调到 12 可再快约 10%（峰值约 10.5GB 显存），
 > `image_batch` 由 1 提到多图合批可再提升约 10~20%（A100 80GB 实测 2 类提示 128 图：
 > 默认 1→20.6s，自动 8→17.1s；显存峰值随提示数/图片数增长，可显式设小避免 OOM）。
+> 80GB 上 image_batch 16 vs 8 实测仅 2 提示快 ~2%（64.7 vs 66.2 ms/img）、
+> 8 提示无收益，峰值显存 +4~6GB，因此 ≥40GB 自动默认保持 8（可显式调大）。
 > 高显存卡还会自动放宽内部 prompt batch（decode batch 保持 16 的显存安全上限；
 > A100 80GB 再快约 5~6%），显式配置的 `prompt_batch` / `image_batch` 始终优先。
 > depth 与 detect 同时启用、显存 ≥20GB 且当前空闲显存 ≥8GB 时，depth 阶段会在
@@ -441,8 +451,10 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > mask 后处理按字节预算批量 D2H 传输；A100 22 类 128 图单卡全流程实测
 > 38.9s → 37.9s。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
-> 计算 mask）；如需进一步启用内核融合，可设 `ASSISTLABEL_COMPILE=1` 使用
-> `torch.compile`（SAM3 视觉编码器与 decoder、DA3 均只对首个完整 batch shape 做
+> 计算 mask）；如需进一步启用内核融合，可在 run.yaml 设 `depth.compile: true` /
+> `detect.compile: true`（或 `ASSISTLABEL_COMPILE=1` 全局开关）使用
+> `torch.compile`，编译缓存默认持久化到 `~/.cache/assistlabel/torchinductor`
+> （可用 `TORCHINDUCTOR_CACHE_DIR` 覆盖）；SAM3 视觉编码器与 decoder、DA3 均只对首个完整 batch shape 做
 > 静态编译，约 30~60s；末尾不足一批或提示分块变化自动走 eager，编译失败自动回退
 > eager，避免反复重编译；实测 SAM3 视觉编码 8 图 410ms→280ms，约 -32%）；
 > 浮点融合会使极少数边界检测分数/数量略有差异，默认关闭。
@@ -497,7 +509,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 261 passed, 7 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 271 passed, 7 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

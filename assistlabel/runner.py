@@ -155,7 +155,7 @@ def _effective_depth_batch_size(
         return configured
     if not preprocess_mode:
         return configured
-    mem_gb = _device_memory_gb(engine)
+    mem_gb = _available_vram_gb(engine)
     if mem_gb is None:
         return configured
     if mem_gb >= 70.0:
@@ -452,7 +452,11 @@ def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device
         fresh_params = dict(params)
         engine.params.clear()
         engine.params.update(fresh_params)
-    sig = (str(device), bool(half), str(source))
+    compile_flag = params.get("compile")
+    if compile_flag is None:
+        env_val = os.environ.get("ASSISTLABEL_COMPILE", "").strip().lower()
+        compile_flag = env_val not in ("", "0", "false", "no", "off")
+    sig = (str(device), bool(half), str(source), bool(compile_flag))
     if _engine_loaded(engine) and getattr(engine, "_loaded_sig", None) == sig:
         if announce:
             console.print(f"Reusing loaded model [cyan]{model_key}[/] ({spec.hf_id})")
@@ -1332,20 +1336,25 @@ def build_viz(
     kinds: list[str] | None = None,
     limit: int | None = None,
     workers: int = 1,
+    skip_empty: bool = False,
 ) -> dict:
     """Regenerate ``depth_viz/ detect_viz/ semantic_viz/`` from stored
     annotations. Never re-runs inference; safe to repeat (overwrites).
 
     ``kinds`` filters which visualizations to build (default all); ``limit``
     caps the number of images handled per kind; ``workers`` > 1 renders
-    independent images concurrently with a thread pool. Header-first COCO
-    files are consumed image-group by image-group without loading all
+    independent images concurrently with a thread pool; ``skip_empty`` skips
+    semantic/detect rendering for images with zero annotations. Header-first
+    COCO files are consumed image-group by image-group without loading all
     annotations; other layouts fall back to full load.
     """
     workers = max(1, int(workers))
     cv2_limited = _acquire_cv2_single_thread() if workers > 1 else False
     try:
-        return _build_viz(cfg, kinds=kinds, limit=limit, workers=workers)
+        return _build_viz(
+            cfg, kinds=kinds, limit=limit, workers=workers,
+            skip_empty=skip_empty,
+        )
     finally:
         if cv2_limited:
             _release_cv2_single_thread()
@@ -1356,6 +1365,7 @@ def _build_viz(
     kinds: list[str] | None = None,
     limit: int | None = None,
     workers: int = 1,
+    skip_empty: bool = False,
 ) -> dict:
     tasks = set(kinds or ["depth", "detect", "semantic"])
     out_dir = Path(cfg.dataset.out_dir)
@@ -1513,6 +1523,8 @@ def _build_viz(
                 return False, f"detect viz skipped {im.get('file_name')}: {exc}"
 
         def render(im: dict[str, Any], anns: list[dict]) -> dict[str, tuple[bool, str | None]]:
+            if skip_empty and not anns:
+                return {}
             out: dict[str, tuple[bool, str | None]] = {}
             if "semantic" in viz_kinds:
                 out["semantic"] = one_semantic(im, anns)
@@ -1852,9 +1864,13 @@ def _load_coco_or_recover(coco_path: Path) -> dict[str, Any]:
         return {"images": [], "annotations": [], "categories": []}
 
 
+def _is_cuda_device(device: Any) -> bool:
+    return str(device or "").strip().lower().startswith("cuda")
+
+
 def _device_memory_gb(engine: BaseEngine) -> float | None:
     torch = getattr(engine, "_torch", None)
-    if getattr(engine, "device", "") != "cuda" or torch is None:
+    if not _is_cuda_device(getattr(engine, "device", "")) or torch is None:
         return None
     try:
         props = torch.cuda.get_device_properties(engine.device)
@@ -1884,10 +1900,17 @@ def _can_preload_detect(engine: BaseEngine, min_free_gb: float = 8.0) -> bool:
 
 
 def _auto_image_batch(cfg: RunConfig, engine: BaseEngine) -> int:
-    """Explicit ``detect.image_batch`` or a conservative VRAM-based default."""
+    """Explicit ``detect.image_batch`` or a conservative VRAM-based default.
+
+    Uses currently-available (free) VRAM when the runtime exposes it, so a
+    second resident model (``parallel_tasks``) or other process memory lowers
+    the batch instead of causing repeated OOM fallbacks. Measured on A100:
+    image_batch 16 vs 8 only ~2% faster for 2 prompts and no gain for 8
+    prompts while raising peak VRAM by ~4-6GB; 8 remains the >=40GB default.
+    """
     if cfg.detect.image_batch is not None:
         return max(1, int(cfg.detect.image_batch))
-    mem_gb = _device_memory_gb(engine)
+    mem_gb = _available_vram_gb(engine)
     if mem_gb is None:
         return 1
     if mem_gb >= 40:
@@ -1901,13 +1924,117 @@ def _auto_image_batch(cfg: RunConfig, engine: BaseEngine) -> int:
 
 def _device_free_memory_gb(engine: BaseEngine) -> float | None:
     torch = getattr(engine, "_torch", None)
-    if getattr(engine, "device", "") != "cuda" or torch is None:
+    if not _is_cuda_device(getattr(engine, "device", "")) or torch is None:
         return None
     try:
         free, _total = torch.cuda.mem_get_info(engine.device)
         return float(free) / (1024 ** 3)
     except Exception:  # noqa: BLE001 - CPU/mock engines or missing CUDA
         return None
+
+
+def _available_vram_gb(engine: BaseEngine) -> float | None:
+    """Live free VRAM when available; falls back to total for mocks/old APIs."""
+    free = _device_free_memory_gb(engine)
+    if free is not None:
+        return free
+    return _device_memory_gb(engine)
+
+
+def _parallel_memory_decision(
+    depth_total_gb: float,
+    depth_free_gb: float,
+    detect_total_gb: float,
+    detect_free_gb: float,
+    *,
+    same_device: bool,
+) -> bool:
+    """Memory policy for ``parallel_tasks: auto``."""
+    if same_device:
+        return depth_total_gb >= 24.0 and depth_free_gb >= 16.0
+    return (
+        depth_total_gb >= 12.0 and depth_free_gb >= 8.0
+        and detect_total_gb >= 12.0 and detect_free_gb >= 8.0
+    )
+
+
+def _cuda_device_index(device: Any, torch: Any) -> int | None:
+    s = str(device or "").strip().lower()
+    if not s.startswith("cuda"):
+        return None
+    if ":" in s:
+        try:
+            idx = int(s.split(":", 1)[1])
+        except ValueError:
+            return None
+        try:
+            if idx < 0 or idx >= int(torch.cuda.device_count()):
+                return None
+        except Exception:  # noqa: BLE001 - mocks without device_count
+            pass
+        return idx
+    try:
+        return int(torch.cuda.current_device())
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _auto_parallel_allowed(
+    cfg: RunConfig, tasks: list[str], pending_by_task: dict[str, list[Path]]
+) -> bool:
+    """Decide whether ``parallel_tasks: auto`` should enable concurrency.
+
+    Requires both tasks with pending work, no depth fusion, CUDA devices for
+    both engines, and enough memory (same device: >=24GB total & >=16GB free;
+    separate devices: >=12GB total & >=8GB free each).
+    """
+    if not (
+        len(tasks) == 2 and set(tasks) == {"depth", "detect"}
+        and not cfg.detect.fuse_depth
+        and all(pending_by_task.get(t) for t in ("depth", "detect"))
+    ):
+        return False
+    # Avoid importing torch on CPU-only/mock configs (import has noticeable
+    # startup cost in tests and non-GPU environments).
+    if not (
+        _is_cuda_device(cfg.depth.device)
+        and _is_cuda_device(cfg.detect.device)
+    ):
+        return False
+    try:
+        import torch
+    except ImportError:
+        return False
+    cuda = getattr(torch, "cuda", None)
+    try:
+        if cuda is None or not cuda.is_available():
+            return False
+        d_idx = _cuda_device_index(cfg.depth.device, torch)
+        c_idx = _cuda_device_index(cfg.detect.device, torch)
+        if d_idx is None or c_idx is None:
+            return False
+
+        def info(idx: int) -> tuple[float, float]:
+            props = cuda.get_device_properties(idx)
+            total = float(props.total_memory) / (1024 ** 3)
+            try:
+                free, _total = cuda.mem_get_info(idx)
+                free_gb = float(free) / (1024 ** 3)
+            except Exception:  # noqa: BLE001
+                free_gb = total
+            return total, free_gb
+
+        dt, df = info(d_idx)
+        if d_idx == c_idx:
+            return _parallel_memory_decision(
+                dt, df, dt, df, same_device=True
+            )
+        ct, cf = info(c_idx)
+        return _parallel_memory_decision(
+            dt, df, ct, cf, same_device=False
+        )
+    except Exception:  # noqa: BLE001 - no usable CUDA runtime
+        return False
 
 
 def _stream_overlap_env_setting() -> bool | None:
@@ -1931,7 +2058,7 @@ def _auto_detect_batching(
     """
     if not isinstance(getattr(engine, "params", None), dict):
         return
-    mem_gb = _device_memory_gb(engine)
+    mem_gb = _available_vram_gb(engine)
     if mem_gb is None:
         return
     if cfg.detect.prompt_batch is None and mem_gb >= 24:
@@ -2360,12 +2487,17 @@ class _DetectPhase:
             n_objects = 0
             if fragment:
                 name = fragment["image"]["file_name"]
-                stored = {
-                    **fragment,
-                    "ontology_hash": self.ontology_hash,
-                    "ontology_order_hash": self.order_hash,
-                }
-                n_objects = len(fragment["annotations"])
+                # Build the journal dict with metadata first and the bulky
+                # ``annotations`` array last so serialization can stream the
+                # metadata prefix without re-ordering/copying the fragment.
+                stored = {"image": fragment.get("image") or {}}
+                for key, value in fragment.items():
+                    if key not in ("image", "annotations"):
+                        stored[key] = value
+                stored["ontology_hash"] = self.ontology_hash
+                stored["ontology_order_hash"] = self.order_hash
+                stored["annotations"] = fragment.get("annotations", [])
+                n_objects = len(stored["annotations"])
             ready.append((path, sec, digest, stored, name, n_objects))
 
         # Persist all ready fragments in one append + one fsync instead of
@@ -3121,6 +3253,40 @@ def _merge_phase_stats(shard_dirs: list[Path], root: Path) -> None:
             _write_phase_stats(root, totals)
 
 
+def _log_effective_phase(
+    cfg: RunConfig,
+    *,
+    depth_engine: BaseEngine | None = None,
+    detect_engine: BaseEngine | None = None,
+    images: list[Path] | None = None,
+) -> None:
+    """Print resolved auto batch/prefetch/worker values after engine load."""
+    parts: list[str] = []
+    if depth_engine is not None:
+        try:
+            pre_mode = _depth_preprocess_callable(depth_engine) is not None
+            batch = _effective_depth_batch_size(cfg.depth, depth_engine, pre_mode)
+            prefetch, workers = _effective_depth_prefetch(
+                cfg.depth, pre_mode, images
+            )
+            parts.append(
+                f"depth(batch={batch}, prefetch={prefetch}, "
+                f"decode_workers={workers}, "
+                f"write_workers={_effective_write_workers(cfg.depth)})"
+            )
+        except Exception:  # noqa: BLE001 - diagnostics must not break runs
+            pass
+    if detect_engine is not None:
+        try:
+            parts.append(
+                f"detect(image_batch={_auto_image_batch(cfg, detect_engine)})"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    if parts:
+        console.print("[dim]effective: " + "; ".join(parts) + "[/]")
+
+
 def run_pipeline(
     cfg: RunConfig,
     tasks: list[str] | None = None,
@@ -3195,10 +3361,14 @@ def run_pipeline(
         manifest.save()
 
     shard_note = f" | shard: [cyan]{shard_index + 1}/{shard_count}[/]" if shard_count > 1 else ""
+    depth_batch_display = (
+        str(cfg.depth.batch_size)
+        if "batch_size" in cfg.depth.model_fields_set else "auto"
+    )
     console.print(
         f"[bold]AssistLabel[/] | images: [cyan]{len(images)}[/] | tasks: [cyan]{','.join(tasks)}[/] "
-        f"| depth batch: [cyan]{cfg.depth.batch_size}[/] | source: [cyan]{cfg.download.source}[/] "
-        f"| resume: {resume}{shard_note}"
+        f"| depth batch: [cyan]{depth_batch_display}[/] | parallel: [cyan]{cfg.parallel_tasks}[/] "
+        f"| source: [cyan]{cfg.download.source}[/] | resume: {resume}{shard_note}"
     )
     columns = (
         TextColumn("[progress.description]{task.description}"),
@@ -3282,6 +3452,7 @@ def run_pipeline(
                     extra_params={
                         "prompt_batch": cfg.detect.prompt_batch,
                         "fast_preprocess": cfg.detect.fast_preprocess,
+                        "compile": cfg.detect.compile,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
                     announce=False,
@@ -3301,12 +3472,17 @@ def run_pipeline(
             t: [im for im in images if not (resume and manifest.is_done(str(im), t))]
             for t in tasks
         }
-        can_parallel = (
-            cfg.parallel_tasks
-            and len(tasks) == 2 and set(tasks) == {"depth", "detect"}
+        parallel_bridge = (
+            len(tasks) == 2 and set(tasks) == {"depth", "detect"}
             and not cfg.detect.fuse_depth
             and all(pending_by_task.get(t) for t in ("depth", "detect"))
         )
+        if not parallel_bridge:
+            can_parallel = False
+        elif cfg.parallel_tasks == "auto":
+            can_parallel = _auto_parallel_allowed(cfg, tasks, pending_by_task)
+        else:
+            can_parallel = bool(cfg.parallel_tasks)
         if can_parallel:
             # depth is CPU/write-heavy while detect is GPU-heavy; run both
             # phases concurrently (separate manifests entries are merged
@@ -3316,7 +3492,10 @@ def run_pipeline(
             depth_engine = _load_engine(
                 cfg, registry, cfg.depth.model, cfg.depth.device,
                 cfg.depth.half, cfg.download.source,
-                extra_params={"process_res": cfg.depth.process_res},
+                extra_params={
+                    "process_res": cfg.depth.process_res,
+                    "compile": cfg.depth.compile,
+                },
             )
             try:
                 detect_engine = _load_engine(
@@ -3325,6 +3504,7 @@ def run_pipeline(
                     extra_params={
                         "prompt_batch": cfg.detect.prompt_batch,
                         "fast_preprocess": cfg.detect.fast_preprocess,
+                        "compile": cfg.detect.compile,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
                 )
@@ -3332,6 +3512,10 @@ def run_pipeline(
                 if unload_engines:
                     unload_all_engines()
                 raise
+            _log_effective_phase(
+                cfg, depth_engine=depth_engine, detect_engine=detect_engine,
+                images=pending_by_task["depth"],
+            )
             shared_producer: _SharedDecodeProducer | None = None
             try:
                 cancel_event = threading.Event()
@@ -3484,7 +3668,10 @@ def run_pipeline(
                 engine = _load_engine(
                     cfg, registry, cfg.depth.model, cfg.depth.device,
                     cfg.depth.half, cfg.download.source,
-                    extra_params={"process_res": cfg.depth.process_res},
+                    extra_params={
+                        "process_res": cfg.depth.process_res,
+                        "compile": cfg.depth.compile,
+                    },
                 )
                 # High-VRAM cards can hold both models: overlap detect model
                 # loading with the depth phase instead of paying ~2s serially.
@@ -3513,12 +3700,19 @@ def run_pipeline(
                     extra_params={
                         "prompt_batch": cfg.detect.prompt_batch,
                         "fast_preprocess": cfg.detect.fast_preprocess,
+                        "compile": cfg.detect.compile,
                         "validate_prompts": list(cfg.detect.class_prompts.values()),
                     },
                 )
             else:
                 raise EngineError(f"Unknown task: {task}")
 
+            if task == "depth":
+                _log_effective_phase(
+                    cfg, depth_engine=engine, images=pending
+                )
+            else:
+                _log_effective_phase(cfg, detect_engine=engine)
             with Progress(*columns, console=console) as progress:
                 pid = progress.add_task(task, total=len(pending))
                 before_processed = report.processed

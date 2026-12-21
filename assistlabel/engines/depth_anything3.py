@@ -22,7 +22,10 @@ import types
 
 import numpy as np
 
-from ..core.engine import BaseEngine, DepthResult, EngineError
+from ..core.engine import (
+    BaseEngine, DepthResult, EngineError, compile_setting,
+    configure_compile_cache,
+)
 
 INSTALL_HINT = (
     "DA3 engine needs the official package:\n"
@@ -209,7 +212,8 @@ class DepthAnything3Engine(BaseEngine):
             "forward",
         )
         self._inline_ready = all(hasattr(self._model, name) for name in needed)
-        if _compile_enabled():
+        if compile_setting(self.params, _compile_enabled()):
+            configure_compile_cache()
             compiler = getattr(torch, "compile", None)
             if compiler is not None:
                 self._forward = _ShapeBucketCompiledForward(

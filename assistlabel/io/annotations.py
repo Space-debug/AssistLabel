@@ -42,6 +42,20 @@ LABELME_VERSION = "5.4.1"
 # faster to serialize/parse. Human-edited labelme files keep indentation.
 _COMPACT_JSON: dict[str, Any] = {"ensure_ascii": False, "separators": (",", ":")}
 
+try:  # optional 2-4x faster JSON encoder for polygon-heavy journals
+    import orjson as _orjson
+except Exception:  # noqa: BLE001 - stdlib fallback keeps zero extra deps
+    _orjson = None
+
+
+def _compact_dumps(obj: Any) -> str:
+    if _orjson is not None:
+        try:
+            return _orjson.dumps(obj).decode("utf-8")
+        except Exception:  # noqa: BLE001 - unsupported value types -> stdlib
+            pass
+    return json.dumps(obj, **_COMPACT_JSON)
+
 
 def _fragment_json(fragment: dict) -> str:
     """Serialize a journal fragment with ``annotations`` as the last key.
@@ -54,7 +68,7 @@ def _fragment_json(fragment: dict) -> str:
         ordered = {k: v for k, v in fragment.items() if k != "annotations"}
         ordered["annotations"] = fragment["annotations"]
         fragment = ordered
-    return json.dumps(fragment, **_COMPACT_JSON)
+    return _compact_dumps(fragment)
 
 
 def _parse_fragment_line(raw: bytes) -> dict:
@@ -887,7 +901,7 @@ def coco_write_from_fragments(
         durable=durable_writes_enabled(),
     ) as f:
         f.write('{"categories":')
-        f.write(json.dumps(categories, **_COMPACT_JSON))
+        f.write(_compact_dumps(categories))
         f.write(',"images":[')
         for i, name in enumerate(names):
             if lazy_images:
@@ -902,7 +916,7 @@ def coco_write_from_fragments(
             }
             if i:
                 f.write(",")
-            f.write(json.dumps(entry, **_COMPACT_JSON))
+            f.write(_compact_dumps(entry))
 
         f.write('],"annotations":[')
         ann_id = 1
@@ -921,7 +935,7 @@ def coco_write_from_fragments(
                 if not first:
                     f.write(",")
                 first = False
-                f.write(json.dumps(item, **_COMPACT_JSON))
+                f.write(_compact_dumps(item))
 
         f.write("]}")
 
@@ -993,12 +1007,12 @@ def coco_merge_fragments_streamed(
         durable=durable_writes_enabled(),
     ) as f:
         f.write('{"categories":')
-        f.write(json.dumps(categories, **_COMPACT_JSON))
+        f.write(_compact_dumps(categories))
         f.write(',"images":[')
         for i, im in enumerate(old_images):
             if i:
                 f.write(",")
-            f.write(json.dumps(im, **_COMPACT_JSON))
+            f.write(_compact_dumps(im))
         f.write('],"annotations":[')
         first = True
         next_ann_id = 1
@@ -1014,7 +1028,7 @@ def coco_merge_fragments_streamed(
             if not first:
                 f.write(",")
             first = False
-            f.write(json.dumps(value, **_COMPACT_JSON))
+            f.write(_compact_dumps(value))
             try:
                 ann_id = int(value.get("id", 0) or 0)
             except (TypeError, ValueError):
@@ -1032,13 +1046,13 @@ def coco_merge_fragments_streamed(
                 if not first:
                     f.write(",")
                 first = False
-                f.write(json.dumps(item, **_COMPACT_JSON))
+                f.write(_compact_dumps(item))
         f.write("]")
         for key, value in extra.items():
             f.write(",")
-            f.write(json.dumps(key, **_COMPACT_JSON))
+            f.write(_compact_dumps(key))
             f.write(":")
-            f.write(json.dumps(value, **_COMPACT_JSON))
+            f.write(_compact_dumps(value))
         f.write("}")
 
 

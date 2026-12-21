@@ -28,7 +28,7 @@ from .io.depth_io import imread_unchanged
 class Issue:
     image: str
     task: str
-    kind: str  # missing | corrupt | empty | mismatch | stale
+    kind: str  # missing | corrupt | empty | mismatch | stale | suspicious | invalid
     detail: str
 
 
@@ -117,6 +117,13 @@ def _verify_depth(cfg: RunConfig, key: str, rec: dict) -> list[Issue]:
     else:
         if not (raw > 0).any():
             issues.append(Issue(key, "depth", "empty", "all pixels invalid (0)"))
+        else:
+            invalid_ratio = 1.0 - float(np.count_nonzero(raw)) / float(max(raw.size, 1))
+            if invalid_ratio > 0.95:
+                issues.append(Issue(
+                    key, "depth", "suspicious",
+                    f"{invalid_ratio:.0%} pixels invalid (>95% sentinel threshold)",
+                ))
         depth_entry = rec.get("tasks", {}).get("depth", {})
         stored_h = depth_entry.get("depth_height")
         stored_w = depth_entry.get("depth_width")
@@ -136,15 +143,80 @@ def _verify_depth(cfg: RunConfig, key: str, rec: dict) -> list[Issue]:
 
 
 
+def _annotation_problems(
+    ann: dict, category_ids: set, dims: tuple[int, int] | None
+) -> list[str]:
+    """Lightweight structural/geometry validation for one COCO annotation."""
+    problems: list[str] = []
+    if category_ids:
+        cid = ann.get("category_id")
+        if cid not in category_ids:
+            problems.append(f"category_id {cid!r} not in categories")
+    bbox = ann.get("bbox")
+    if not isinstance(bbox, list) or len(bbox) != 4:
+        problems.append("bbox must be a 4-element list")
+    else:
+        try:
+            x, y, bw, bh = (float(v) for v in bbox)
+            vals = np.asarray([x, y, bw, bh], dtype=np.float64)
+            if not np.isfinite(vals).all():
+                problems.append("bbox contains non-finite values")
+            elif bw <= 0 or bh <= 0:
+                problems.append(f"bbox has non-positive size ({bw:g}x{bh:g})")
+            else:
+                if x < -0.5 or y < -0.5:
+                    problems.append("bbox starts outside image")
+                if dims is not None and dims[0] > 0 and dims[1] > 0:
+                    w, h = dims
+                    if x + bw > w + 1.0 or y + bh > h + 1.0:
+                        problems.append("bbox extends outside image")
+        except (TypeError, ValueError):
+            problems.append("bbox is not numeric")
+    seg = ann.get("segmentation")
+    if isinstance(seg, dict):
+        size = seg.get("size")
+        counts = seg.get("counts")
+        if not (
+            isinstance(size, list) and len(size) == 2
+            and isinstance(counts, (str, list))
+        ):
+            problems.append("invalid RLE segmentation")
+    elif isinstance(seg, list):
+        if seg:
+            for poly in seg:
+                if not isinstance(poly, list) or len(poly) < 6 or len(poly) % 2:
+                    problems.append("invalid polygon segmentation")
+                    break
+        # empty list is tolerated for legacy/box-only entries
+    else:
+        problems.append("missing segmentation")
+    score = ann.get("score")
+    if score is not None:
+        try:
+            if not np.isfinite(float(score)):
+                problems.append("score is not finite")
+        except (TypeError, ValueError):
+            problems.append("score is not numeric")
+    area = ann.get("area")
+    if area is not None:
+        try:
+            if float(area) < 0:
+                problems.append("negative area")
+        except (TypeError, ValueError):
+            problems.append("area is not numeric")
+    return problems
+
+
 def _verify_detect_all(
     cfg: RunConfig, records: list[tuple[str, dict]], workers: int = 1
 ) -> list[Issue]:
     """Validate every done detect record against one in-memory COCO load.
 
     Loading annotations.json once (instead of once per image) keeps verify
-    O(N) on large datasets; each record is also checked for presence and
-    annotation count, which the old global-only check missed. Source-image
-    hashes are re-read in parallel when ``workers > 1`` (order preserved).
+    O(N) on large datasets; each record is also checked for presence,
+    annotation count, and lightweight annotation structure/geometry
+    (category id, bbox bounds, segmentation shape, score/area types).
+    Source-image hashes are re-read in parallel when ``workers > 1``.
     """
     out_dir = Path(cfg.dataset.out_dir)
     cj = out_dir / "annotations.json"
@@ -152,24 +224,52 @@ def _verify_detect_all(
         return [Issue(key, "detect", "missing", f"{cj.name} not found")
                 for key, _rec in records]
     images_by_name: dict = {}
+    dims_by_id: dict = {}
+    category_ids: set = set()
+    invalid_by_image: dict = {}
     ann_counts: Counter = Counter()
     annotations_is_list = False
     has_categories = False
+
+    def _note_invalid(iid, msg: str) -> None:
+        bucket = invalid_by_image.setdefault(iid, [])
+        if len(bucket) < 4:
+            bucket.append(msg)
+
     try:
         for event, section, value in iter_coco(cj):
             if section == "categories":
-                if event == "item" or (event == "value" and value):
+                if event == "item" and isinstance(value, dict):
+                    has_categories = True
+                    cid = value.get("id")
+                    if cid is not None:
+                        category_ids.add(cid)
+                elif event == "value" and value:
                     has_categories = True
             elif section == "images":
                 if event == "item" and isinstance(value, dict):
                     images_by_name[value.get("file_name")] = value
+                    iid = value.get("id")
+                    try:
+                        dims_by_id[iid] = (
+                            int(value.get("width", 0)),
+                            int(value.get("height", 0)),
+                        )
+                    except (TypeError, ValueError):
+                        dims_by_id[iid] = (0, 0)
             elif section == "annotations":
                 if event == "array_start":
                     annotations_is_list = True
                 elif event == "item":
                     if not isinstance(value, dict):
                         raise ValueError("COCO annotation entry is not an object")
-                    ann_counts[value.get("image_id")] += 1
+                    iid = value.get("image_id")
+                    ann_counts[iid] += 1
+                    problems = _annotation_problems(
+                        value, category_ids, dims_by_id.get(iid)
+                    )
+                    for problem in problems:
+                        _note_invalid(iid, problem)
                 elif event == "value":
                     annotations_is_list = False
     except (ValueError, OSError) as exc:
@@ -232,6 +332,13 @@ def _verify_detect_all(
         stale_issue = stale_by_idx.get(i)
         if stale_issue is not None:
             issues.append(stale_issue)
+        invalid = invalid_by_image.get(image.get("id"))
+        if invalid:
+            extra = len(invalid) - 3
+            detail = "; ".join(invalid[:3])
+            if extra > 0:
+                detail += f"; ... (+{extra} more)"
+            issues.append(Issue(key, "detect", "invalid", detail))
     return issues
 
 

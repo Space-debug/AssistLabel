@@ -20,7 +20,10 @@ from typing import Any
 
 import numpy as np
 
-from ..core.engine import BaseEngine, Detection, EngineError, weight_dtype
+from ..core.engine import (
+    BaseEngine, Detection, EngineError, compile_setting,
+    configure_compile_cache, weight_dtype,
+)
 from ..core.geometry import nms_boxes
 
 MASK_CHUNK = 8  # survivors upsampled/transferred per batch (bounds GPU peak)
@@ -330,7 +333,8 @@ class Sam3Engine(BaseEngine):
         self._fast_vision_repeat = self._install_fast_mask_decoder()
         raw_vision_fn = self._model.get_vision_features
         self._vision_features = raw_vision_fn
-        if _compile_enabled():
+        if compile_setting(self.params, _compile_enabled()):
+            configure_compile_cache()
             compiler = getattr(torch, "compile", None)
             if compiler is not None:
                 self._vision_features = _ShapeBucketCompiledCall(
