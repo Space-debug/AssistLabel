@@ -87,8 +87,12 @@ def draw_detections(
         overlay = canvas.copy()
         for det in detections:
             if det.mask is not None:
-                overlay[det.mask > 0] = _color_for_class(det.label, class_ids)
-        canvas = cv2.addWeighted(overlay, alpha, canvas, 1 - alpha, 0)
+                mask = np.asarray(det.mask)
+                region = mask if mask.dtype == np.bool_ else mask > 0
+                overlay[region] = _color_for_class(det.label, class_ids)
+        # Blend in place so only two full-frame buffers exist at peak
+        # (previously canvas copy + overlay copy + addWeighted output).
+        cv2.addWeighted(overlay, alpha, canvas, 1 - alpha, 0, dst=canvas)
 
     for det in detections:
         color = _color_for_class(det.label, class_ids)

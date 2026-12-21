@@ -163,22 +163,29 @@ class Manifest:
 
     def save(self) -> None:
         """Atomically compact all records into one line per image."""
-        # serialize records under the lock (mark() runs on write-pool threads),
-        # then write the lines out — file I/O stays outside the critical section
+        # Stream records to the temp file instead of joining all serialized
+        # lines into one big string (hundreds of MB on million-image sets).
+        # Serialization stays under the lock because mark() runs on write-pool
+        # threads; the lock is only held for one compaction write.
         with self._mu:
-            lines = [json.dumps(rec, ensure_ascii=False) for rec in self.records.values()]
             snapshot_dirty = set(self._dirty)
             self._dirty.clear()
-        try:
-            with atomic_write(
-                self.path, prefix=".manifest_", suffix=".tmp",
-                durable=durable_writes_enabled(),
-            ) as f:
-                f.write("\n".join(lines) + ("\n" if lines else ""))
-        except BaseException:
-            with self._mu:
+            try:
+                with atomic_write(
+                    self.path, prefix=".manifest_", suffix=".tmp",
+                    durable=durable_writes_enabled(),
+                ) as f:
+                    first = True
+                    for rec in self.records.values():
+                        if not first:
+                            f.write("\n")
+                        f.write(json.dumps(rec, ensure_ascii=False))
+                        first = False
+                    if not first:
+                        f.write("\n")
+            except BaseException:
                 self._dirty |= snapshot_dirty
-            raise
+                raise
         self._last_save = time.monotonic()
 
     def _append_dirty(self, lines: list[str]) -> None:

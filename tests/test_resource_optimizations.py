@@ -1,0 +1,280 @@
+"""Regression tests for memory/CPU resource optimizations."""
+
+import os
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+import yaml
+
+from assistlabel.core.config import RunConfig, load_run_config
+from assistlabel.core.engine import Detection
+from assistlabel.io.annotations import (
+    MergedFragmentStore,
+    apply_fragments_to_coco,
+    coco_empty_store,
+    coco_write_from_fragments,
+    fragment_store_append,
+    fragment_store_append_many,
+    fragment_store_lazy,
+    fragment_store_rewrite,
+)
+from assistlabel.io.dataset import file_hash
+from assistlabel.runner import (
+    _DecodeProducer,
+    _auto_detect_batching,
+    _can_preload_detect,
+    _effective_write_workers,
+    _read_image_rgb,
+    _read_image_rgb_and_hash,
+    make_detect_writer,
+)
+
+
+def _write_png(path, h=8, w=10, seed=0):
+    rng = np.random.default_rng(seed)
+    img = rng.integers(0, 255, (h, w, 3), dtype=np.uint8)
+    cv2.imwrite(str(path), img)
+    return img
+
+
+def test_decode_hash_matches_file_hash_and_rgb_order(tmp_path):
+    p = tmp_path / "blue.png"
+    bgr = np.zeros((4, 4, 3), np.uint8)
+    bgr[:, :, 0] = 255  # OpenCV BGR: pure blue
+    cv2.imwrite(str(p), bgr)
+    rgb, digest = _read_image_rgb_and_hash(p)
+    assert digest == file_hash(p)
+    assert rgb.shape == (4, 4, 3)
+    assert tuple(rgb[0, 0]) == (0, 0, 255)  # RGB order
+    assert np.array_equal(rgb, _read_image_rgb(p))
+
+
+def test_decode_producer_parallel_preserves_order_and_stops(tmp_path):
+    paths = []
+    for i in range(5):
+        p = tmp_path / f"img{i}.png"
+        _write_png(p, seed=i)
+        paths.append(p)
+    producer = _DecodeProducer(paths, maxsize=2, workers=3)
+    seen = []
+    while True:
+        item = producer.q.get(timeout=5)
+        if item is producer.sentinel:
+            break
+        path, rgb, err, digest = item
+        assert err is None and rgb is not None
+        assert digest == file_hash(path)
+        seen.append(path)
+    assert seen == paths
+    producer._thread.join(timeout=2)
+    assert not producer._thread.is_alive()
+
+    # stop must let a producer blocked on a full queue terminate cleanly
+    many = [paths[0]] * 100
+    p2 = _DecodeProducer(many, maxsize=1, workers=2)
+    p2.stop()
+    p2._thread.join(timeout=5)
+    assert not p2._thread.is_alive()
+
+
+def test_append_many_positions_and_single_fsync(tmp_path, monkeypatch):
+    calls = []
+    orig = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (calls.append(fd), orig(fd))[1])
+    journal = tmp_path / "annotations.jsonl"
+    frags = [
+        {"image": {"file_name": f"a{i}.png", "width": 10 + i, "height": 20}, "annotations": []}
+        for i in range(3)
+    ]
+    positions = fragment_store_append_many(journal, frags, durable=True)
+    assert len(calls) == 1 and len(positions) == 3
+    store = fragment_store_lazy(journal)
+    for i, frag in enumerate(frags):
+        name = f"a{i}.png"
+        assert store[name] == frag
+        assert store.image_info(name)["width"] == 10 + i
+    assert [n for n, _ in store.iter_fragments_sorted()] == ["a0.png", "a1.png", "a2.png"]
+
+
+def test_lazy_fragment_store_filtering_and_streaming_coco(tmp_path):
+    journal = tmp_path / "annotations.jsonl"
+    names = sorted(["a.png", "b.png", "c.png"])
+    frags = {
+        n: {
+            "image": {"file_name": n, "width": 8, "height": 6},
+            "annotations": [{
+                "category_id": 1, "segmentation": [], "bbox": [0, 0, 1, 1],
+                "area": 1, "iscrowd": 0, "score": 0.9,
+            }],
+            "ontology_hash": "h",
+        }
+        for n in names
+    }
+    for n in names:
+        fragment_store_append(journal, frags[n])
+    # duplicate later line for a.png must win
+    newest = dict(frags["a.png"])
+    newest["annotations"] = []
+    fragment_store_append(journal, newest)
+
+    store = fragment_store_lazy(journal)
+    assert sorted(store) == names
+    assert store["a.png"]["annotations"] == []
+    assert len(store) == 3
+
+    # stale ontology filtering drops old-hash (and legacy None) on redo
+    old = {
+        "image": {"file_name": "old.png", "width": 8, "height": 6},
+        "annotations": [], "ontology_hash": "old",
+    }
+    fragment_store_append(journal, old)
+    filtered = fragment_store_lazy(journal, ontology_hash="h", drop_stale=True)
+    assert "old.png" not in filtered and "old.png" in filtered.stale_names
+    assert sorted(filtered) == names
+
+    cats = [{"id": 1, "name": "car", "supercategory": ""}]
+    out_lazy = tmp_path / "lazy.json"
+    coco_write_from_fragments(out_lazy, store, cats)
+    coco_ref = coco_empty_store(["car"])
+    apply_fragments_to_coco(coco_ref, {n: store[n] for n in names})
+    assert __import__("json").loads(out_lazy.read_text(encoding="utf-8")) == coco_ref
+
+    # compaction rewrites one line per unique image, readable via lazy store
+    fragment_store_rewrite(journal, store)
+    compacted = [l for l in journal.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(compacted) == 3
+    assert fragment_store_lazy(journal)["b.png"] == frags["b.png"]
+
+
+def test_merged_fragment_store_reads_multiple_journals(tmp_path):
+    shard_a = tmp_path / "a" / "annotations.jsonl"
+    shard_b = tmp_path / "b" / "annotations.jsonl"
+    fa = {"image": {"file_name": "a.png", "width": 8, "height": 6}, "annotations": []}
+    fb = {"image": {"file_name": "b.png", "width": 8, "height": 6}, "annotations": []}
+    fb2 = {"image": {"file_name": "b.png", "width": 9, "height": 7}, "annotations": []}
+    fragment_store_append(shard_a, fa)
+    fragment_store_append(shard_b, fb)
+    fragment_store_append(shard_b, fb2)  # later line wins
+    sa = fragment_store_lazy(shard_a)
+    sb = fragment_store_lazy(shard_b)
+    merged = MergedFragmentStore()
+    for n in sa:
+        merged.put_lazy(n, sa)
+    for n in sb:
+        merged.put_lazy(n, sb)
+    assert sorted(merged) == ["a.png", "b.png"]
+    assert merged["a.png"] == fa
+    assert merged["b.png"] == fb2
+    assert merged.image_info("b.png")["width"] == 9
+
+
+def test_make_detect_writer_accepts_size_tuple(tmp_path):
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(tmp_path / "raw"), "out_dir": str(tmp_path / "out")},
+        "detect": {"classes": {"car": "car"}},
+    })
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "out").mkdir()
+    writer = make_detect_writer(
+        cfg, prompts_by_class=[("car", "car")], class_ids={"car": 1},
+        conf_by_class={"car": 0.5},
+    )
+    h, w = 16, 20
+    rgb = np.zeros((h, w, 3), np.uint8)
+    mask = np.zeros((h, w), bool)
+    mask[2:8, 3:9] = True
+
+    def dets():
+        return [Detection(label="car", score=0.9, box=(3, 2, 9, 8), mask=mask.copy())]
+
+    p = tmp_path / "raw" / "img.png"
+    a = writer(p, rgb, dets())
+    b = writer(p, (h, w), dets())
+    assert a == b and a["image"]["height"] == h and a["image"]["width"] == w
+
+
+def test_effective_write_workers_and_preload_vram(tmp_path):
+    explicit_path = tmp_path / "run_explicit.yaml"
+    explicit_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+        "depth": {"write_workers": 3},
+        "detect": {"write_workers": 2},
+    }), encoding="utf-8")
+    cfg = load_run_config(explicit_path)
+    assert _effective_write_workers(cfg.depth) == 3
+    assert _effective_write_workers(cfg.detect) == 2
+
+    auto_path = tmp_path / "run_auto.yaml"
+    auto_path.write_text(yaml.safe_dump({
+        "dataset": {"image_dir": "raw", "out_dir": "out"},
+    }), encoding="utf-8")
+    cfg2 = load_run_config(auto_path)
+    assert _effective_write_workers(cfg2.depth) == max(2, min(8, (os.cpu_count() or 4) // 2))
+
+    def fake_engine(total_gb, free_gb=None):
+        cuda = SimpleNamespace(
+            get_device_properties=lambda dev: SimpleNamespace(
+                total_memory=int(total_gb * 1024 ** 3)
+            ),
+        )
+        if free_gb is not None:
+            cuda.mem_get_info = lambda dev: (int(free_gb * 1024 ** 3), int(total_gb * 1024 ** 3))
+        return SimpleNamespace(_torch=SimpleNamespace(cuda=cuda), device="cuda")
+
+    assert _can_preload_detect(fake_engine(16, 12)) is False
+    assert _can_preload_detect(fake_engine(80, 4)) is False
+    assert _can_preload_detect(fake_engine(80, 20)) is True
+    # no torch handle (mock engines) falls back to total memory
+    assert _can_preload_detect(SimpleNamespace(_torch=None, device="cpu")) is False
+
+
+def test_group_vision_broadcasts_only_detr_level_in_fast_mode():
+    class _Arr:
+        def __init__(self, n):
+            self.n = n
+
+        def __getitem__(self, sl):
+            return _Arr(len(range(*sl.indices(self.n))))
+
+        def repeat_interleave(self, count, dim=0):
+            return _Arr(self.n * count)
+
+    from assistlabel.engines.sam3 import Sam3Engine
+
+    engine = Sam3Engine()
+    engine._fast_vision_repeat = True
+    vision = SimpleNamespace(
+        fpn_hidden_states=[_Arr(3) for _ in range(4)],
+        fpn_position_encoding=[_Arr(3) for _ in range(4)],
+    )
+    out = engine._group_vision(vision, 0, 2, 4)
+    assert [x.n for x in out.fpn_hidden_states] == [2, 2, 8, 2]
+    assert [x.n for x in out.fpn_position_encoding] == [2, 2, 8, 2]
+    # single image, single prompt stays zero-copy slices
+    out1 = engine._group_vision(vision, 1, 2, 1)
+    assert [x.n for x in out1.fpn_hidden_states] == [1, 1, 1, 1]
+    engine._fast_vision_repeat = False
+    out2 = engine._group_vision(vision, 0, 2, 3)
+    assert [x.n for x in out2.fpn_hidden_states] == [6, 6, 6, 6]
+
+
+def test_auto_detect_batching_keeps_decode_batch_bounded(tmp_path):
+    cfg = RunConfig.model_validate({
+        "dataset": {"image_dir": str(tmp_path / "raw"), "out_dir": str(tmp_path / "out")},
+        "detect": {"classes": {"car": "car"}},
+    })
+
+    def engine(mem_gb, params):
+        fake_torch = SimpleNamespace(
+            cuda=SimpleNamespace(get_device_properties=lambda dev: SimpleNamespace(
+                total_memory=int(mem_gb * 1024 ** 3)
+            ))
+        )
+        return SimpleNamespace(_torch=fake_torch, device="cuda", params=params)
+
+    e = engine(80, {"prompt_batch": 8})
+    _auto_detect_batching(cfg, e, 22)
+    assert e.params["decode_batch"] == 16
+    assert e.params["prompt_batch"] == 22

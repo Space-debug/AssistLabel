@@ -71,6 +71,23 @@ def polygon_area(poly: np.ndarray) -> float:
     return float(0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
 
 
+def _mask_to_u8(mask: np.ndarray) -> np.ndarray:
+    """uint8 view/copy for cv2.findContours avoiding bool->bool->uint8 copies.
+
+    A contiguous bool array and a uint8 array have the same one-byte layout
+    with values 0/1, so ``view`` is zero-copy; OpenCV only reads the buffer
+    and treats any non-zero as foreground.
+    """
+    arr = np.asarray(mask)
+    if arr.dtype == np.bool_:
+        if not arr.flags["C_CONTIGUOUS"]:
+            arr = np.ascontiguousarray(arr)
+        return arr.view(np.uint8)
+    if arr.dtype == np.uint8:
+        return np.ascontiguousarray(arr)
+    return (arr > 0).astype(np.uint8)
+
+
 def mask_to_polygons(
     mask: np.ndarray,
     epsilon_ratio: float = 0.002,
@@ -88,7 +105,7 @@ def mask_to_polygons(
     - If simplification leaves more than ``max_points`` vertices, the polygon
       is re-simplified with progressively larger epsilon.
     """
-    mask_u8 = (np.asarray(mask) > 0).astype(np.uint8)
+    mask_u8 = _mask_to_u8(mask)
     contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not contours:
         return []
@@ -122,7 +139,7 @@ def mask_to_ultralytics_polygons(mask: np.ndarray) -> list[np.ndarray]:
     Douglas-Peucker simplification or component filtering.
     """
     contours, _ = cv2.findContours(
-        (np.asarray(mask) > 0).astype(np.uint8),
+        _mask_to_u8(mask),
         cv2.RETR_EXTERNAL,
         cv2.CHAIN_APPROX_SIMPLE,
     )

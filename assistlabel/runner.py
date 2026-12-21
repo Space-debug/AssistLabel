@@ -54,6 +54,7 @@ from .core.registry import ModelRegistry
 from .engines.mock import MockDepthEngine, MockDetectEngine
 from .fusion.box_depth import annotate_detections_with_depth
 from .io.annotations import (
+    MergedFragmentStore,
     apply_fragments_to_coco,
     coco_header_streamable,
     coco_load,
@@ -101,6 +102,39 @@ _FATAL_CUDA_MARKERS = (
     "uncorrectable ecc",
     "misaligned address",
 )
+
+
+def _effective_write_workers(depth_or_detect_cfg: Any) -> int:
+    """Explicit write_workers wins; otherwise scale with CPU cores.
+
+    PNG/RLE encoding is CPU-bound, so the fixed default of 4 leaves most of a
+    many-core host idle. Cap at 8 to bound per-thread image buffers.
+    """
+    if "write_workers" in getattr(depth_or_detect_cfg, "model_fields_set", set()):
+        return max(1, int(depth_or_detect_cfg.write_workers))
+    cpu = os.cpu_count() or 4
+    return max(2, min(8, cpu // 2))
+
+
+def _set_cv2_threads(n: int) -> int | None:
+    """Limit OpenCV's internal worker pool to avoid N threads x M cores
+    oversubscription when our own decode/write pools run concurrently."""
+    try:
+        prev = int(cv2.getNumThreads())
+        if prev != n:
+            cv2.setNumThreads(n)
+        return prev
+    except Exception:  # noqa: BLE001 - optional OpenCV API
+        return None
+
+
+def _restore_cv2_threads(prev: int | None) -> None:
+    if prev is None:
+        return
+    try:
+        cv2.setNumThreads(prev)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _is_disk_full_error(exc: BaseException) -> bool:
@@ -510,13 +544,16 @@ class _DepthPhase:
         self.write = make_depth_writer(cfg)
         self.batch_size = max(1, cfg.depth.batch_size)
         self.phase_failed = 0
+        self.write_workers = _effective_write_workers(cfg.depth)
+        concurrent = self.write_workers > 1 or cfg.depth.prefetch_workers > 1
+        self._prev_cv2_threads = _set_cv2_threads(1) if concurrent else None
         self.producer = _DecodeProducer(
             images, cfg.depth.prefetch, cfg.depth.prefetch_workers
         )
         self.q = self.producer.q
         self.sentinel = self.producer.sentinel
         self.write_pool = ThreadPoolExecutor(
-            max_workers=max(1, cfg.depth.write_workers)
+            max_workers=self.write_workers
         )
         self.prev_futs: list[Future] = []
         self.runtime_batch = self.batch_size  # halved on OOM for the rest of the run
@@ -656,6 +693,7 @@ class _DepthPhase:
             self.write_pool.shutdown(wait=True)
             self._drain()
             self.clear_warmup()
+            _restore_cv2_threads(self._prev_cv2_threads)
         return self.phase_failed
 
 
@@ -698,7 +736,8 @@ def _seg_to_mask(seg, h: int, w: int) -> np.ndarray | None:
         for poly in seg:
             pts = np.asarray(poly, dtype=np.int32).reshape(-1, 2)
             cv2.fillPoly(m, [pts], 1)
-        return m.astype(bool)
+        # uint8 0/1 buffer -> bool view without an extra full-resolution copy
+        return m.view(np.bool_)
     return None
 
 
@@ -1437,16 +1476,19 @@ class _DetectPhase:
         self.write = make_detect_writer(
             cfg, self.prompts_by_class, self.class_ids, self.conf_by_class
         )
+        self.write_workers = _effective_write_workers(cfg.detect)
+        concurrent = self.write_workers > 1 or cfg.detect.prefetch_workers > 1
+        self._prev_cv2_threads = _set_cv2_threads(1) if concurrent else None
         self.producer = _DecodeProducer(
             images, cfg.detect.prefetch, cfg.detect.prefetch_workers
         )
         self.q = self.producer.q
         self.sentinel = self.producer.sentinel
         self.write_pool = ThreadPoolExecutor(
-            max_workers=max(1, cfg.detect.write_workers)
+            max_workers=self.write_workers
         )
         self.futs: list[Future] = []
-        self.max_pending_writes = max(2, max(1, cfg.detect.write_workers) * 2)
+        self.max_pending_writes = max(2, self.write_workers * 2)
         self.detect_seconds: dict[str, float] = {}
         # populated by the decode producer and consumed at ingest so the main
         # thread never re-opens source images just to compute their hash
@@ -1719,24 +1761,27 @@ class _DetectPhase:
             # also runs on Ctrl+C: stop background threads, finish outstanding
             # writes and publish journal
             try:
-                self._prep_stop.set()
-                self.producer.stop()
-                if self._prep_thread is not None:
-                    self._prep_thread.join(timeout=1.0)
-                    self._prep_thread = None
-                self.write_pool.shutdown(wait=True)
-                if self.futs:
-                    self._ingest(self.futs)
-                    self.futs.clear()
-                self._persist_coco()
-            except Exception as cleanup_exc:
-                if pending_exc is None:
-                    raise
-                # don't mask the original error (e.g. fatal CUDA / Ctrl+C) with
-                # a secondary persist failure; still surface it for diagnosis
-                console.print(
-                    f"[yellow]detect: cleanup after abort failed: {cleanup_exc}[/]"
-                )
+                try:
+                    self._prep_stop.set()
+                    self.producer.stop()
+                    if self._prep_thread is not None:
+                        self._prep_thread.join(timeout=1.0)
+                        self._prep_thread = None
+                    self.write_pool.shutdown(wait=True)
+                    if self.futs:
+                        self._ingest(self.futs)
+                        self.futs.clear()
+                    self._persist_coco()
+                except Exception as cleanup_exc:
+                    if pending_exc is None:
+                        raise
+                    # don't mask the original error (e.g. fatal CUDA / Ctrl+C) with
+                    # a secondary persist failure; still surface it for diagnosis
+                    console.print(
+                        f"[yellow]detect: cleanup after abort failed: {cleanup_exc}[/]"
+                    )
+            finally:
+                _restore_cv2_threads(self._prev_cv2_threads)
         return self.phase_failed
 
 
@@ -2209,7 +2254,7 @@ def merge_shards(
     manifest = Manifest(manifest_path, lock=True, lock_timeout=lock_timeout)
     merged_manifest = 0
     depth_merged = 0
-    fragments: dict[str, dict] = {}
+    fragments = MergedFragmentStore()
     skipped_stale = 0
     try:
         for shard in dirs:
@@ -2231,38 +2276,55 @@ def merge_shards(
         # detect journal / COCO fragments (root + shards filtered by ontology)
         root_coco_path = root / "annotations.json"
         root_journal = fragment_store_path(root_coco_path)
-        root_frags = fragment_store_load(root_journal)
-        if not root_frags and root_coco_path.exists():
-            try:
-                root_frags = _fragments_from_coco(coco_load(root_coco_path))
-            except (json.JSONDecodeError, OSError):
-                root_frags = {}
         current_hash = _ontology_hash(cfg)
         current_order_hash = _ontology_order_hash(cfg)
-        for name, frag in root_frags.items():
-            h = frag.get("ontology_hash")
-            order_h = frag.get("ontology_order_hash")
-            if h not in (None, current_hash) or (
-                order_h is not None and order_h != current_order_hash
-            ):
-                skipped_stale += 1
-                continue
-            fragments[name] = frag
-        for shard in dirs:
-            for name, frag in _shard_fragments(shard).items():
-                h = frag.get("ontology_hash")
-                order_h = frag.get("ontology_order_hash")
-                if h not in (None, current_hash) or (
-                    order_h is not None and order_h != current_order_hash
+
+        def _allowed(h, order_h) -> bool:
+            return h in (None, current_hash) and (
+                order_h is None or order_h == current_order_hash
+            )
+
+        def _add_lazy(store) -> None:
+            nonlocal skipped_stale
+            for name in store:
+                ont, order, *_meta = store.entry_meta(name)
+                if not _allowed(ont, order):
+                    skipped_stale += 1
+                    continue
+                fragments.put_lazy(name, store)
+
+        def _add_dict(frags: dict[str, dict]) -> None:
+            nonlocal skipped_stale
+            for name, frag in frags.items():
+                if not _allowed(
+                    frag.get("ontology_hash"), frag.get("ontology_order_hash")
                 ):
                     skipped_stale += 1
                     continue
-                fragments[name] = frag
-        if fragments:
-            fragment_store_rewrite(root_journal, fragments)
+                fragments.put_fragment(name, frag)
+
+        root_store = fragment_store_lazy(root_journal)
+        if len(root_store):
+            _add_lazy(root_store)
+        elif root_coco_path.exists():
+            try:
+                _add_dict(_fragments_from_coco(coco_load(root_coco_path)))
+            except (json.JSONDecodeError, OSError):
+                pass
+        for shard in dirs:
+            shard_store = fragment_store_lazy(shard / "annotations.jsonl")
+            if len(shard_store):
+                _add_lazy(shard_store)
+            else:
+                _add_dict(_shard_fragments(shard))
+        if len(fragments):
+            # Write the aggregate before compacting the journal: merged lazy
+            # entries for existing root fragments point at byte offsets in the
+            # current root journal, which a rewrite would invalidate.
             coco_write_from_fragments(
                 root_coco_path, fragments, _detect_categories(cfg)
             )
+            fragment_store_rewrite(root_journal, fragments)
             _write_classes_txt(cfg)
 
         # depth PNGs: hard-link into root/depth (fallback copy across volumes)
