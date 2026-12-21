@@ -72,6 +72,11 @@ def _fragment_json(fragment: dict) -> str:
     return _compact_dumps(fragment)
 
 
+def fragment_line_bytes(fragment: dict) -> bytes:
+    """One journal line (JSON + newline) encoded for append_many_raw."""
+    return (_fragment_json(fragment) + "\n").encode("utf-8")
+
+
 def _parse_fragment_line(raw: bytes) -> dict:
     """Parse a journal line, using the metadata prefix when ``annotations`` is last."""
     stripped = raw.rstrip()
@@ -305,6 +310,19 @@ class FragmentJournalWriter:
     ) -> list[tuple[int, int]]:
         if not fragments:
             return []
+        lines = [fragment_line_bytes(fragment) for fragment in fragments]
+        return self.append_many_raw(lines, durable=durable)
+
+    def append_many_raw(
+        self, lines: list[bytes], *, durable: bool = False
+    ) -> list[tuple[int, int]]:
+        """Append pre-encoded journal lines (one newline-terminated line each).
+
+        Lets write-pool workers perform JSON serialization off the single
+        ingest thread; ingest only handles ordered append + fsync + manifest.
+        """
+        if not lines:
+            return []
         if self._fh is None:
             self._open()
         positions: list[tuple[int, int]] = []
@@ -312,8 +330,8 @@ class FragmentJournalWriter:
             if self._needs_newline:
                 self._fh.write(b"\n")
                 self._needs_newline = False
-            for fragment in fragments:
-                line = (_fragment_json(fragment) + "\n").encode("utf-8")
+            for raw in lines:
+                line = raw if raw.endswith(b"\n") else raw + b"\n"
                 start = self._fh.tell()
                 self._fh.write(line)
                 positions.append((start, len(line)))
@@ -1560,6 +1578,66 @@ def _write_ultralytics_image(
         shutil.copy2(src_img, dst_img)
 
 
+class _SplitAssigner:
+    """Deterministic class-aware train/val split assignment.
+
+    Ensures each class appearing in the dataset is represented in train and
+    (when split < 1 and there are enough images) val before falling back to a
+    global quota, while keeping the result independent of worker count.
+    """
+
+    def __init__(self, split: float, seed: int):
+        self.split = max(0.0, min(1.0, float(split)))
+        self.rng = random.Random(seed)
+        self.total = 0
+        self.train_total = 0
+        self.train_counts: dict = {}
+        self.val_counts: dict = {}
+
+    def assign(self, anns: list[dict]) -> str:
+        self.total += 1
+        if self.split >= 1.0:
+            bucket = "train"
+        elif self.split <= 0.0:
+            bucket = "val"
+        else:
+            classes = {
+                a.get("category_id") for a in anns
+                if isinstance(a, dict) and a.get("category_id") is not None
+            }
+            if not classes:
+                bucket = "train" if self.rng.random() < self.split else "val"
+            else:
+                missing_train = any(
+                    self.train_counts.get(c, 0) == 0 for c in classes
+                )
+                missing_val = any(
+                    self.val_counts.get(c, 0) == 0 for c in classes
+                )
+                if missing_train:
+                    bucket = "train"
+                elif missing_val:
+                    bucket = "val"
+                else:
+                    bucket = (
+                        "train"
+                        if self.train_total < self.split * self.total
+                        else "val"
+                    )
+        if bucket == "train":
+            self.train_total += 1
+            for a in anns:
+                if isinstance(a, dict) and a.get("category_id") is not None:
+                    c = a.get("category_id")
+                    self.train_counts[c] = self.train_counts.get(c, 0) + 1
+        else:
+            for a in anns:
+                if isinstance(a, dict) and a.get("category_id") is not None:
+                    c = a.get("category_id")
+                    self.val_counts[c] = self.val_counts.get(c, 0) + 1
+        return bucket
+
+
 def _export_ultralytics_full(
     coco_json: str | Path, out_dir: Path, image_dir: Path,
     split: float, seed: int, copy_fallback: bool,
@@ -1575,17 +1653,16 @@ def _export_ultralytics_full(
     anns_by_image: dict[int, list[dict]] = {}
     for ann in coco.get("annotations", []):
         anns_by_image.setdefault(ann["image_id"], []).append(ann)
-    rng = random.Random(seed)
+    assigner = _SplitAssigner(split, seed)
     stats = {"train": 0, "val": 0}
     jobs_list = []
     for im in coco.get("images", []):
         src_img = resolve_image_path(image_dir, im.get("file_name", ""))
         if src_img is None or not src_img.exists():
             continue  # never emit label sidecars for missing source images
-        bucket = "train" if rng.random() < split else "val"
-        jobs_list.append(
-            (im, anns_by_image.get(im["id"], []), src_img, bucket)
-        )
+        anns = anns_by_image.get(im["id"], [])
+        bucket = assigner.assign(anns)
+        jobs_list.append((im, anns, src_img, bucket))
 
     def job(item):
         im, anns, src_img, bucket = item
@@ -1644,18 +1721,17 @@ def export_ultralytics(
     _reset_ultralytics_dirs(out_dir)
     cats = {c["id"]: c["name"] for c in categories if isinstance(c, dict)}
     yolo_id = _write_ultralytics_meta(out_dir, cats)
-    rng = random.Random(seed)
+    assigner = _SplitAssigner(split, seed)
     plan: dict = {}
-    plan_order: list[tuple[dict, Path, str]] = []
+    plan_order: list[tuple[dict, Path]] = []
     for im in images:
         if not isinstance(im, dict):
             continue
         src_img = resolve_image_path(image_dir, im.get("file_name", ""))
         if src_img is None or not src_img.exists():
             continue
-        bucket = "train" if rng.random() < split else "val"
-        plan[im.get("id")] = (im, src_img, bucket)
-        plan_order.append((im, src_img, bucket))
+        plan[im.get("id")] = (im, src_img)
+        plan_order.append((im, src_img))
     stats = {"train": 0, "val": 0}
 
     def jobs():
@@ -1665,11 +1741,13 @@ def export_ultralytics(
             item = plan.get(iid)
             if item is None:
                 continue
-            im, src_img, bucket = item
+            im, src_img = item
+            bucket = assigner.assign(anns)
             yield im, anns, src_img, bucket
-        for im, src_img, bucket in plan_order:
+        for im, src_img in plan_order:
             if im.get("id") in done:
                 continue
+            bucket = assigner.assign([])
             yield im, [], src_img, bucket
 
     def job(item):

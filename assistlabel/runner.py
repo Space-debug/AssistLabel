@@ -69,6 +69,7 @@ from .io.annotations import (
     fragment_store_load,
     fragment_store_path,
     fragment_store_rewrite,
+    fragment_line_bytes,
     iter_coco_annotation_groups,
     rle_area,
     rle_bbox,
@@ -510,12 +511,14 @@ class _DecodeProducer:
     def __init__(
         self, images: list[Path], maxsize: int, workers: int = 1,
         preprocess: Callable[[np.ndarray], Any] | None = None,
+        decode_override: Callable[[Path], tuple[np.ndarray, str]] | None = None,
     ):
         self.q: queue.Queue = queue.Queue(maxsize=max(2, maxsize))
         self.sentinel = object()
         self._images = list(images)
         self._workers = max(1, int(workers))
         self._preprocess = preprocess
+        self._decode_override = decode_override
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="assistlabel-decode",
@@ -536,7 +539,7 @@ class _DecodeProducer:
 
     def _decode(self, path: Path) -> tuple[Path, Any, Exception | None, str | None]:
         try:
-            rgb, digest = _read_image_rgb_and_hash(path)
+            rgb, digest = _decode_rgb_and_hash(path, self._decode_override)
             out = self._preprocess(rgb) if self._preprocess is not None else rgb
             return path, out, None, digest
         except Exception as exc:  # noqa: BLE001 - corrupt / undecodable file
@@ -596,14 +599,67 @@ class _ProducerConsumer:
         self._owner.consumer_done()
 
 
+class _Mailbox:
+    """Bounded per-consumer delivery thread for shared decode fanout.
+
+    The decode producer only blocks when a consumer's inbox is full; the
+    feeder thread remains responsible for pushing to the phase queue, so a
+    full depth queue no longer directly stalls the detect path (and vice
+    versa) beyond the small bounded buffer.
+    """
+
+    def __init__(
+        self, out_q: queue.Queue, maxsize: int, stop_event: threading.Event,
+        sentinel: object, name: str,
+    ):
+        self._inq: queue.Queue = queue.Queue(maxsize=max(2, int(maxsize)))
+        self._out_q = out_q
+        self._stop = stop_event
+        self._sentinel = sentinel
+        self._thread = threading.Thread(target=self._run, daemon=True, name=name)
+        self._thread.start()
+
+    def put(self, item: Any) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._inq.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _put_out(self, item: Any) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._out_q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self) -> None:
+        while True:
+            try:
+                item = self._inq.get(timeout=0.1)
+            except queue.Empty:
+                if self._stop.is_set():
+                    return
+                continue
+            if item is self._sentinel:
+                self._put_out(item)
+                return
+            if not self._put_out(item):
+                return
+
+
 class _SharedDecodeProducer:
     """Decode each image once and fan out to depth + detect consumers.
 
-    Used by ``--parallel-tasks`` when both phases process the exact same image
-    list: saves duplicate disk reads, image decoding and content hashing.
-    Depth preprocessing (when available) runs in the decode workers; detect
-    still receives the raw RGB array. Fanout stops after both consumers finish
-    (or via ``force_stop`` on error/cancel).
+    Works for both identical and partially-overlapping pending image lists
+    (e.g. parallel resume where one phase has fewer pending images): the
+    union is decoded once and each consumer receives only its subset. Depth
+    preprocessing is skipped for detect-only images and RGB is dropped for
+    depth-only images.
     """
 
     def __init__(
@@ -614,6 +670,9 @@ class _SharedDecodeProducer:
         detect_maxsize: int,
         detect_workers: int,
         preprocess: Callable[[np.ndarray], Any] | None = None,
+        decode_override: Callable[[Path], tuple[np.ndarray, str]] | None = None,
+        depth_paths: set[str] | list[Path] | None = None,
+        detect_paths: set[str] | list[Path] | None = None,
     ):
         self.depth_q: queue.Queue = queue.Queue(maxsize=max(2, int(depth_maxsize)))
         self.detect_q: queue.Queue = queue.Queue(maxsize=max(2, int(detect_maxsize)))
@@ -621,9 +680,24 @@ class _SharedDecodeProducer:
         self._images = list(images)
         self._workers = max(1, int(depth_workers), int(detect_workers))
         self._preprocess = preprocess
+        self._decode_override = decode_override
+        self._depth_paths = (
+            None if depth_paths is None else {str(p) for p in depth_paths}
+        )
+        self._detect_paths = (
+            None if detect_paths is None else {str(p) for p in detect_paths}
+        )
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._active = 2
+        self._depth_mail = _Mailbox(
+            self.depth_q, depth_maxsize, self._stop, self.sentinel,
+            "assistlabel-depth-mail",
+        )
+        self._detect_mail = _Mailbox(
+            self.detect_q, detect_maxsize, self._stop, self.sentinel,
+            "assistlabel-detect-mail",
+        )
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="assistlabel-shared-decode",
         )
@@ -638,43 +712,46 @@ class _SharedDecodeProducer:
     def force_stop(self) -> None:
         self._stop.set()
 
-    def _put(self, q: queue.Queue, item: Any) -> bool:
-        while not self._stop.is_set():
-            try:
-                q.put(item, timeout=0.1)
-                return True
-            except queue.Full:
-                continue
-        return False
+    def _need_depth(self, path: Path | str) -> bool:
+        return self._depth_paths is None or str(path) in self._depth_paths
 
-    def _put_pair(self, depth_item: Any, detect_item: Any) -> bool:
-        if not self._put(self.depth_q, depth_item):
-            return False
-        return self._put(self.detect_q, detect_item)
+    def _need_detect(self, path: Path | str) -> bool:
+        return self._detect_paths is None or str(path) in self._detect_paths
 
     def _decode(self, path: Path):
+        need_d = self._need_depth(path)
+        need_c = self._need_detect(path)
         try:
-            rgb, digest = _read_image_rgb_and_hash(path)
+            rgb, digest = _decode_rgb_and_hash(path, self._decode_override)
         except Exception as exc:  # noqa: BLE001 - corrupt / undecodable file
             return path, None, exc, None, exc, None
-        if self._preprocess is not None:
-            try:
-                depth_payload = self._preprocess(rgb)
-                depth_err = None
-            except Exception as exc:  # noqa: BLE001
-                depth_payload = None
-                depth_err = exc
-        else:
-            depth_payload = rgb
-            depth_err = None
-        return path, depth_payload, depth_err, rgb, None, digest
+        depth_payload = None
+        depth_err = None
+        if need_d:
+            if self._preprocess is not None:
+                try:
+                    depth_payload = self._preprocess(rgb)
+                except Exception as exc:  # noqa: BLE001
+                    depth_payload = None
+                    depth_err = exc
+            else:
+                depth_payload = rgb
+        detect_rgb = rgb if need_c else None
+        return path, depth_payload, depth_err, detect_rgb, None, digest
 
     def _emit(self, decoded) -> bool:
         path, depth_payload, depth_err, rgb, detect_err, digest = decoded
-        return self._put_pair(
-            (path, depth_payload, depth_err, digest),
-            (path, rgb, detect_err, digest),
-        )
+        if self._need_depth(path):
+            if not self._depth_mail.put(
+                (path, depth_payload, depth_err, digest)
+            ):
+                return False
+        if self._need_detect(path):
+            if not self._detect_mail.put(
+                (path, rgb, detect_err, digest)
+            ):
+                return False
+        return True
 
     def _run(self) -> None:
         try:
@@ -713,17 +790,18 @@ class _SharedDecodeProducer:
                             return
                         if exhausted and not inflight:
                             break
-            if not self._put(self.depth_q, self.sentinel):
+            if not self._depth_mail.put(self.sentinel):
                 return
-            self._put(self.detect_q, self.sentinel)
+            self._detect_mail.put(self.sentinel)
         except Exception as exc:  # noqa: BLE001 - defensive: never hang consumers
             p = self._images[0] if self._images else Path("")
             try:
-                self._put_pair(
-                    (p, None, exc, None), (p, None, exc, None)
-                )
-                self._put(self.depth_q, self.sentinel)
-                self._put(self.detect_q, self.sentinel)
+                if self._need_depth(p):
+                    self._depth_mail.put((p, None, exc, None))
+                if self._need_detect(p):
+                    self._detect_mail.put((p, None, exc, None))
+                self._depth_mail.put(self.sentinel)
+                self._detect_mail.put(self.sentinel)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -830,6 +908,61 @@ def _read_image_rgb_and_hash(path: Path) -> tuple[np.ndarray, str]:
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB), digest
 
 
+def _gpu_jpeg_enabled() -> bool:
+    value = os.environ.get("ASSISTLABEL_GPU_JPEG", "").strip().lower()
+    return value not in ("", "0", "false", "no", "off")
+
+
+def _make_gpu_jpeg_decoder(device: str) -> Callable[[Path], tuple[np.ndarray, str]] | None:
+    """Optional nvJPEG decode path (``ASSISTLABEL_GPU_JPEG=1``).
+
+    Measured on A100 for a 4K JPEG: cv2 CPU decode ~52ms -> nvJPEG + D2H
+    ~13ms. Opt-in because GPU decode competes with inference for the device
+    and JPEG pixel output can differ microscopically from libjpeg-turbo.
+    Automatically falls back to the CPU decoder on any error.
+    """
+    if not _gpu_jpeg_enabled():
+        return None
+    try:
+        import torch
+        import torchvision
+    except Exception:  # noqa: BLE001 - optional acceleration
+        return None
+    try:
+        if not torch.cuda.is_available():
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    dev = str(device or "")
+    if not dev.startswith("cuda"):
+        dev = "cuda"
+
+    def decode(path: Path) -> tuple[np.ndarray, str]:
+        data = np.fromfile(str(path), dtype=np.uint8)
+        digest = _image_hash_from_bytes(data)
+        tensor = torch.from_numpy(data)
+        img = torchvision.io.decode_jpeg(
+            tensor, mode=torchvision.io.ImageReadMode.RGB, device=dev,
+            apply_exif_orientation=False,
+        )
+        rgb = img.permute(1, 2, 0).contiguous().cpu().numpy()
+        return rgb, digest
+
+    return decode
+
+
+def _decode_rgb_and_hash(
+    path: Path,
+    decode_override: Callable[[Path], tuple[np.ndarray, str]] | None = None,
+) -> tuple[np.ndarray, str]:
+    if decode_override is not None and path.suffix.lower() in (".jpg", ".jpeg"):
+        try:
+            return decode_override(path)
+        except Exception:  # noqa: BLE001 - fall back to the robust CPU path
+            pass
+    return _read_image_rgb_and_hash(path)
+
+
 def _read_image_bgr(path: Path) -> np.ndarray:
     """Decode directly as BGR (visualization overlay path, no RGB round-trip)."""
     data = np.fromfile(str(path), dtype=np.uint8)
@@ -901,7 +1034,7 @@ def make_depth_writer(
 
         save_depth_png(
             depth, paths["depth_png"], compression=cfg.depth.png_compression,
-            valid=valid, inplace=True,
+            valid=valid, inplace=True, strategy=cfg.depth.png_strategy,
         )
         dh, dw = depth.shape[:2]
         source_hash = result.get("_source_hash") or file_hash(image_path)
@@ -989,6 +1122,7 @@ class _DepthPhase:
             self.producer = _DecodeProducer(
                 ordered, self.prefetch, self.prefetch_workers,
                 preprocess=self.preprocess_fn,
+                decode_override=_make_gpu_jpeg_decoder(getattr(engine, "device", "")),
             )
         else:
             self.producer = producer
@@ -1337,6 +1471,7 @@ def build_viz(
     limit: int | None = None,
     workers: int = 1,
     skip_empty: bool = False,
+    max_side: int = 0,
 ) -> dict:
     """Regenerate ``depth_viz/ detect_viz/ semantic_viz/`` from stored
     annotations. Never re-runs inference; safe to repeat (overwrites).
@@ -1353,7 +1488,7 @@ def build_viz(
     try:
         return _build_viz(
             cfg, kinds=kinds, limit=limit, workers=workers,
-            skip_empty=skip_empty,
+            skip_empty=skip_empty, max_side=max_side,
         )
     finally:
         if cv2_limited:
@@ -1366,8 +1501,22 @@ def _build_viz(
     limit: int | None = None,
     workers: int = 1,
     skip_empty: bool = False,
+    max_side: int = 0,
 ) -> dict:
     tasks = set(kinds or ["depth", "detect", "semantic"])
+    max_side = max(0, int(max_side))
+
+    def _preview(img: np.ndarray) -> np.ndarray:
+        if max_side <= 0:
+            return img
+        hh, ww = img.shape[:2]
+        longest = max(hh, ww)
+        if longest <= max_side:
+            return img
+        scale = max_side / float(longest)
+        nw = max(1, int(round(ww * scale)))
+        nh = max(1, int(round(hh * scale)))
+        return cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
     out_dir = Path(cfg.dataset.out_dir)
     image_dir = Path(cfg.dataset.image_dir)
     counts = {"depth": 0, "detect": 0, "semantic": 0}
@@ -1411,7 +1560,8 @@ def _build_viz(
                 if raw.dtype != np.uint16:
                     raise ValueError(f"expected uint16 depth PNG, got {raw.dtype}")
                 _write_image_jpg(
-                    depth_viz / (p.stem + ".jpg"), pseudocolor_u16(raw)
+                    depth_viz / (p.stem + ".jpg"),
+                    _preview(pseudocolor_u16(raw)),
                 )
                 return True, None
             except Exception as exc:  # noqa: BLE001 - skip corrupt file, keep going
@@ -1476,7 +1626,9 @@ def _build_viz(
                 if src is None:
                     return False, f"semantic viz skipped {im.get('file_name')}: unsafe path"
                 stem = output_stem(src, image_dir)
-                _write_image_jpg(semantic_dir / (stem + ".jpg"), color)
+                _write_image_jpg(
+                    semantic_dir / (stem + ".jpg"), _preview(color)
+                )
                 return True, None
             except Exception as exc:  # noqa: BLE001
                 return False, f"semantic viz skipped {im.get('file_name')}: {exc}"
@@ -1517,7 +1669,9 @@ def _build_viz(
                     image_bgr, dets, class_ids=class_ids,
                 )
                 stem = output_stem(src, image_dir)
-                _write_image_jpg(detect_dir / (stem + ".jpg"), vis)
+                _write_image_jpg(
+                    detect_dir / (stem + ".jpg"), _preview(vis)
+                )
                 return True, None
             except Exception as exc:  # noqa: BLE001
                 return False, f"detect viz skipped {im.get('file_name')}: {exc}"
@@ -1815,24 +1969,44 @@ def _load_ontology_fragments(
     return kept, dropped
 
 
+def _build_journal_fragment(
+    fragment: dict[str, Any], ontology_hash: str, ontology_order_hash: str
+) -> dict[str, Any]:
+    """Order journal metadata before the bulky annotations array."""
+    stored: dict[str, Any] = {"image": fragment.get("image") or {}}
+    for key, value in fragment.items():
+        if key not in ("image", "annotations"):
+            stored[key] = value
+    stored["ontology_hash"] = ontology_hash
+    stored["ontology_order_hash"] = ontology_order_hash
+    stored["annotations"] = fragment.get("annotations", [])
+    return stored
+
+
 def _detect_write_worker(
     write: Callable[..., dict[str, Any]], manifest: Manifest, ontology_hash: str,
-    image_path: Path, image_size: tuple[int, int], dets: list[Detection],
-) -> tuple[str, bool, str | None, dict[str, Any] | None]:
-    """Runs inside the write pool: encodes the COCO fragment.
+    ontology_order_hash: str, image_path: Path, image_size: tuple[int, int],
+    dets: list[Detection],
+) -> tuple[str, bool, str | None, dict[str, Any] | None, bytes | None]:
+    """Runs inside the write pool: encodes the COCO fragment + JSON line.
 
-    Only the ``(h, w)`` size is passed (not the decoded RGB array) so queued
-    futures do not pin full-resolution images in memory. Success is *not*
-    marked here: the caller marks ``done`` only after the fragment has been
-    persisted to annotations.json, so a crash can never leave a ``done``
-    record whose labels are missing from the COCO file.
+    JSON serialization runs here in the write pool (overlapping GPU inference)
+    instead of on the single ingest thread; ingest only appends pre-encoded
+    bytes, fsyncs, and updates the lazy index/manifest. Only the ``(h, w)``
+    size is passed so queued futures do not pin decoded RGB images.
     """
     try:
         fragment = write(image_path, image_size, dets)
-        return str(image_path), True, None, fragment
+        if not fragment:
+            return str(image_path), True, None, None, None
+        stored = _build_journal_fragment(
+            fragment, ontology_hash, ontology_order_hash
+        )
+        raw = fragment_line_bytes(stored)
+        return str(image_path), True, None, stored, raw
     except Exception as exc:  # noqa: BLE001
         manifest.mark(str(image_path), "detect", STATUS_FAILED, error=str(exc))
-        return str(image_path), False, str(exc), None
+        return str(image_path), False, str(exc), None, None
 
 
 def _coco_images_covered(
@@ -2434,7 +2608,8 @@ class _DetectPhase:
         self._cv2_limited = _acquire_cv2_single_thread() if concurrent else False
         if producer is None:
             self.producer = _DecodeProducer(
-                images, self.prefetch, self.prefetch_workers
+                images, self.prefetch, self.prefetch_workers,
+                decode_override=_make_gpu_jpeg_decoder(getattr(engine, "device", "")),
             )
         else:
             self.producer = producer
@@ -2483,9 +2658,11 @@ class _DetectPhase:
     def _ingest(self, done: list) -> None:
         """Persist each fragment, then publish ``done``; advance progress."""
         n = 0
-        ready: list[tuple[str, float | None, str | None, dict | None, str, int]] = []
+        ready: list[
+            tuple[str, float | None, str | None, dict | None, bytes | None, str, int]
+        ] = []
         for f in done:
-            path, ok, err, fragment = f.result()
+            path, ok, err, stored, raw_line = f.result()
             sec = self.detect_seconds.pop(path, None)
             digest = self.source_hashes.pop(path, None)
             n += 1
@@ -2494,33 +2671,23 @@ class _DetectPhase:
                     self.phase_failed += 1
                     _add_failure(self.report, "detect", path, err)
                 continue
-            stored = None
             name = ""
             n_objects = 0
-            if fragment:
-                name = fragment["image"]["file_name"]
-                # Build the journal dict with metadata first and the bulky
-                # ``annotations`` array last so serialization can stream the
-                # metadata prefix without re-ordering/copying the fragment.
-                stored = {"image": fragment.get("image") or {}}
-                for key, value in fragment.items():
-                    if key not in ("image", "annotations"):
-                        stored[key] = value
-                stored["ontology_hash"] = self.ontology_hash
-                stored["ontology_order_hash"] = self.order_hash
-                stored["annotations"] = fragment.get("annotations", [])
-                n_objects = len(stored["annotations"])
-            ready.append((path, sec, digest, stored, name, n_objects))
+            if stored:
+                name = stored["image"]["file_name"]
+                n_objects = len(stored.get("annotations", []))
+            ready.append((path, sec, digest, stored, raw_line, name, n_objects))
 
-        # Persist all ready fragments in one append + one fsync instead of
-        # opening/fsyncing the journal once per image on the main thread.
-        to_append = [item[3] for item in ready if item[3] is not None]
+        # Persist all ready fragments in one append + one fsync. The JSON
+        # lines were already encoded in the write pool; ingest only performs
+        # ordered append + fsync + lazy-index/manifest updates.
+        to_append_raw = [item[4] for item in ready if item[4] is not None]
         write_error: str | None = None
         positions: list[tuple[int, int]] | None = None
-        if to_append:
+        if to_append_raw:
             try:
-                positions = self.journal_writer.append_many(
-                    to_append, durable=self.durable
+                positions = self.journal_writer.append_many_raw(
+                    to_append_raw, durable=self.durable
                 )
             except Exception as exc:  # noqa: BLE001 - disk full, etc.
                 if _is_disk_full_error(exc):
@@ -2528,7 +2695,7 @@ class _DetectPhase:
                 write_error = f"journal write failed: {exc}"
         pos_iter = iter(positions) if positions is not None else None
 
-        for path, sec, digest, stored, name, n_objects in ready:
+        for path, sec, digest, stored, _raw, name, n_objects in ready:
             if stored is not None:
                 if pos_iter is None:
                     error = write_error or "journal write failed"
@@ -2684,7 +2851,7 @@ class _DetectPhase:
                 crop_detection_masks(dets, image_size[0], image_size[1])
             self.futs.append(self.write_pool.submit(
                 _detect_write_worker, self.write, self.manifest,
-                self.ontology_hash, path, image_size, dets,
+                self.ontology_hash, self.order_hash, path, image_size, dets,
             ))
         self._drain_finished()
         # Backpressure: never let queued write futures accumulate without
@@ -2997,24 +3164,33 @@ def _estimate_output_bytes(
     return int(total), detail
 
 
-def _balanced_shard(
-    images: list[Path], shard_index: int, shard_count: int
-) -> list[Path]:
-    """Deterministically partition images across shards by file size.
+def _shard_weight(path: Path) -> int:
+    """Estimated relative cost for multi-GPU shard balancing.
 
-    Largest-first greedy assignment to the least-loaded shard balances decode
-    and write cost better than round-robin when image sizes are uneven. All
-    shard processes independently produce the same partition and preserve the
-    original image order within each shard.
+    Pixel count dominates decode + depth PNG write cost; JPEG decoding is
+    roughly 3-4x cheaper per pixel than PNG, and inference adds a per-image
+    fixed cost, so weight = pixels*format_factor + fixed_overhead. Unreadable
+    headers fall back to file size (keeps deterministic behavior on odd files).
     """
+    try:
+        size = max(1, int(path.stat().st_size))
+    except OSError:
+        size = 1
+    wh = image_dimensions(path)
+    if not wh:
+        return size
+    pixels = max(1, int(wh[0]) * int(wh[1]))
+    factor = 0.35 if path.suffix.lower() in (".jpg", ".jpeg") else 1.0
+    return max(1, int(pixels * factor) + 500_000)
+
+
+def _shard_buckets(images: list[Path], shard_count: int) -> list[list[Path]]:
+    """Deterministic largest-first greedy partition by estimated cost."""
     if shard_count <= 1 or len(images) <= 1:
-        return list(images)
+        return [list(images)] + [[] for _ in range(max(0, shard_count - 1))]
     weighted = []
     for idx, p in enumerate(images):
-        try:
-            w = int(p.stat().st_size)
-        except OSError:
-            w = 1
+        w = _shard_weight(p)
         weighted.append((-max(w, 1), idx, p))
     weighted.sort(key=lambda item: (item[0], item[1]))
     heap: list[tuple[int, int]] = [(0, s) for s in range(shard_count)]
@@ -3024,9 +3200,25 @@ def _balanced_shard(
         load, s = heapq.heappop(heap)
         buckets[s].append((idx, p))
         heapq.heappush(heap, (load - neg_w, s))
-    bucket = buckets[shard_index]
-    bucket.sort(key=lambda item: item[0])
-    return [p for _idx, p in bucket]
+    return [
+        [p for _idx, p in sorted(bucket, key=lambda item: item[0])]
+        for bucket in buckets
+    ]
+
+
+def _balanced_shard(
+    images: list[Path], shard_index: int, shard_count: int
+) -> list[Path]:
+    """Deterministically partition images across shards by estimated cost.
+
+    Largest-first greedy assignment to the least-loaded shard balances decode
+    and write/GPU cost better than round-robin when resolutions/formats are
+    mixed. All shard processes independently produce the same partition and
+    preserve the original image order within each shard.
+    """
+    if shard_count <= 1 or len(images) <= 1:
+        return list(images)
+    return _shard_buckets(images, shard_count)[shard_index]
 
 
 def _detect_categories(cfg: RunConfig) -> list[dict]:
@@ -3516,33 +3708,43 @@ def run_pipeline(
             try:
                 cancel_event = threading.Event()
                 depth_consumer = detect_consumer = None
-                if pending_by_task["depth"] == pending_by_task["detect"]:
-                    # Same images for both phases: decode/hash each file once
-                    # and fan out to depth (preprocessed) + detect (RGB).
-                    depth_pre = _depth_preprocess_callable(depth_engine)
-                    d_prefetch, d_workers = _effective_depth_prefetch(
-                        cfg.depth, depth_pre is not None,
-                        pending_by_task["depth"],
-                    )
-                    c_prefetch, c_workers = _effective_detect_prefetch(
-                        cfg.detect, pending_by_task["detect"]
-                    )
-                    shared_producer = _SharedDecodeProducer(
-                        _schedule_depth_images(
-                            pending_by_task["depth"], depth_engine
-                        ),
-                        d_prefetch, d_workers,
-                        c_prefetch, c_workers,
-                        preprocess=depth_pre,
-                    )
-                    depth_consumer = _ProducerConsumer(
-                        shared_producer, shared_producer.depth_q,
-                        shared_producer.sentinel,
-                    )
-                    detect_consumer = _ProducerConsumer(
-                        shared_producer, shared_producer.detect_q,
-                        shared_producer.sentinel,
-                    )
+                # Decode/hash the union once and route each image to the
+                # phases that still need it (also handles partially-resumed
+                # parallel runs where pending lists differ).
+                depth_pre = _depth_preprocess_callable(depth_engine)
+                d_prefetch, d_workers = _effective_depth_prefetch(
+                    cfg.depth, depth_pre is not None,
+                    pending_by_task["depth"],
+                )
+                c_prefetch, c_workers = _effective_detect_prefetch(
+                    cfg.detect, pending_by_task["detect"]
+                )
+                union_images = list(dict.fromkeys(
+                    list(pending_by_task["depth"])
+                    + list(pending_by_task["detect"])
+                ))
+                depth_dev = getattr(depth_engine, "device", "")
+                detect_dev = getattr(detect_engine, "device", "")
+                gpu_device = (
+                    depth_dev if _is_cuda_device(depth_dev) else detect_dev
+                )
+                shared_producer = _SharedDecodeProducer(
+                    _schedule_depth_images(union_images, depth_engine),
+                    d_prefetch, d_workers,
+                    c_prefetch, c_workers,
+                    preprocess=depth_pre,
+                    decode_override=_make_gpu_jpeg_decoder(gpu_device),
+                    depth_paths={str(p) for p in pending_by_task["depth"]},
+                    detect_paths={str(p) for p in pending_by_task["detect"]},
+                )
+                depth_consumer = _ProducerConsumer(
+                    shared_producer, shared_producer.depth_q,
+                    shared_producer.sentinel,
+                )
+                detect_consumer = _ProducerConsumer(
+                    shared_producer, shared_producer.detect_q,
+                    shared_producer.sentinel,
+                )
                 with Progress(*columns, console=console) as progress:
                     pid_depth = progress.add_task(
                         "depth", total=len(pending_by_task["depth"])

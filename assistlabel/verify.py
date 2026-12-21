@@ -37,7 +37,7 @@ def _manifest(cfg: RunConfig) -> Manifest:
 
 
 def verify_outputs(
-    cfg: RunConfig, deep: bool = False, workers: int = 1
+    cfg: RunConfig, deep: bool = False, workers: int = 1, quick: bool = False
 ) -> list[Issue]:
     manifest = _manifest(cfg)
     issues: list[Issue] = []
@@ -59,7 +59,10 @@ def verify_outputs(
             for key, rec in depth_done:
                 issues.extend(_verify_depth(cfg, key, rec))
     if detect_done:
-        issues.extend(_verify_detect_all(cfg, detect_done, workers=workers))
+        issues.extend(_verify_detect_all(
+            cfg, detect_done, workers=workers,
+            validate_annotations=not quick,
+        ))
         if deep:
             issues.extend(_verify_journal(cfg, detect_done))
     return issues
@@ -208,7 +211,8 @@ def _annotation_problems(
 
 
 def _verify_detect_all(
-    cfg: RunConfig, records: list[tuple[str, dict]], workers: int = 1
+    cfg: RunConfig, records: list[tuple[str, dict]], workers: int = 1,
+    validate_annotations: bool = True,
 ) -> list[Issue]:
     """Validate every done detect record against one in-memory COCO load.
 
@@ -265,11 +269,12 @@ def _verify_detect_all(
                         raise ValueError("COCO annotation entry is not an object")
                     iid = value.get("image_id")
                     ann_counts[iid] += 1
-                    problems = _annotation_problems(
-                        value, category_ids, dims_by_id.get(iid)
-                    )
-                    for problem in problems:
-                        _note_invalid(iid, problem)
+                    if validate_annotations:
+                        problems = _annotation_problems(
+                            value, category_ids, dims_by_id.get(iid)
+                        )
+                        for problem in problems:
+                            _note_invalid(iid, problem)
                 elif event == "value":
                     annotations_is_list = False
     except (ValueError, OSError) as exc:

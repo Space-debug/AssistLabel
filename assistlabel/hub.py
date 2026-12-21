@@ -82,21 +82,35 @@ def _latest_cached_snapshot(repo_dir, required: list[str]) -> str | None:
         return None
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     for snap in candidates:
-        ok = True
-        for name in required:
-            target = snap / name
-            try:
-                # A truncated/zero-byte file (interrupted download) must not
-                # count as a complete cache hit.
-                if not target.is_file() or target.stat().st_size <= 0:
-                    ok = False
-                    break
-            except OSError:
-                ok = False
-                break
-        if ok:
+        if all(_file_looks_complete(snap / name) for name in required):
             return str(snap)
     return None
+
+
+def _file_looks_complete(path) -> bool:
+    """Reject missing/zero-byte files and truncated safetensors headers.
+
+    Small placeholder files (used in unit tests) are accepted; a real
+    safetensors file whose 8-byte little-endian JSON header length exceeds the
+    file size indicates an interrupted download.
+    """
+    try:
+        if not path.is_file():
+            return False
+        size = path.stat().st_size
+        if size <= 0:
+            return False
+        if str(path).endswith(".safetensors") and size >= 8:
+            with open(path, "rb") as f:
+                head = f.read(8)
+            if len(head) < 8:
+                return False
+            header_len = int.from_bytes(head, "little")
+            if header_len <= 0 or header_len > size - 8:
+                return False
+        return True
+    except OSError:
+        return False
 
 
 def _find_cached_files(kind: str, repo_id: str, filenames: list[str]) -> str | None:
@@ -345,11 +359,13 @@ def resolve_model_dir_files(
                 paths = _download_files(
                     _ms_file, ms_id, filenames, rev, progress
                 )
+                _check_downloaded(paths)
                 return _common_parent(paths)
             if has_huggingface_hub():
                 paths = _download_files(
                     _hf_file, hf_id, filenames, rev, progress
                 )
+                _check_downloaded(paths)
                 return _common_parent(paths)
             return None
         except Exception as exc:  # noqa: BLE001
@@ -357,6 +373,18 @@ def resolve_model_dir_files(
     if source == SOURCE_AUTO:
         return None
     raise HubError(f"File resolution failed -> {'; '.join(errors)}")
+
+
+def _check_downloaded(paths: list[str]) -> None:
+    """Validate files that exist on disk (skip non-existent test doubles)."""
+    for path in paths:
+        if not path:
+            continue
+        from pathlib import Path
+
+        p = Path(path)
+        if p.exists() and not _file_looks_complete(p):
+            raise HubError(f"downloaded file looks incomplete/truncated: {p}")
 
 
 def _common_parent(paths: list[str]) -> str | None:

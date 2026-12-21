@@ -75,6 +75,20 @@ class DepthCfg(BaseModel):
         default=1, ge=0, le=9,
         description="PNG compression (0 fastest/largest, 1 balanced default, 9 smallest/slowest)",
     )
+    png_strategy: str = Field(
+        default="auto",
+        description="PNG zlib strategy: auto (smoothness-adaptive), default, "
+        "filtered, rle, huffman, or fixed",
+    )
+
+    @field_validator("png_strategy")
+    @classmethod
+    def _check_png_strategy(cls, v: str) -> str:
+        valid = ("auto", "default", "filtered", "rle", "huffman", "fixed")
+        s = str(v).strip().lower()
+        if s not in valid:
+            raise ValueError(f"depth.png_strategy must be one of: {', '.join(valid)}")
+        return s
     compile: bool | None = Field(
         default=None,
         description="torch.compile the DA3 forward (None = ASSISTLABEL_COMPILE env, "

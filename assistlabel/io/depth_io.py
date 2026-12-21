@@ -78,22 +78,70 @@ def imwrite_safe(path: str | Path, img: np.ndarray, params: list | None = None) 
         buf.tofile(f)
 
 
+_PNG_STRATEGIES = {
+    name: getattr(cv2, attr)
+    for name, attr in (
+        ("default", "IMWRITE_PNG_STRATEGY_DEFAULT"),
+        ("filtered", "IMWRITE_PNG_STRATEGY_FILTERED"),
+        ("huffman", "IMWRITE_PNG_STRATEGY_HUFFMAN_ONLY"),
+        ("rle", "IMWRITE_PNG_STRATEGY_RLE"),
+        ("fixed", "IMWRITE_PNG_STRATEGY_FIXED"),
+    )
+    if hasattr(cv2, attr)
+}
+
+
+def resolve_png_strategy(depth_m: np.ndarray, strategy: str = "auto") -> str:
+    """Pick a PNG zlib strategy; ``auto`` adapts to depth-map smoothness.
+
+    Benchmarks on 16-bit depth (1080p) showed default/filtered compression=1
+    is faster and smaller on smooth maps (~46ms/0.56MB vs RLE 64ms/0.95MB),
+    while RLE is faster on high-entropy/noisy maps (~97ms vs 159ms). Auto
+    samples adjacent differences to pick without extra full-image passes.
+    """
+    name = str(strategy or "auto").strip().lower()
+    if name != "auto":
+        return name if name in _PNG_STRATEGIES else "default"
+    try:
+        arr = np.asarray(depth_m)
+        if arr.ndim != 2 or arr.size == 0:
+            return "default"
+        step_y = max(1, arr.shape[0] // 128)
+        step_x = max(1, arr.shape[1] // 128)
+        grid = np.asarray(arr[::step_y, ::step_x], dtype=np.float64)
+        valid = np.isfinite(grid) & (grid > 0)
+        if int(valid.sum()) < 16 or grid.shape[1] < 2:
+            return "default"
+        diffs = np.abs(np.diff(grid, axis=1))
+        diffs = diffs[np.isfinite(diffs) & valid[:, 1:]]
+        if diffs.size == 0:
+            return "default"
+        return "rle" if float(np.median(diffs)) > 0.25 else "default"
+    except Exception:  # noqa: BLE001 - never let strategy selection fail a write
+        return "default"
+
+
 def save_depth_png(
     depth_m: np.ndarray, path: str | Path, compression: int = 1,
     valid: np.ndarray | None = None, *, inplace: bool = False,
+    strategy: str = "auto",
 ) -> None:
     """Write depth as 16-bit PNG (uint16 millimeters).
 
     ``compression`` maps to cv2.IMWRITE_PNG_COMPRESSION (0=fastest/largest,
-    9=smallest/slowest); default 1 + RLE strategy is the measured sweet spot
-    (~53ms, 0.64MB per 1080p map; level 3 is ~2x slower for ~10% less size).
+    9=smallest/slowest); ``strategy`` is auto/default/rle/filtered/huffman/fixed
+    (auto picks default for smooth depth, RLE for noisy/high-entropy maps).
     ``inplace`` lets the caller's float array be reused for quantization.
     """
     params = [int(cv2.IMWRITE_PNG_COMPRESSION), int(compression)]
-    if compression >= 1 and hasattr(cv2, "IMWRITE_PNG_STRATEGY_RLE"):
+    chosen = resolve_png_strategy(depth_m, strategy)
+    if (
+        compression >= 1 and chosen != "default"
+        and chosen in _PNG_STRATEGIES
+    ):
         params += [
             int(cv2.IMWRITE_PNG_STRATEGY),
-            int(cv2.IMWRITE_PNG_STRATEGY_RLE),
+            int(_PNG_STRATEGIES[chosen]),
         ]
     imwrite_safe(
         path,

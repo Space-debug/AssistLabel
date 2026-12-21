@@ -277,10 +277,11 @@ def relative_image_name(image_path: str | Path, image_dir: str | Path | None = N
 
 
 def image_dimensions(path: str | Path) -> tuple[int, int] | None:
-    """Read ``(width, height)`` from PNG/JPEG/BMP headers without decoding.
+    """Read ``(width, height)`` from PNG/JPEG/BMP/WebP/TIFF headers without decoding.
 
-    Used by the disk-space precheck to estimate output by pixel count rather
-    than compressed file size. Returns ``None`` for unsupported/corrupt files.
+    Used by the disk-space precheck and shard weighting to estimate output by
+    pixel count rather than compressed file size. Returns ``None`` for
+    unsupported/corrupt files.
     """
     try:
         with open(path, "rb") as f:
@@ -293,6 +294,52 @@ def image_dimensions(path: str | Path) -> tuple[int, int] | None:
                 w = int.from_bytes(head[18:22], "little", signed=True)
                 h = int.from_bytes(head[22:26], "little", signed=True)
                 return (w, abs(h)) if w > 0 and h != 0 else None
+            if len(head) >= 30 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                chunk = head[12:16]
+                if chunk == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
+                    w = int.from_bytes(head[26:28], "little") & 0x3FFF
+                    h = int.from_bytes(head[28:30], "little") & 0x3FFF
+                    return (w, h) if w > 0 and h > 0 else None
+                if chunk == b"VP8L" and head[20] == 0x2F:
+                    bits = int.from_bytes(head[21:25], "little")
+                    w = (bits & 0x3FFF) + 1
+                    h = ((bits >> 14) & 0x3FFF) + 1
+                    return (w, h) if w > 0 and h > 0 else None
+                if chunk == b"VP8X":
+                    w = int.from_bytes(head[24:27], "little") + 1
+                    h = int.from_bytes(head[27:30], "little") + 1
+                    return (w, h) if w > 0 and h > 0 else None
+            if head[:2] in (b"II", b"MM"):
+                endian = "little" if head[:2] == b"II" else "big"
+                if int.from_bytes(head[2:4], endian) == 42:
+                    ifd_offset = int.from_bytes(head[4:8], endian)
+                    f.seek(ifd_offset)
+                    count_raw = f.read(2)
+                    if len(count_raw) < 2:
+                        return None
+                    n_entries = int.from_bytes(count_raw, endian)
+                    width = height = 0
+                    for _ in range(min(n_entries, 4096)):
+                        entry = f.read(12)
+                        if len(entry) < 12:
+                            break
+                        tag = int.from_bytes(entry[0:2], endian)
+                        typ = int.from_bytes(entry[2:4], endian)
+                        if tag not in (256, 257):
+                            continue
+                        if typ == 3:  # SHORT stored in first 2 bytes
+                            value = int.from_bytes(entry[8:10], endian)
+                        else:  # LONG / other 4-byte-ish
+                            value = int.from_bytes(entry[8:12], endian)
+                        if tag == 256:
+                            width = value
+                        else:
+                            height = value
+                        if width > 0 and height > 0:
+                            return (width, height)
+                    if width > 0 and height > 0:
+                        return (width, height)
+                    return None
             if head[:2] == b"\xff\xd8":
                 f.seek(2)
                 while True:

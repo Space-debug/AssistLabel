@@ -712,7 +712,16 @@ class Sam3Engine(BaseEngine):
                 and rgb.shape[2] == 3 and rgb.dtype == np.uint8
             ):
                 raise TypeError("fast preprocessing expects RGB uint8 HWC arrays")
-        pv = torch.empty((len(images_rgb), 3, height, width), dtype=torch.float32)
+        out_bf16 = (
+            self.device == "cuda" and self._torch is not None
+            and hasattr(self._torch, "bfloat16")
+        )
+        pv = torch.empty(
+            (len(images_rgb), 3, height, width),
+            dtype=torch.bfloat16 if out_bf16 else torch.float32,
+        )
+        mean3 = mean_s.view(3, 1, 1)
+        std3 = std_s.view(3, 1, 1)
         for i, rgb in enumerate(images_rgb):
             rh, rw = int(rgb.shape[0]), int(rgb.shape[1])
             interp = (
@@ -720,8 +729,11 @@ class Sam3Engine(BaseEngine):
                 else cv2.INTER_LINEAR
             )
             resized = cv2.resize(rgb, (width, height), interpolation=interp)
-            pv[i].copy_(torch.from_numpy(resized).permute(2, 0, 1))
-        pv.sub_(mean_s).div_(std_s)
+            # Normalize per image in fp32 and cast into the destination tensor
+            # (bf16 on CUDA) so no full fp32 batch stays resident.
+            x = torch.from_numpy(resized).permute(2, 0, 1).float()
+            x.sub_(mean3).div_(std3)
+            pv[i].copy_(x)
         original_sizes = torch.tensor(
             [(int(rgb.shape[0]), int(rgb.shape[1])) for rgb in images_rgb],
             dtype=torch.long,
@@ -1433,13 +1445,94 @@ class Sam3Engine(BaseEngine):
 
     @staticmethod
     def _upsample_chunk_size(h: int, w: int) -> int:
-        """Bound full-res interpolate temporaries (4K: 2 masks, 1080p: 8)."""
+        """Bound full-res interpolate temporaries (4K: 3 masks, 1080p: 8)."""
         try:
             bytes_per_mask = max(1, int(h) * int(w) * 4)
             budget = MASK_UPSAMPLE_BYTES
             return max(1, min(MASK_CHUNK, max(1, budget // bytes_per_mask)))
         except (TypeError, ValueError):
             return 1
+
+    def _roi_bilinear(
+        self, src: Any, out_h: int, out_w: int,
+        y0: int, y1: int, x0: int, x1: int,
+    ) -> Any:
+        """Interpolate only ``src[y0:y1, x0:x1]`` of the upsampled result.
+
+        Reproduces PyTorch's bilinear align_corners=False grid math closely
+        enough that binarized masks match the full-frame interpolate path
+        (float32 scale ratio, double coordinate computation, float weights).
+        Used to avoid materializing full-resolution float masks on GPU when
+        the ROI occupies a small fraction of the image.
+        """
+        torch = self._torch
+        lh, lw = int(src.shape[-2]), int(src.shape[-1])
+        dev = src.device
+        ry = (
+            torch.tensor(float(lh), dtype=torch.float32, device=dev)
+            / torch.tensor(float(out_h), dtype=torch.float32, device=dev)
+        )
+        rx = (
+            torch.tensor(float(lw), dtype=torch.float32, device=dev)
+            / torch.tensor(float(out_w), dtype=torch.float32, device=dev)
+        )
+        ys = torch.arange(y0, y1, device=dev, dtype=torch.float64)
+        xs = torch.arange(x0, x1, device=dev, dtype=torch.float64)
+        sy = ((ys + 0.5) * ry.double() - 0.5).clamp_min(0.0).float()
+        sx = ((xs + 0.5) * rx.double() - 0.5).clamp_min(0.0).float()
+        y0i = sy.floor().long().clamp(max=lh - 1)
+        x0i = sx.floor().long().clamp(max=lw - 1)
+        y1i = (y0i + 1).clamp(max=lh - 1)
+        x1i = (x0i + 1).clamp(max=lw - 1)
+        wy = (sy - y0i.float()).view(-1, 1)
+        wx = (sx - x0i.float()).view(1, -1)
+        v00 = src[y0i][:, x0i]
+        v01 = src[y0i][:, x1i]
+        v10 = src[y1i][:, x0i]
+        v11 = src[y1i][:, x1i]
+        top = v00 * (1 - wx) + v01 * wx
+        bot = v10 * (1 - wx) + v11 * wx
+        return top * (1 - wy) + bot * wy
+
+    def _mask_rois_from_probs(
+        self, probs: Any, h: int, w: int,
+        bboxes: list[tuple[int, int, int, int] | None],
+    ) -> list[tuple[Any, tuple[int, int, int, int]]]:
+        """Build cropped bool masks, using ROI-only interpolation for small ROIs.
+
+        Large ROIs (close-up objects covering most of the frame) fall back to
+        the regular full-frame F.interpolate path because four gathered ROI
+        tensors would use more memory than one full float mask.
+        """
+        torch = self._torch
+        m = int(probs.shape[0])
+        results: list[tuple[Any, tuple[int, int, int, int]]] = [
+            (None, (0, 0, 0, 0)) for _ in range(m)
+        ]
+        large: list[tuple[int, tuple[int, int, int, int]]] = []
+        full_px = max(1, int(h) * int(w))
+        for j, bbox in enumerate(bboxes):
+            if bbox is None:
+                continue
+            x0, y0, x1, y1 = bbox
+            roi_px = max(0, x1 - x0) * max(0, y1 - y0)
+            if roi_px * 4 <= full_px:
+                roi = self._roi_bilinear(
+                    probs[j], h, w, y0, y1, x0, x1
+                ) > 0.5
+                results[j] = (roi, bbox)
+            else:
+                large.append((j, bbox))
+        if large:
+            idx = [j for j, _bbox in large]
+            ups = torch.nn.functional.interpolate(
+                probs[idx][:, None], size=(h, w),
+                mode="bilinear", align_corners=False,
+            )[:, 0]
+            for pos, (j, bbox) in enumerate(large):
+                x0, y0, x1, y1 = bbox
+                results[j] = (ups[pos, y0:y1, x0:x1] > 0.5, bbox)
+        return results
 
     def _postprocess(
         self,
@@ -1569,24 +1662,18 @@ class Sam3Engine(BaseEngine):
                             "mc,chw->mhw", embeddings, instance
                         ).float()
                         probs = torch.sigmoid(logits)
-                        ups = torch.nn.functional.interpolate(
-                            probs[:, None], size=(h, w),
-                            mode="bilinear", align_corners=False,
-                        )[:, 0]
                         if gpu_crop:
                             bboxes = self._low_res_bboxes(probs > 0.5, h, w)
-                            for j, bbox in enumerate(bboxes):
-                                if bbox is None:
-                                    batch_cropped.append((None, (0, 0, 0, 0)))
-                                else:
-                                    x0, y0, x1, y1 = bbox
-                                    # Threshold only the ROI instead of
-                                    # materializing a full-resolution bool map.
-                                    batch_cropped.append((
-                                        ups[j, y0:y1, x0:x1] > 0.5,
-                                        bbox,
-                                    ))
+                            batch_cropped.extend(
+                                self._mask_rois_from_probs(
+                                    probs, h, w, bboxes
+                                )
+                            )
                         else:
+                            ups = torch.nn.functional.interpolate(
+                                probs[:, None], size=(h, w),
+                                mode="bilinear", align_corners=False,
+                            )[:, 0]
                             batch_masks.append(ups > 0.5)
                         batch_entries.extend(chunk_items)
                         if len(batch_entries) >= max_entries:
@@ -1609,27 +1696,21 @@ class Sam3Engine(BaseEngine):
                     # sigmoid *before* upsampling: interpolating logits and
                     # thresholding at 0 would shrink every mask at the boundary
                     probs = torch.sigmoid(logits)
-                    ups = torch.nn.functional.interpolate(
-                        probs[:, None], size=(h, w),
-                        mode="bilinear", align_corners=False,
-                    )[:, 0]
                     gpu_crop = (
                         crop_masks and self.device == "cuda"
                         and self._torch is not None
                     )
                     if gpu_crop:
                         bboxes = self._low_res_bboxes(probs > 0.5, h, w)
-                        entries_crop: list[tuple[Any, tuple[int, int, int, int]]] = []
-                        for j, bbox in enumerate(bboxes):
-                            if bbox is None:
-                                entries_crop.append((None, (0, 0, 0, 0)))
-                            else:
-                                x0, y0, x1, y1 = bbox
-                                entries_crop.append((
-                                    ups[j, y0:y1, x0:x1] > 0.5, bbox,
-                                ))
+                        entries_crop = self._mask_rois_from_probs(
+                            probs, h, w, bboxes
+                        )
                         masks_np = self._cropped_gpu_masks_to_cpu(entries_crop)
                     else:
+                        ups = torch.nn.functional.interpolate(
+                            probs[:, None], size=(h, w),
+                            mode="bilinear", align_corners=False,
+                        )[:, 0]
                         full_mask = ups > 0.5
                         masks_np = self._masks_to_cpu(
                             [full_mask], crop=crop_masks

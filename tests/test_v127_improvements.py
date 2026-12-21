@@ -272,6 +272,7 @@ def test_models_check_reports_weights_cache(tmp_path, monkeypatch):
     res = CliRunner().invoke(app, ["models", "check"])
     assert res.exit_code == 0, res.output
     assert "Weights cache" in res.output
+    assert "Default models" in res.output
 
 
 def test_viz_skip_empty_and_cli_option(tmp_path):

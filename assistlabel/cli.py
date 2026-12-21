@@ -69,6 +69,7 @@ depth:
   # prefetch_workers: 2        # parallel decode+preprocess threads; omitted = auto (up to 16 by CPU/RAM)
   # write_workers: 4           # PNG write threads; omitted = auto min(16, max(2, cpu//2))
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
+  # png_strategy: auto         # auto/default/filtered/rle/huffman/fixed (auto adapts to depth smoothness)
   # compile: false              # torch.compile (None = ASSISTLABEL_COMPILE env; cached under ~/.cache/assistlabel)
 
 detect:
@@ -617,7 +618,11 @@ def status(
             "detect.classes or detect parameters changed since these labels were "
             "produced. Re-run with --redo-detect to refresh all detect labels."
         )
-    from .runner import depth_params_mismatch_count, load_phase_wall_seconds
+    from .runner import (
+        _shard_buckets,
+        depth_params_mismatch_count,
+        load_phase_wall_seconds,
+    )
 
     if depth_params_mismatch_count(cfg, manifest):
         warnings.append(
@@ -668,20 +673,71 @@ def status(
             "eta": eta,
         })
 
+    def _shard_idx(sd: Path) -> int | None:
+        try:
+            return int(sd.name.split("_", 1)[1])
+        except (IndexError, ValueError):
+            return None
+
     shard_rows = []
-    for sd in sorted(shard_dirs):
+    sorted_shards = sorted(shard_dirs)
+    n_shards = len(sorted_shards)
+    indices = [_shard_idx(sd) for sd in sorted_shards]
+    contiguous = sorted(i for i in indices if i is not None) == list(range(n_shards))
+    assigned_sets: list[set[str]] | None = None
+    if contiguous and n_shards:
+        try:
+            assigned_sets = [
+                {str(p) for p in bucket}
+                for bucket in _shard_buckets(images, n_shards)
+            ]
+        except Exception:  # noqa: BLE001
+            assigned_sets = None
+    for sd, s_idx in zip(sorted_shards, indices):
         sm = Manifest(sd / "manifest.jsonl")
-        counts = {t: {"done": 0, "failed": 0} for t in task_list}
-        for rec in sm.records.values():
-            for task in task_list:
-                st = rec.get("tasks", {}).get(task, {}).get("status")
+        assigned = (
+            assigned_sets[s_idx]
+            if assigned_sets is not None and s_idx is not None else None
+        )
+        wall_map = load_phase_wall_seconds(sd)
+        counts = {}
+        for task in task_list:
+            done = failed = 0
+            seconds = []
+            for img_key, rec in sm.records.items():
+                if assigned is not None and img_key not in assigned:
+                    continue
+                entry = rec.get("tasks", {}).get(task, {})
+                st = entry.get("status")
                 if st == "done":
-                    counts[task]["done"] += 1
+                    done += 1
+                    if entry.get("seconds") is not None:
+                        seconds.append(float(entry["seconds"]))
                 elif st == "failed":
-                    counts[task]["failed"] += 1
+                    failed += 1
+            pending = (
+                max(len(assigned) - done - failed, 0)
+                if assigned is not None else 0
+            )
+            avg = sum(seconds) / len(seconds) if seconds else None
+            wall = wall_map.get(task)
+            eta_rate = wall if wall is not None else avg
+            eta = (
+                _fmt_eta(eta_rate * pending)
+                if (eta_rate is not None and pending) else "-"
+            )
+            counts[task] = {
+                "done": done,
+                "failed": failed,
+                "pending": pending,
+                "avg_seconds": round(avg, 3) if avg is not None else None,
+                "wall_seconds": round(wall, 3) if wall is not None else None,
+                "eta": eta,
+            }
         shard_rows.append({
             "shard": sd.name,
             "images": len(sm.records),
+            "assigned": len(assigned) if assigned is not None else None,
             "tasks": counts,
         })
 
@@ -716,11 +772,15 @@ def status(
         stable.add_column("shard")
         stable.add_column("images", justify="right")
         for task in task_list:
-            stable.add_column(f"{task} done/failed", justify="right")
+            stable.add_column(f"{task} d/f/p (eta)", justify="right")
         for sr in shard_rows:
             stable.add_row(
                 sr["shard"], str(sr["images"]),
-                *[f"{sr['tasks'][t]['done']}/{sr['tasks'][t]['failed']}" for t in task_list],
+                *[
+                    f"{sr['tasks'][t]['done']}/{sr['tasks'][t]['failed']}/"
+                    f"{sr['tasks'][t]['pending']} ({sr['tasks'][t]['eta']})"
+                    for t in task_list
+                ],
             )
         console.print(stable)
 
@@ -868,6 +928,10 @@ def viz_cmd(
         False, "--skip-empty",
         help="Skip semantic/detect rendering for images with zero annotations.",
     ),
+    max_side: int = typer.Option(
+        0, "--max-side",
+        help="Downscale preview images so their longest edge is <= N (0 = original).",
+    ),
 ):
     """从已有标注产物生成/刷新可视化（depth_viz/detect_viz/semantic_viz），不重新推理。"""
     from .runner import build_viz
@@ -879,9 +943,13 @@ def viz_cmd(
     if workers < 0:
         err_console.print(f"--workers must be >= 0 (0 = auto), got {workers}")
         raise typer.Exit(code=2)
+    if max_side < 0:
+        err_console.print(f"--max-side must be >= 0 (0 = original), got {max_side}")
+        raise typer.Exit(code=2)
     counts = build_viz(
         cfg, [k.strip() for k in kind.split(",")], limit=limit,
         workers=_auto_workers(workers), skip_empty=skip_empty,
+        max_side=max_side,
     )
     console.print(
         f"Generated: depth_viz={counts['depth']}, detect_viz={counts['detect']}, "
@@ -941,6 +1009,10 @@ def verify(
     repair: bool = typer.Option(False, "--repair", help="Reset broken manifest entries for reprocessing."),
     as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
     deep: bool = typer.Option(False, "--deep", help="Also cross-check annotations.jsonl journal fragments."),
+    quick: bool = typer.Option(
+        False, "--quick",
+        help="Skip per-annotation geometry/structure checks (faster on large COCO files).",
+    ),
     workers: int = typer.Option(
         0, "--workers",
         help="Parallel worker threads for PNG/source checks (0 = auto from CPU cores).",
@@ -963,7 +1035,9 @@ def verify(
         )
         if not as_json:
             console.print(f"[yellow]Note: {warning}[/]")
-    issues = verify_outputs(cfg, deep=deep, workers=_auto_workers(workers))
+    issues = verify_outputs(
+        cfg, deep=deep, workers=_auto_workers(workers), quick=quick
+    )
     if as_json:
         payload = {
             "issues": [
@@ -1143,9 +1217,11 @@ def models_check():
 
         from . import hub
 
+        registry = ModelRegistry.load()
         cached_models: list[str] = []
         missing_models: list[str] = []
-        for spec in ModelRegistry.load().all():
+        cached_paths: dict[str, str] = {}
+        for spec in registry.all():
             if spec.provider.startswith("mock"):
                 continue
             try:
@@ -1157,12 +1233,37 @@ def models_check():
                 path = hub.cached_model_dir(spec.hf_id, spec.ms_id, files)
             except Exception:  # noqa: BLE001 - optional deps/providers
                 path = None
-            (cached_models if path else missing_models).append(spec.key)
+            if path:
+                cached_models.append(spec.key)
+                cached_paths[spec.key] = path
+            else:
+                missing_models.append(spec.key)
         status = "warn" if missing_models else "ok"
         detail = f"cached: {', '.join(cached_models) or '-'}"
         if missing_models:
             detail += f" | missing: {', '.join(missing_models)}"
         rows.append(("Weights cache", status, detail))
+
+        default_notes = []
+        all_defaults = True
+        for kind, prefs in (("depth", _DEPTH_PREFERENCE),
+                            ("detect", _DETECT_PREFERENCE)):
+            pick = _pick_default(registry, kind, prefs)
+            if not pick:
+                continue
+            path = cached_paths.get(pick)
+            if path is None:
+                all_defaults = False
+                default_notes.append(f"{kind}={pick} missing")
+            else:
+                short = path if len(path) <= 80 else "..." + path[-77:]
+                default_notes.append(f"{kind}={pick} ok ({short})")
+        if default_notes:
+            rows.append((
+                "Default models",
+                "ok" if all_defaults else "warn",
+                " | ".join(default_notes),
+            ))
     except Exception as exc:  # noqa: BLE001
         rows.append(("Weights cache", "warn", f"check failed: {exc}"))
 

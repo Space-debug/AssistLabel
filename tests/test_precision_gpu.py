@@ -84,11 +84,14 @@ def _match(ref, new):
     return box_ious, mask_ious, score_diff, len(used)
 
 
-def _sam3_run(images, half, prompt_batch):
+def _sam3_run(images, half, prompt_batch, fast_preprocess=False):
     from assistlabel.engines.sam3 import Sam3Engine
 
     prompts = [p.strip() for p in PROMPTS.split(",") if p.strip()]
-    engine = Sam3Engine(params={"prompt_batch": prompt_batch})
+    params = {"prompt_batch": prompt_batch}
+    if fast_preprocess:
+        params["fast_preprocess"] = True
+    engine = Sam3Engine(params=params)
     engine.load(device="cuda", half=half)
     try:
         return [
@@ -118,6 +121,27 @@ def test_sam3_bf16_matches_fp32():
         if masks:
             assert min(masks) >= 0.98
         assert score_diff <= 0.02
+
+
+def test_sam3_fast_preprocess_matches_processor():
+    _require_cuda()
+    images = _images()
+    ref = _sam3_run(images, half=True, prompt_batch=4, fast_preprocess=False)
+    new = _sam3_run(images, half=True, prompt_batch=4, fast_preprocess=True)
+
+    total_ref = sum(len(r) for r in ref)
+    total_new = sum(len(n) for n in new)
+    assert abs(total_new - total_ref) <= max(2, int(0.05 * total_ref))
+
+    boxes, masks, score_diff, matched = _match(
+        [d for r in ref for d in r], [d for n in new for d in n]
+    )
+    if total_ref:
+        assert matched >= 0.95 * total_ref
+        assert min(boxes) >= 0.97
+        if masks:
+            assert min(masks) >= 0.97
+        assert score_diff <= 0.05
 
 
 def test_sam3_prompt_batching_matches_sequential():

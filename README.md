@@ -44,7 +44,7 @@ assistlabel models download da3-metric-L   # DA3 米制深度 ~1.3GB（默认深
 | `assistlabel models list` | 浏览所有可用模型（含中文说明） |
 | `assistlabel models info KEY` | 查看单个模型规格 |
 | `assistlabel models download KEY` | 预下载权重 |
-| `assistlabel models check` | 环境体检（含已注册权重本地缓存状态统计） |
+| `assistlabel models check` | 环境体检（含已注册权重缓存状态、默认模型离线可用性与缓存路径） |
 
 已收录模型：
 
@@ -115,6 +115,7 @@ depth:
   # prefetch_workers: 2          # 并行解码/预处理线程；省略时按 CPU/内存自动（最多 16）
   # write_workers: 4             # PNG 写盘线程（省略时按 CPU 核数自动：min(16, max(2, cpu//2))）
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
+  # png_strategy: auto           # auto/default/filtered/rle/huffman/fixed（auto 按深度图平滑度自适应）
   # compile: false               # torch.compile（None=读 ASSISTLABEL_COMPILE 环境变量；缓存持久化）
 
 detect:
@@ -203,7 +204,7 @@ assistlabel run -c run.yaml [选项]
 | `--redo-depth` | 清除全部 depth 状态后重跑（分桶/精度策略修复后使用） |
 | `--force` | 跳过磁盘剩余空间预检 |
 | `--wait-lock SEC` | 等待其他进程释放 manifest 锁的最长秒数（默认 0 立即失败） |
-| `--shard-index I --shard-count N` | 多 GPU 分片：按文件大小贪心均衡地处理第 I/N 份图像（各 shard 独立计算一致划分，保持原顺序），写入 `out_dir/shards/shard_I`（完成后用 `merge-shards` 合并） |
+| `--shard-index I --shard-count N` | 多 GPU 分片：按像素数/格式代价估算贪心均衡地处理第 I/N 份图像（各 shard 独立计算一致划分，保持原顺序），写入 `out_dir/shards/shard_I`（完成后用 `merge-shards` 合并） |
 | `--gpus N` | 自动拉起 N 个 GPU shard 子进程并等待，全部成功后自动 `merge-shards`；日志写入 `out_dir/shards/logs/`（使用 `CUDA_VISIBLE_DEVICES` 中前 N 个设备）；自动在子进程间按 N 分摊 CPU 线程预算（`ASSISTLABEL_CPU_SHARDS`），并转发 `--parallel-tasks` |
 
 执行中可随时 Ctrl+C 中断：进度已保存，重跑自动续。
@@ -270,7 +271,7 @@ assistlabel status -c run.yaml [--tasks depth,detect] [--json]
 
 按任务显示 done / failed / pending、平均耗时、实测 wall 耗时与 ETA（wall 速率
 来自 `run_stats.json`，包含解码/写盘等真实阶段耗时；旧项目没有该文件时回退到
-manifest 平均推理耗时）；存在未合并 shard 时显示各 shard 进度；若类别定义、
+manifest 平均推理耗时）；存在未合并 shard 时显示各 shard 进度、剩余待处理量与 ETA；若类别定义、
 detect 参数或 depth 模型/`process_res`/`half` 在标注后变更，会提示用
 `--redo-detect` / `--redo-depth` 重刷。`--json` 输出机器可读进度（含警告与失败原因摘要）。
 `verify` 同样支持 `--json`。
@@ -291,18 +292,20 @@ assistlabel export -c run.yaml --format labelme [--workers N]               # X-
 回退为 bbox 矩形；`--simplify` 可选 Douglas-Peucker 简化，减少顶点数）。
 每次导出会先清理旧的 `images/` 与 `labels/`，避免更改 split/seed/类别后残留旧文件。
 `labelme` 导出每图一个 labelme JSON（polygon/rectangle shapes + score）到 `labelme/`。
+`train/val` 划分按类别做分层：每个类别都会尽量同时出现在 train/val，再按比例补足配额（确定性与 seed 绑定，不受 `--workers` 影响）。
 
 ### 3.5 viz — 生成可视化
 
 ```
-assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N] [--workers N] [--skip-empty]
+assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N] [--workers N] [--skip-empty] [--max-side N]
 ```
 
 从已有标注产物生成/刷新三个可视化目录（不重新推理，可重复执行）：
 `depth_viz/`（深度伪彩）、`detect_viz/`（检测叠加）、`semantic_viz/`（语义彩色）。
 适合在 `run` 之后按需生成，也可随时重刷；`--workers N` 可用多线程并行渲染，
 省略或传 `0` 时按 CPU 核数自动（`min(16, max(2, cpu//2))`）；`--skip-empty`
-在 semantic/detect 渲染中跳过零标注图像。
+在 semantic/detect 渲染中跳过零标注图像；`--max-side N` 把预览图等比缩小到最长边 ≤N
+（只影响 viz 预览，不改变 COCO/深度真值）。
 
 ### 3.6 validate — QA 质检
 
@@ -319,15 +322,16 @@ assistlabel validate -c run.yaml [--sample 50] [--report PATH] [--seed 0]
 ### 3.7 verify — 产物完整性校验
 
 ```
-assistlabel verify -c run.yaml [--repair] [--json] [--deep] [--workers N]
+assistlabel verify -c run.yaml [--repair] [--json] [--deep] [--quick] [--workers N]
 ```
 
 逐项检查 "done" 产物的完整性：深度 PNG 可读/uint16/有效率（>95% 无效像素标
 suspicious）/尺寸一致、COCO 可解析与逐图标注数量、标注结构/几何（category_id
 是否属于当前类别、bbox 是否越界/尺寸非正、segmentation RLE/polygon 形状、
 score/area 类型）、源图内容是否变更（stale）。`--deep` 额外交叉
-校验 `annotations.jsonl` 与 manifest 的 fragment 一致性；`--workers N` 并行
-读取深度 PNG / 源图哈希（省略或传 `0` 时按 CPU 核数自动）；`--json` 输出机器可读结果。`--repair` 把损坏条目
+校验 `annotations.jsonl` 与 manifest 的 fragment 一致性；`--quick` 跳过逐条标注结构/几何
+校验以加速大 COCO；`--workers N` 并行读取深度 PNG / 源图哈希（省略或传 `0` 时按 CPU 核数自动）；
+`--json` 输出机器可读结果。`--repair` 把损坏条目
 重置为待处理，随后 `run --resume` 只重做坏图。
 
 ### 3.8 models — 模型注册表
@@ -451,8 +455,17 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > 后台预加载 detect 模型，隐藏约 1~2s 的模型加载时间。detect 阶段的图像预处理
 > （processor）在后台预取线程中与上一批 GPU 推理重叠执行（双缓冲流水线），
 > mask 后处理按字节预算批量 D2H 传输（4K 按 96MB 临时显存预算动态缩小上采样
-> chunk，裁剪模式只对 ROI 做阈值化，不再为每个实例分配整图 bool 掩码）；
+> chunk；裁剪模式对面积 ≤25% 的 ROI 直接做 ROI-only 双线性插值，不再生成整张
+> 全分辨率 float/bool 掩码，阈值为 0.5 的掩码与全图插值逐像素一致）；
 > A100 22 类 128 图单卡全流程实测 38.9s → 37.9s。
+> 可选 `ASSISTLABEL_GPU_JPEG=1`：使用 torchvision/nvJPEG 在 GPU 上解码 JPEG
+> （A100 4K JPEG 解码+D2H 约 25ms vs CPU 约 70ms；首张有 CUDA 初始化开销，
+> nvJPEG 与 libjpeg-turbo 像素可能有少量差异，失败自动回退 CPU）。
+> depth PNG 编码 `png_strategy: auto` 按深度图平滑度自适应（平滑图 default/filtered
+> 比 RLE 更快且文件更小，高熵噪声图 RLE 更快）；并行任务共享解码现在也支持
+> 两阶段待处理列表部分重叠（resume 场景），并通过独立 mailbox 解耦队列背压；
+> 多 GPU 分片按像素数与 JPEG/PNG 格式代价加权；标注 journal 的 JSON 序列化已下沉
+> 到写线程池（ingest 线程只做顺序 append+fsync），可选 orjson 进一步加速。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
 > 计算 mask）；如需进一步启用内核融合，可在 run.yaml 设 `depth.compile: true` /
 > `detect.compile: true`（或 `ASSISTLABEL_COMPILE=1` 全局开关）使用
@@ -512,7 +525,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 276 passed, 7 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 287 passed, 8 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
