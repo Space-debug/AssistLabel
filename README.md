@@ -258,7 +258,9 @@ assistlabel verify -c run.yaml
 可用 `merge-shards --cleanup` 回收空间）。支持断点续跑：中断后对未完成 shard
 用同样的 `--shard-index/--shard-count` 重跑即可；`--limit` 在分片前全局截断。
 手动分片时若多个 shard 共享一台机器，可设 `ASSISTLABEL_CPU_SHARDS=N` 让各进程
-按份分摊解码/写盘线程预算（`--gpus N` 会自动设置）。
+按份分摊解码/写盘线程预算（`--gpus N` 会自动设置）；分片模式下配置里的
+`cuda:N` 会自动归一化为该 shard 可见的 `cuda`（避免 `CUDA_VISIBLE_DEVICES`
+单卡重映射后指向不存在的逻辑设备）。
 
 ### 3.3 status — 查看进度（只读，不执行处理）
 
@@ -448,8 +450,9 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > depth 与 detect 同时启用、显存 ≥20GB 且当前空闲显存 ≥8GB 时，depth 阶段会在
 > 后台预加载 detect 模型，隐藏约 1~2s 的模型加载时间。detect 阶段的图像预处理
 > （processor）在后台预取线程中与上一批 GPU 推理重叠执行（双缓冲流水线），
-> mask 后处理按字节预算批量 D2H 传输；A100 22 类 128 图单卡全流程实测
-> 38.9s → 37.9s。
+> mask 后处理按字节预算批量 D2H 传输（4K 按 96MB 临时显存预算动态缩小上采样
+> chunk，裁剪模式只对 ROI 做阈值化，不再为每个实例分配整图 bool 掩码）；
+> A100 22 类 128 图单卡全流程实测 38.9s → 37.9s。
 > SAM3 默认走无损路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存 query
 > 计算 mask）；如需进一步启用内核融合，可在 run.yaml 设 `depth.compile: true` /
 > `detect.compile: true`（或 `ASSISTLABEL_COMPILE=1` 全局开关）使用
@@ -509,7 +512,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 271 passed, 7 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 276 passed, 7 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

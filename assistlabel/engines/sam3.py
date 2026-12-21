@@ -27,6 +27,7 @@ from ..core.engine import (
 from ..core.geometry import nms_boxes
 
 MASK_CHUNK = 8  # survivors upsampled/transferred per batch (bounds GPU peak)
+MASK_UPSAMPLE_BYTES = 96 * 1024 * 1024  # full-res fp32 upsample buffer budget
 # Upper bound for combined decoder batch (images * prompts). Cross-image
 # prompt batching memory grows quickly (4 images x 8 prompts ~22GB peak);
 # groups larger than this are split into multiple decoder forwards.
@@ -1430,6 +1431,16 @@ class Sam3Engine(BaseEngine):
             return _crop_mask_rows(flat_np)
         return [np.array(flat_np[i], dtype=bool, copy=True) for i in range(total)]
 
+    @staticmethod
+    def _upsample_chunk_size(h: int, w: int) -> int:
+        """Bound full-res interpolate temporaries (4K: 2 masks, 1080p: 8)."""
+        try:
+            bytes_per_mask = max(1, int(h) * int(w) * 4)
+            budget = MASK_UPSAMPLE_BYTES
+            return max(1, min(MASK_CHUNK, max(1, budget // bytes_per_mask)))
+        except (TypeError, ValueError):
+            return 1
+
     def _postprocess(
         self,
         outputs: Any,
@@ -1544,10 +1555,11 @@ class Sam3Engine(BaseEngine):
                     batch_masks.clear()
                     batch_cropped.clear()
 
+                chunk_size = self._upsample_chunk_size(h, w)
                 for idx, items in by_batch.items():
                     instance = lazy_masks.instance_embeds[idx]
-                    for start in range(0, len(items), MASK_CHUNK):
-                        chunk_items = items[start:start + MASK_CHUNK]
+                    for start in range(0, len(items), chunk_size):
+                        chunk_items = items[start:start + chunk_size]
                         queries = torch.tensor(
                             [q for _idx, _pos, q in chunk_items],
                             dtype=torch.long, device=device,
@@ -1561,7 +1573,6 @@ class Sam3Engine(BaseEngine):
                             probs[:, None], size=(h, w),
                             mode="bilinear", align_corners=False,
                         )[:, 0]
-                        full_mask = ups > 0.5
                         if gpu_crop:
                             bboxes = self._low_res_bboxes(probs > 0.5, h, w)
                             for j, bbox in enumerate(bboxes):
@@ -1569,20 +1580,23 @@ class Sam3Engine(BaseEngine):
                                     batch_cropped.append((None, (0, 0, 0, 0)))
                                 else:
                                     x0, y0, x1, y1 = bbox
+                                    # Threshold only the ROI instead of
+                                    # materializing a full-resolution bool map.
                                     batch_cropped.append((
-                                        full_mask[j, y0:y1, x0:x1],
+                                        ups[j, y0:y1, x0:x1] > 0.5,
                                         bbox,
                                     ))
                         else:
-                            batch_masks.append(full_mask)
+                            batch_masks.append(ups > 0.5)
                         batch_entries.extend(chunk_items)
                         if len(batch_entries) >= max_entries:
                             transfer()
                 transfer()
         elif masks_all is not None and groups:
             for (h, w), entries in groups.items():
-                for start in range(0, len(entries), MASK_CHUNK):
-                    chunk = entries[start:start + MASK_CHUNK]
+                chunk_size = self._upsample_chunk_size(h, w)
+                for start in range(0, len(entries), chunk_size):
+                    chunk = entries[start:start + chunk_size]
                     b_idx = torch.tensor(
                         [e[0] for e in chunk], dtype=torch.long,
                         device=masks_all.device,
@@ -1599,8 +1613,11 @@ class Sam3Engine(BaseEngine):
                         probs[:, None], size=(h, w),
                         mode="bilinear", align_corners=False,
                     )[:, 0]
-                    full_mask = ups > 0.5
-                    if crop_masks and self.device == "cuda" and self._torch is not None:
+                    gpu_crop = (
+                        crop_masks and self.device == "cuda"
+                        and self._torch is not None
+                    )
+                    if gpu_crop:
                         bboxes = self._low_res_bboxes(probs > 0.5, h, w)
                         entries_crop: list[tuple[Any, tuple[int, int, int, int]]] = []
                         for j, bbox in enumerate(bboxes):
@@ -1609,10 +1626,11 @@ class Sam3Engine(BaseEngine):
                             else:
                                 x0, y0, x1, y1 = bbox
                                 entries_crop.append((
-                                    full_mask[j, y0:y1, x0:x1], bbox,
+                                    ups[j, y0:y1, x0:x1] > 0.5, bbox,
                                 ))
                         masks_np = self._cropped_gpu_masks_to_cpu(entries_crop)
                     else:
+                        full_mask = ups > 0.5
                         masks_np = self._masks_to_cpu(
                             [full_mask], crop=crop_masks
                         )

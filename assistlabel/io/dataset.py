@@ -141,9 +141,12 @@ def scan_images(
             dirnames[:] = keep
         for name in filenames:
             p = dir_path / name
-            if p.suffix.lower() not in IMAGE_SUFFIXES:
-                continue
-            if pats is not None:
+            if pats is None:
+                if p.suffix.lower() not in IMAGE_SUFFIXES:
+                    continue
+            else:
+                # Explicit patterns are authoritative (allows formats outside
+                # the built-in suffix list, e.g. custom/raw extensions).
                 nm = name.lower()
                 rel = p.relative_to(root).as_posix().lower()
                 if not any(fnmatch.fnmatch(nm, pat) or fnmatch.fnmatch(rel, pat) for pat in pats):
@@ -206,6 +209,38 @@ def find_output_collisions(
         p = Path(image)
         by_stem.setdefault(output_stem(p, image_dir), []).append(p)
     return {stem: paths for stem, paths in by_stem.items() if len(paths) > 1}
+
+
+def raise_on_output_collisions(
+    images: list[str | Path],
+    image_dir: str | Path | None = None,
+    *,
+    action: str = "writing outputs",
+) -> None:
+    """Raise a clear RuntimeError when multiple images share an output stem."""
+    collisions = find_output_collisions(images, image_dir)
+    if not collisions:
+        return
+
+    def _display(p: Path) -> str:
+        if image_dir is not None:
+            try:
+                return str(p.relative_to(image_dir))
+            except ValueError:
+                pass
+        return str(p)
+
+    details = []
+    for stem, paths in sorted(collisions.items())[:5]:
+        names = ", ".join(_display(p) for p in paths[:3])
+        details.append(f"{stem!r}: {names}")
+    if len(collisions) > 5:
+        details.append(f"... and {len(collisions) - 5} more stems")
+    raise RuntimeError(
+        f"Output filename collision while {action}: different source images "
+        "map to the same output stem; rename or move them so outputs are not "
+        "silently overwritten. Collisions: " + "; ".join(details)
+    )
 
 
 def resolve_image_path(image_dir: str | Path, file_name: str | Path) -> Path | None:

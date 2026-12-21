@@ -32,6 +32,7 @@ from .dataset import (
     atomic_write,
     durable_writes_enabled,
     output_stem,
+    raise_on_output_collisions,
     resolve_image_path,
 )
 
@@ -1364,10 +1365,25 @@ def _write_labelme_image(
     return len(shapes)
 
 
+def _check_coco_stem_collisions(images: list, image_dir: Path, action: str) -> None:
+    """Fail before writing derived per-image files if stems would collide."""
+    paths = []
+    for im in images:
+        if not isinstance(im, dict):
+            continue
+        src = resolve_image_path(image_dir, im.get("file_name", ""))
+        if src is not None:
+            paths.append(src)
+    raise_on_output_collisions(paths, image_dir, action=action)
+
+
 def _export_labelme_full(
     coco_json: str | Path, out_dir: Path, image_dir: Path, workers: int = 1
 ) -> dict:
     coco = coco_load(coco_json)
+    _check_coco_stem_collisions(
+        coco.get("images", []), image_dir, "exporting labelme"
+    )
     cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
     anns_by_img: dict[int, list[dict]] = {}
     for ann in coco.get("annotations", []):
@@ -1412,6 +1428,7 @@ def export_labelme(
             coco_json, out_dir, image_dir, workers=workers
         )
     categories, images = header
+    _check_coco_stem_collisions(images, image_dir, "exporting labelme")
     cats = {c["id"]: c["name"] for c in categories if isinstance(c, dict)}
     images_by_id = {
         im.get("id"): im for im in images if isinstance(im, dict)
@@ -1549,6 +1566,9 @@ def _export_ultralytics_full(
     segmentation: bool, simplify: float, workers: int = 1,
 ) -> dict:
     coco = coco_load(coco_json)
+    _check_coco_stem_collisions(
+        coco.get("images", []), image_dir, "exporting ultralytics"
+    )
     _reset_ultralytics_dirs(out_dir)
     cats = {c["id"]: c["name"] for c in coco.get("categories", [])}
     yolo_id = _write_ultralytics_meta(out_dir, cats)
@@ -1620,6 +1640,7 @@ def export_ultralytics(
             copy_fallback, segmentation, simplify, workers=workers,
         )
     categories, images = header
+    _check_coco_stem_collisions(images, image_dir, "exporting ultralytics")
     _reset_ultralytics_dirs(out_dir)
     cats = {c["id"]: c["name"] for c in categories if isinstance(c, dict)}
     yolo_id = _write_ultralytics_meta(out_dir, cats)

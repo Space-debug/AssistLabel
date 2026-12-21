@@ -443,6 +443,14 @@ def run(
         root_out = cfg.dataset.out_dir
         run_cfg = cfg.model_copy(deep=True)
         run_cfg.dataset.out_dir = root_out / "shards" / f"shard_{shard_index}"
+        # Some shard launchers restrict CUDA_VISIBLE_DEVICES to one physical
+        # card, remapping it to logical cuda:0; a config pinned to cuda:N
+        # would then point at a non-existent device. Normalize indexed CUDA
+        # devices to the shard's visible "cuda" while leaving CPU devices alone.
+        for section in (run_cfg.depth, run_cfg.detect):
+            dev = str(getattr(section, "device", "") or "")
+            if dev.lower().startswith("cuda") and ":" in dev:
+                section.device = "cuda"
         exclude_dir = root_out
         console.print(
             f"Shard [cyan]{shard_index}/{shard_count}[/] -> {run_cfg.dataset.out_dir}"

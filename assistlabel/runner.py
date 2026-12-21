@@ -79,10 +79,10 @@ from .io.dataset import (
     atomic_write,
     durable_writes_enabled,
     file_hash,
-    find_output_collisions,
     image_dimensions,
     out_paths,
     output_stem,
+    raise_on_output_collisions,
     relative_image_name,
     resolve_image_path,
     scan_images,
@@ -1539,8 +1539,20 @@ def _build_viz(
             kind_results = [r[kind] for r in results if kind in r]
             counts[kind] += summarize(kind_results)
 
+    def check_sources_viz(image_list: list[Any], action: str) -> None:
+        sources = []
+        for im in image_list:
+            if not isinstance(im, dict):
+                continue
+            src = resolve_image_path(image_dir, im.get("file_name", ""))
+            if src is not None:
+                sources.append(src)
+        raise_on_output_collisions(sources, image_dir, action=action)
+
     def full_load_run() -> None:
         coco = coco_load(coco_path)
+        wanted = capped(coco.get("images", []))
+        check_sources_viz(wanted, "rendering visualizations")
         cats = {
             c["id"]: c["name"] for c in coco.get("categories", [])
             if isinstance(c, dict)
@@ -1557,7 +1569,6 @@ def _build_viz(
         for ann in coco.get("annotations", []):
             if isinstance(ann, dict):
                 anns_by_img.setdefault(ann.get("image_id"), []).append(ann)
-        wanted = capped(coco.get("images", []))
         results = run_map(
             lambda im: render(im, anns_by_img.get(im.get("id"), [])), wanted
         )
@@ -1574,6 +1585,7 @@ def _build_viz(
     max_cid = max(list(cats), default=0)
     render = make_renderers(cats, max_cid)
     wanted = [im for im in capped(images) if isinstance(im, dict)]
+    check_sources_viz(wanted, "rendering visualizations")
     wanted_by_id = {im.get("id"): im for im in wanted}
     done: set = set()
     try:
@@ -3323,25 +3335,9 @@ def run_pipeline(
     # to the same stem (img.jpg vs img.png, or "a__b/c.png" vs "a/b__c.png")
     # would silently overwrite each other. Check the full selected list before
     # sharding so collisions spanning shards are caught too.
-    collisions = find_output_collisions(images, cfg.dataset.image_dir)
-    if collisions:
-        def _display_name(p: Path) -> str:
-            try:
-                return str(p.relative_to(cfg.dataset.image_dir))
-            except ValueError:
-                return str(p)
-
-        details = []
-        for stem, paths in sorted(collisions.items())[:5]:
-            names = ", ".join(_display_name(p) for p in paths[:3])
-            details.append(f"{stem!r}: {names}")
-        if len(collisions) > 5:
-            details.append(f"... and {len(collisions) - 5} more stems")
-        raise RuntimeError(
-            "Output filename collision: different source images map to the same "
-            "output stem; rename or move them before running so outputs are not "
-            "silently overwritten. Collisions: " + "; ".join(details)
-        )
+    raise_on_output_collisions(
+        images, cfg.dataset.image_dir, action="running the pipeline"
+    )
     if shard_count > 1:
         images = _balanced_shard(images, shard_index, shard_count)
 
