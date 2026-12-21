@@ -13,6 +13,7 @@ if the file is present (full HF cache) ``from_pretrained`` is preferred.
 from __future__ import annotations
 
 import gc
+import math
 import os
 import threading
 import types
@@ -362,6 +363,114 @@ def _flatten_detr_features(
         )
         cache[cache_key] = spatial_shapes
     return features_flat, pos_flat, spatial_shapes
+
+
+def _fast_apply_rotary_pos_emb_2d(
+    q: Any, k: Any, cos: Any, sin: Any,
+) -> tuple[Any, Any]:
+    """Bitwise-identical 2D RoPE with fewer elementwise kernel launches.
+
+    transformers' implementation builds a rotated copy (neg + stack copy),
+    then does four full-size multiplies/adds. SAM3's rotary frequencies repeat
+    each value across adjacent pairs, so computing the two output components
+    with ``addcmul`` avoids the intermediate rotated tensor while preserving
+    fp32 arithmetic and output values exactly.
+    """
+    import torch
+
+    batch, heads, seq, dim = q.shape
+    half = dim // 2
+    qf = q.float()
+    kf = k.float()
+    if not q.is_cuda:
+        # CPU addcmul uses FMA while the stock separate mul/add path rounds
+        # differently by 1 ULP in fp32; keep the exact stock math off-CUDA.
+        def _rot(x):
+            xv = x.view(batch, heads, seq, half, 2)
+            x1, x2 = xv.unbind(dim=-1)
+            return torch.stack((-x2, x1), dim=-1).flatten(start_dim=-2)
+
+        qo = qf * cos + _rot(qf) * sin
+        ko = kf * cos + _rot(kf) * sin
+        return qo.type_as(q), ko.type_as(k)
+    qv = qf.view(batch, heads, seq, half, 2)
+    kv = kf.view(batch, heads, seq, half, 2)
+    c = cos[..., ::2]
+    s = sin[..., ::2]
+    if c.dim() == 2:
+        c = c.unsqueeze(0)
+        s = s.unsqueeze(0)
+    neg_s = -s
+    q1 = qv[..., 0]
+    q2 = qv[..., 1]
+    k1 = kv[..., 0]
+    k2 = kv[..., 1]
+    qo = torch.empty_like(qf)
+    ko = torch.empty_like(kf)
+    qov = qo.view(batch, heads, seq, half, 2)
+    kov = ko.view(batch, heads, seq, half, 2)
+    qov[..., 0] = torch.addcmul(q1 * c, q2, neg_s)
+    qov[..., 1] = torch.addcmul(q2 * c, q1, s)
+    kov[..., 0] = torch.addcmul(k1 * c, k2, neg_s)
+    kov[..., 1] = torch.addcmul(k2 * c, k1, s)
+    return qo.type_as(q), ko.type_as(k)
+
+
+def _fast_rpb_matrix(
+    torch: Any, decoder: Any, reference_boxes: Any, spatial_shape: tuple,
+    box_cxcywh_to_xyxy: Any,
+) -> Any:
+    """Build the padded DETR box-relative-position bias in final layout.
+
+    The stock implementation computes an intermediate ``[B,Q,H,W,heads]``
+    tensor, permutes + copies it to ``[B,heads,Q,HW]``, then ``F.pad`` copies
+    the whole tensor again to add the presence-token row. Writing the final
+    ``[B,heads,Q+1,H*W]`` broadcast directly is bitwise identical and avoids
+    two full-size temporaries per decoder layer (~400MB vs 132MB at the
+    default 72x72 vision feature map for an 8-row decode group).
+    """
+    height, width = spatial_shape
+    boxes_xyxy = box_cxcywh_to_xyxy(reference_boxes)
+    batch_size, num_queries, _ = boxes_xyxy.shape
+    coords_h, coords_w = decoder._get_coords(
+        height, width, dtype=reference_boxes.dtype,
+        device=reference_boxes.device,
+    )
+    deltas_y = (
+        coords_h.view(1, -1, 1)
+        - boxes_xyxy.reshape(-1, 1, 4)[:, :, 1:4:2]
+    )
+    deltas_y = deltas_y.view(batch_size, num_queries, -1, 2)
+    deltas_x = (
+        coords_w.view(1, -1, 1)
+        - boxes_xyxy.reshape(-1, 1, 4)[:, :, 0:3:2]
+    )
+    deltas_x = deltas_x.view(batch_size, num_queries, -1, 2)
+    scale = 8.0
+    log_base = math.log2(8)
+    dx = deltas_x * scale
+    dx = torch.sign(dx) * torch.log2(torch.abs(dx) + 1.0) / log_base
+    dy = deltas_y * scale
+    dy = torch.sign(dy) * torch.log2(torch.abs(dy) + 1.0) / log_base
+    emb_x = decoder.box_rpb_embed_x(dx)  # [B,Q,W,heads]
+    emb_y = decoder.box_rpb_embed_y(dy)  # [B,Q,H,heads]
+    num_heads = emb_x.shape[-1]
+    emb_x = emb_x.permute(0, 3, 1, 2)  # [B,heads,Q,W]
+    emb_y = emb_y.permute(0, 3, 1, 2)  # [B,heads,Q,H]
+    feat_h = emb_y.shape[-1]
+    feat_w = emb_x.shape[-1]
+    pad_x = emb_x.new_zeros(
+        (batch_size, num_heads, num_queries + 1, feat_w)
+    )
+    pad_y = emb_y.new_zeros(
+        (batch_size, num_heads, num_queries + 1, feat_h)
+    )
+    pad_x[:, :, 1:, :] = emb_x
+    pad_y[:, :, 1:, :] = emb_y
+    # Output layout is directly [B, heads, Q+1, H*W] (contiguous).
+    return (
+        pad_y.unsqueeze(-1) + pad_x.unsqueeze(-2)
+    ).view(batch_size, num_heads, num_queries + 1, feat_h * feat_w)
 
 
 def _install_cached_coords(torch: Any, detr_decoder: Any) -> bool:
@@ -721,6 +830,125 @@ class Sam3Engine(BaseEngine):
             detr_encoder.forward = types.MethodType(_detr_encoder_forward, detr_encoder)
 
         _install_cached_coords(torch, getattr(model, "detr_decoder", None))
+
+        # Faster bitwise-identical 2D RoPE for the ViT vision encoder.
+        orig_rope = getattr(module, "apply_rotary_pos_emb_2d", None)
+        if callable(orig_rope) and not getattr(
+            orig_rope, "_assistlabel_fast_rope", False
+        ):
+            _fast_apply_rotary_pos_emb_2d._assistlabel_fast_rope = True
+            module.apply_rotary_pos_emb_2d = _fast_apply_rotary_pos_emb_2d
+
+        # Custom DETR decoder: direct-layout padded RPB (exact), single
+        # output_layer_norm per layer, and only the final layer's boxes/
+        # presence/hidden states are materialized for Sam3Model's heads.
+        detr_decoder = getattr(model, "detr_decoder", None)
+        inverse_sigmoid = getattr(module, "inverse_sigmoid", None)
+        box_cxcywh_to_xyxy = getattr(module, "box_cxcywh_to_xyxy", None)
+        if (
+            detr_decoder is not None
+            and callable(inverse_sigmoid)
+            and callable(box_cxcywh_to_xyxy)
+            and hasattr(detr_decoder, "layers")
+            and hasattr(detr_decoder, "query_embed")
+            and hasattr(detr_decoder, "reference_points")
+            and hasattr(detr_decoder, "presence_token")
+            and not getattr(detr_decoder, "_assistlabel_fast_decoder", False)
+        ):
+            def _detr_decoder_forward(
+                self, vision_features, text_features, vision_pos_encoding=None,
+                text_mask=None, spatial_shapes=None, **kwargs,
+            ):
+                batch_size = vision_features.shape[0]
+                query_embeds = (
+                    self.query_embed.weight.unsqueeze(0)
+                    .expand(batch_size, -1, -1)
+                )
+                reference_boxes = (
+                    self.reference_points.weight.unsqueeze(0)
+                    .expand(batch_size, -1, -1).sigmoid()
+                )
+                presence_token = (
+                    self.presence_token.weight.unsqueeze(0)
+                    .expand(batch_size, -1, -1)
+                )
+                hidden_states = torch.cat(
+                    [presence_token, query_embeds], dim=1
+                )
+                text_cross_attn_mask = None
+                if text_mask is not None:
+                    text_cross_attn_mask = create_bidirectional_mask(
+                        config=self.config,
+                        inputs_embeds=hidden_states,
+                        attention_mask=text_mask,
+                        encoder_hidden_states=text_features,
+                    )
+                spatial_shape = None
+                if spatial_shapes is not None and spatial_shapes.shape[0] == 1:
+                    spatial_shape = (
+                        spatial_shapes[0, 0], spatial_shapes[0, 1]
+                    )
+                layers = self.layers
+                last_normed = None
+                last_presence = None
+                ref_before_final = reference_boxes
+                n_layers = len(layers)
+                for idx, layer in enumerate(layers):
+                    query_sine_embed = self.position_encoding.encode_boxes(
+                        reference_boxes.unsqueeze(2)[:, :, 0, :]
+                    )
+                    query_pos = self.ref_point_head(query_sine_embed)
+                    vision_cross_attn_mask = None
+                    if spatial_shape is not None:
+                        vision_cross_attn_mask = _fast_rpb_matrix(
+                            torch, self, reference_boxes, spatial_shape,
+                            box_cxcywh_to_xyxy,
+                        )
+                    hidden_states = layer(
+                        hidden_states,
+                        query_pos=query_pos,
+                        text_features=text_features,
+                        vision_features=vision_features,
+                        vision_pos_encoding=vision_pos_encoding,
+                        text_cross_attn_mask=text_cross_attn_mask,
+                        vision_cross_attn_mask=vision_cross_attn_mask,
+                        **kwargs,
+                    )
+                    query_hidden_states = hidden_states[:, 1:]
+                    normed = self.output_layer_norm(query_hidden_states)
+                    if idx == n_layers - 1:
+                        ref_before_final = reference_boxes
+                        last_normed = normed
+                        presence_hidden = hidden_states[:, :1]
+                        presence_logits = (
+                            self.presence_head(
+                                self.presence_layer_norm(presence_hidden)
+                            ).squeeze(-1)
+                        )
+                        last_presence = presence_logits.clamp(
+                            min=-self.clamp_presence_logit_max_val,
+                            max=self.clamp_presence_logit_max_val,
+                        )
+                    else:
+                        reference_boxes_before_sigmoid = inverse_sigmoid(
+                            reference_boxes
+                        )
+                        delta_boxes = self.box_head(normed)
+                        reference_boxes = (
+                            delta_boxes + reference_boxes_before_sigmoid
+                        ).sigmoid().detach()
+                return types.SimpleNamespace(
+                    intermediate_hidden_states=last_normed.unsqueeze(0),
+                    reference_boxes=ref_before_final.unsqueeze(0),
+                    presence_logits=last_presence.unsqueeze(0),
+                    hidden_states=None,
+                    attentions=None,
+                )
+
+            detr_decoder.forward = types.MethodType(
+                _detr_decoder_forward, detr_decoder
+            )
+            detr_decoder._assistlabel_fast_decoder = True
         return True
 
     def _call_model(
@@ -1899,35 +2127,91 @@ class Sam3Engine(BaseEngine):
                     batch_cropped.clear()
 
                 chunk_size = self._upsample_chunk_size(h, w)
-                for idx, items in by_batch.items():
-                    instance = lazy_masks.instance_embeds[idx]
-                    for start in range(0, len(items), chunk_size):
-                        chunk_items = items[start:start + chunk_size]
-                        queries = torch.tensor(
-                            [q for _idx, _pos, q in chunk_items],
-                            dtype=torch.long, device=device,
+                if gpu_crop:
+                    # Batch low-res ROI bbox extraction across chunks/rows in
+                    # this target-size group: one host sync instead of one per
+                    # chunk, while full-resolution upsampling stays bounded by
+                    # the same byte budget below.
+                    lh, lw = (
+                        int(v) for v in lazy_masks.instance_embeds.shape[-2:]
+                    )
+                    max_lowres_queries = max(
+                        1,
+                        (32 * 1024 * 1024) // max(1, lh * lw * 4),
+                    )
+                    pending: list[tuple[list[tuple[int, int, int]], Any]] = []
+                    pending_queries = 0
+
+                    def flush_pending() -> None:
+                        nonlocal pending_queries
+                        if not pending:
+                            return
+                        if len(pending) == 1:
+                            all_probs = pending[0][1]
+                        else:
+                            all_probs = torch.cat(
+                                [p for _items, p in pending], dim=0
+                            )
+                        bboxes_all = self._low_res_bboxes(
+                            all_probs > 0.5, h, w
                         )
-                        embeddings = lazy_masks.mask_embeddings[idx, queries]
-                        logits = torch.einsum(
-                            "mc,chw->mhw", embeddings, instance
-                        ).float()
-                        probs = torch.sigmoid(logits)
-                        if gpu_crop:
-                            bboxes = self._low_res_bboxes(probs > 0.5, h, w)
+                        off = 0
+                        for chunk_items, probs in pending:
+                            m = int(probs.shape[0])
+                            bboxes = bboxes_all[off:off + m]
+                            off += m
                             batch_cropped.extend(
                                 self._mask_rois_from_probs(
                                     probs, h, w, bboxes
                                 )
                             )
-                        else:
+                            batch_entries.extend(chunk_items)
+                            if len(batch_entries) >= max_entries:
+                                transfer()
+                        pending.clear()
+                        pending_queries = 0
+
+                    for idx, items in by_batch.items():
+                        instance = lazy_masks.instance_embeds[idx]
+                        queries_all = torch.tensor(
+                            [q for _idx, _pos, q in items],
+                            dtype=torch.long, device=device,
+                        )
+                        for start in range(0, len(items), chunk_size):
+                            chunk_items = items[start:start + chunk_size]
+                            queries = queries_all[start:start + len(chunk_items)]
+                            embeddings = lazy_masks.mask_embeddings[idx, queries]
+                            logits = torch.einsum(
+                                "mc,chw->mhw", embeddings, instance
+                            ).float()
+                            probs = torch.sigmoid(logits)
+                            pending.append((chunk_items, probs))
+                            pending_queries += len(chunk_items)
+                            if pending_queries >= max_lowres_queries:
+                                flush_pending()
+                    flush_pending()
+                else:
+                    for idx, items in by_batch.items():
+                        instance = lazy_masks.instance_embeds[idx]
+                        for start in range(0, len(items), chunk_size):
+                            chunk_items = items[start:start + chunk_size]
+                            queries = torch.tensor(
+                                [q for _idx, _pos, q in chunk_items],
+                                dtype=torch.long, device=device,
+                            )
+                            embeddings = lazy_masks.mask_embeddings[idx, queries]
+                            logits = torch.einsum(
+                                "mc,chw->mhw", embeddings, instance
+                            ).float()
+                            probs = torch.sigmoid(logits)
                             ups = torch.nn.functional.interpolate(
                                 probs[:, None], size=(h, w),
                                 mode="bilinear", align_corners=False,
                             )[:, 0]
                             batch_masks.append(ups > 0.5)
-                        batch_entries.extend(chunk_items)
-                        if len(batch_entries) >= max_entries:
-                            transfer()
+                            batch_entries.extend(chunk_items)
+                            if len(batch_entries) >= max_entries:
+                                transfer()
                 transfer()
         elif masks_all is not None and groups:
             for (h, w), entries in groups.items():

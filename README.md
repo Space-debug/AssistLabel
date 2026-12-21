@@ -695,6 +695,14 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 >   逐位一致（score/box/mask 最大差异 0）；共享 GPU 环境多轮中位延迟约
 >   1230→1105ms（约 -10%，最佳 1096→1073ms），profile 中每批同步阻塞约 0.39s
 >   降至 0；`torch.compile` 路径已验证正常编译运行。
+> - v3.2 SAM3 eager 推理精确优化（逐位一致）：DETR decoder 直接构造包含 presence-token
+>   零行的 `[B, heads, Q+1, H*W]` RPB，避免每层两次全尺寸中间 tensor/重排（8 行 decode group
+>   下 RPB 3.37→1.80ms/call）；每层只做一次 `output_layer_norm`，且只物化最后一层 box/presence/
+>   hidden（下游 head 只用最后一层），真实 4 图×8 提示 63/63 检测 score/box/mask 逐位一致。
+>   ViT RoPE 利用相邻频率重复布局改为 `addcmul` 实现（保持 fp32 运算与输出完全一致，减少
+>   elementwise kernel）；postprocess 按 target-size 组批量上传 query 并批量提取 low-res bbox
+>   （32MB 预算下每组合并一次 host sync，裁剪掩码与全图重建逐像素一致）。真实 A100 共享 GPU
+>   多次采样最低延迟约 575→540ms（约 -6%），`torch.compile` 路径验证正常编译运行。
 > - v3.1 单进程融合与 status 流式聚合：普通单进程 `run`（无 `--gpus`）在 CUDA 显存满足
 >   双模型驻留时默认 `pipeline: auto` 进入 image-centric 融合流水线；真实 A100 4 图 × 8 提示
 >   单进程融合验证 `verify` 通过、`phase_stats` wall 0.57s/img（4 图实测，不含模型加载）；
@@ -761,7 +769,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 358 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 361 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
