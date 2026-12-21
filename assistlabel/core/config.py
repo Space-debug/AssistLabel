@@ -309,6 +309,12 @@ class DownloadCfg(BaseModel):
 
 class RunConfig(BaseModel):
     dataset: DatasetCfg
+    storage: str = Field(
+        default="sqlite",
+        description="State/annotation store: sqlite (v2 default, WAL DB "
+        "state.sqlite3 with legacy JSON/COCO compatibility exports) or jsonl "
+        "(v1 manifest.jsonl + annotations.jsonl + annotations.json)",
+    )
     png_backend: str = Field(
         default="auto",
         description="PNG backend for depth encode/source decode: auto "
@@ -316,6 +322,14 @@ class RunConfig(BaseModel):
         "(optional extra: pip install imagecodecs)",
     )
     tasks: list[str] = Field(default_factory=lambda: ["depth", "detect"])
+
+    @field_validator("storage")
+    @classmethod
+    def _check_storage(cls, v: str) -> str:
+        name = str(v).strip().lower()
+        if name not in ("sqlite", "jsonl"):
+            raise ValueError("storage must be sqlite or jsonl")
+        return name
 
     @field_validator("png_backend")
     @classmethod

@@ -117,6 +117,7 @@ dataset:
   out_dir: "data/labeled"                     # 输出根目录
   patterns: ["*.jpg", "*.jpeg", "*.png", "*.bmp"]  # 图像文件匹配模式
 
+# storage: sqlite             # v2 默认：WAL state.sqlite3（结束/阶段导出兼容 manifest.jsonl/annotations.jsonl/.json）；jsonl 为 v1 旧存储
 tasks: [depth, detect]          # 要执行的任务（任意子集: depth / detect）
 # parallel_tasks: auto         # depth/detect 并发（需 fuse_depth=false；auto=显存足够时自动开启，也可 true/false）
 # png_backend: auto            # PNG 后端：auto（已装 imagecodecs 则用，否则 opencv）/ opencv / imagecodecs
@@ -170,10 +171,11 @@ detect:
 
 ```
 out_dir/
-├── manifest.jsonl      # 每图一行：路径、任务状态、耗时（运行中增量追加，阶段结束压缩；断点续跑 + 溯源依据）
+├── state.sqlite3       # v2 主存储：SQLite WAL（task 状态 + 每图 COCO fragment + 图像元数据；崩溃安全事务）
+├── manifest.jsonl      # 兼容导出视图：每图一行任务状态/耗时（由 state.sqlite3 在保存时刷新）
 ├── run_stats.json      # 最近一次各阶段实测吞吐（status 用它估算 ETA，含解码/写盘等真实耗时）
-├── annotations.json    # 标准 COCO：polygon/RLE 实例掩码 + bbox + score
-├── annotations.jsonl   # detect 增量日志：每图一行，崩溃后据此重建 annotations.json
+├── annotations.json    # 兼容导出 COCO：polygon/RLE 实例掩码 + bbox + score
+├── annotations.jsonl   # 兼容导出 journal：每图一行（由 SQLite 记录流水线导出，verify --deep 可读）
 ├── classes.txt         # 类别索引 -> 类别名（0=background）
 ├── depth/
 │   └── xxx.png         # 16-bit PNG，uint16 毫米，depth_m = pixel/1000，无效=0
@@ -393,6 +395,30 @@ assistlabel help run              # run 的用法与选项
 assistlabel help models download  # 多级子命令
 ```
 
+### 2.x v2 架构：SQLite/WAL + 统一调度
+
+- **主状态/标注存储**：`out_dir/state.sqlite3`（SQLite WAL）。
+  - 表：`images`（图像元数据/`total_objects`）、`tasks`（逐图逐任务状态、耗时、错误与扩展 JSON）、
+    `annotations`（每图 COCO fragment，按 `file_name` 唯一）、`phase_stats`、`meta`（schema/兼容导出 stamp）。
+  - 每个 detect 结果与 `detect=done` 状态在同一事务提交；depth 任务 `mark` 也是独立 WAL 事务；
+    崩溃后由 SQLite 恢复，`--resume` 不再扫描/压缩 JSONL 日志。批量 detect 写入使用单事务
+    `record_detect_batch`。
+  - 兼容导出：阶段/运行结束会把 SQLite 内容流式导出为 `manifest.jsonl`、`annotations.jsonl`、
+    `annotations.json`（以及 `run_stats.json` 保持旧格式），供 `verify/viz/validate/export` 及旧工具使用；
+    若外部修改了兼容 `manifest.jsonl`/`annotations.jsonl`，下次打开 store 会按 mtime/size 自动同步回 SQLite
+    （兼容 v1 手工修复/测试流程）。
+  - 旧输出目录首次用 v2 打开且无 `state.sqlite3` 时自动从 legacy `manifest.jsonl`/`annotations.jsonl`
+    （或 `annotations.json`）迁移；也可显式配置 `storage: jsonl` 继续使用 v1 三文件存储。
+- **统一调度器**：`core/scheduler.py`
+  - `build_work_plan(cfg, state, tasks, images, resume, can_parallel=...)` 统一计算各任务 pending、
+    skipped、活动任务和 depth/detect 并行策略（基于 SQLite/legacy 状态，不再各处重复实现）。
+  - `UnifiedScheduler` 统一管理并发 CPU 预算（并行时各半）、共享解码/阶段执行、
+    sibling 取消（任一阶段异常/Ctrl+C 立即通知另一阶段优雅退出）和失败计数汇总；
+    `run_pipeline` 的并行分支与单任务分支均消费同一 `WorkPlan`。
+- **兼容性**：`storage: sqlite` 为 v2 默认；`storage: jsonl` 保留 v1 行为。分片 shard 同样写 SQLite 并导出
+  兼容文件，`merge-shards` 后可被 v2 自动迁移/续跑。SQLite busy timeout + 独立连接锁（`manifest.jsonl.lock`）
+  继续防止并发 run 互相覆盖。
+
 ---
 
 ## 4. 性能调优（run.yaml `depth:` 段）
@@ -587,6 +613,9 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 >   1.81s→1.10s（约 -39%，JSON 解析成为主耗时）。
 > - 本轮 PNG 后端与 depth-only 降分辨率 JPEG：见上方性能段实测（PNG 写盘约 2×；
 >   深度 PNG 读约 -7%；depth-only 64 图含加载 -6.5%；降分辨率 JPEG 深度误差 ~1%）。
+> - v2 SQLite/WAL 存储：2000 次 `mark` 顺序写入 0.63s（约 0.32ms/次，含 fsync/WAL 事务），
+>   4 线程并发 1000 次 0.32s；detect 批量结果走单事务 `record_detect_batch`。legacy JSONL
+>   仍可用于对照/兼容。
 > - `manifest.save()`（50k 记录）：序列化移出锁后并发 `mark()` 最大阻塞 186ms→约 50ms，
 >   顺序保存因浅拷贝 228ms→284ms（每阶段一次，换写线程不卡顿）。
 > - depth-only JPEG 降分辨率解码评估：1080p JPEG full 6.28ms → half 3.91ms
@@ -611,7 +640,9 @@ assistlabel/
 │   ├── engine.py     # BaseEngine：懒加载 / unload 显存共享；Detection 数据类
 │   ├── ontology.py   # 类别名 <-> SAM3 提示词（兼容层，已合并到 run.yaml）
 │   ├── config.py     # pydantic 运行配置
-│   └── pipeline.py   # manifest.jsonl 断点续跑 + 单图任务执行
+│   ├── store.py      # v2 SQLite/WAL 状态+标注存储（迁移/导出兼容 JSON/COCO）
+│   ├── scheduler.py  # v2 统一调度：pending 计划、并行判定、共享预算、取消传播
+│   └── pipeline.py   # 旧版 manifest.jsonl 断点续跑 + 单图任务执行（兼容保留）
 ├── engines/
 │   ├── depth_anything.py   # DA2（transformers AutoModelForDepthEstimation）
 │   ├── depth_anything3.py  # DA3（官方包，批推理 + 原尺寸回采样）
@@ -634,7 +665,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 315 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 320 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

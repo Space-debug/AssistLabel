@@ -1097,7 +1097,11 @@ def test_run_pipeline_releases_lock_when_final_save_fails(tmp_path, monkeypatch)
     def _boom(self):
         raise OSError("disk full")
 
-    monkeypatch.setattr(runner_mod.Manifest, "save", _boom)
+    if getattr(cfg, "storage", "sqlite") == "sqlite":
+        from assistlabel.core.store import RunStore
+        monkeypatch.setattr(RunStore, "save", _boom)
+    else:
+        monkeypatch.setattr(runner_mod.Manifest, "save", _boom)
     with pytest.raises(OSError, match="disk full"):
         runner_mod.run_pipeline(cfg, ["depth"], resume=False)
 

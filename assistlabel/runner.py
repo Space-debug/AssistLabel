@@ -52,6 +52,8 @@ from .core.engine import BaseEngine, Detection, EngineError, crop_detection_mask
 from .core.geometry import mask_to_coco_segmentation_with_bbox
 from .core.pipeline import STATUS_DONE, STATUS_FAILED, Manifest, RunReport, run_image_tasks
 from .core.resources import available_cpu_count, max_auto_workers
+from .core.scheduler import UnifiedScheduler, build_work_plan
+from .core.store import RunStore, store_path
 
 from .core.registry import ModelRegistry
 from .engines.mock import MockDepthEngine, MockDetectEngine
@@ -2924,17 +2926,24 @@ class _DetectPhase:
         self._prep_thread: threading.Thread | None = None
         self._prepared_q: queue.Queue | None = None
         self._prep_sentinel = object()
-        # Append-only journal: one flushed line per image, annotations.json is
-        # rebuilt once at the end (full rewrites here were O(N^2) on big datasets).
+        # v2: SQLite/WAL canonical annotation store; legacy v1: JSONL journal.
+        self.store = manifest if hasattr(manifest, "record_detect_batch") else None
         self.durable = durable_writes_enabled()
         self.journal_path = fragment_store_path(coco_path)
-        self.journal_writer = FragmentJournalWriter(self.journal_path)
-        self.fragments = fragment_store_lazy(
-            self.journal_path, ontology_hash=ontology_hash,
-            ontology_order_hash=self.order_hash,
-            drop_stale=drop_stale_ontology,
-        )
-        self.stale_fragment_names = self.fragments.stale_names
+        if self.store is not None:
+            self.journal_writer = None
+            self.fragments = None
+            self.stale_fragment_names = set()
+        else:
+            # Append-only journal: one flushed line per image, annotations.json
+            # is rebuilt once at the end.
+            self.journal_writer = FragmentJournalWriter(self.journal_path)
+            self.fragments = fragment_store_lazy(
+                self.journal_path, ontology_hash=ontology_hash,
+                ontology_order_hash=self.order_hash,
+                drop_stale=drop_stale_ontology,
+            )
+            self.stale_fragment_names = self.fragments.stale_names
 
     def _ingest(self, done: list) -> None:
         """Persist each fragment, then publish ``done``; advance progress."""
@@ -2958,6 +2967,52 @@ class _DetectPhase:
                 name = stored["image"]["file_name"]
                 n_objects = len(stored.get("annotations", []))
             ready.append((path, sec, digest, stored, raw_line, name, n_objects))
+
+        if self.store is not None:
+            batch_rows: list[tuple] = []
+            direct_marks: list[tuple[str, dict]] = []
+            for path, sec, digest, stored, raw_line, name, n_objects in ready:
+                extra = {
+                    "n_objects": n_objects,
+                    "ontology_hash": self.ontology_hash,
+                    "ontology_order_hash": self.order_hash,
+                    "detect_params_hash": self.params_hash,
+                    "detect_geometry_hash": self.geometry_hash,
+                }
+                if sec is not None:
+                    extra["seconds"] = sec
+                if digest:
+                    extra["source_image_hash"] = digest
+                else:
+                    try:
+                        extra["source_image_hash"] = file_hash(path)
+                    except OSError:
+                        pass
+                if stored is not None and name:
+                    batch_rows.append((path, stored, extra, raw_line))
+                else:
+                    direct_marks.append((path, extra))
+            try:
+                self.store.record_detect_batch(batch_rows)
+                for path, extra in direct_marks:
+                    self.store.mark(path, "detect", STATUS_DONE, **extra)
+            except Exception as exc:  # noqa: BLE001 - disk full / SQLite error
+                if _is_disk_full_error(exc):
+                    raise
+                error = f"store write failed: {exc}"
+                for path, *_rest in ready:
+                    self.store.mark(path, "detect", STATUS_FAILED, error=error)
+                    with self._stats_lock:
+                        self.phase_failed += 1
+                        _add_failure(self.report, "detect", path, error)
+                self.progress.advance(self.pid, n)
+                self.store.maybe_save(5.0)
+                return
+            with self._stats_lock:
+                self.report.processed += len(ready)
+            self.progress.advance(self.pid, n)
+            self.store.maybe_save(5.0)
+            return
 
         # Persist all ready fragments in one append + one fsync. The JSON
         # lines were already encoded in the write pool; ingest only performs
@@ -3066,7 +3121,13 @@ class _DetectPhase:
             self._prune_ingest()
 
     def _persist_coco(self) -> None:
-        """Merge the journal once and write annotations.json atomically."""
+        """Export canonical annotations (SQLite) or merge journal (legacy)."""
+        if self.store is not None:
+            _export_store_detect(
+                self.cfg, self.store,
+                drop_stale_ontology=self.drop_stale_ontology,
+            )
+            return
         self.journal_writer.close()
         if not self.drop_stale_ontology and self.coco_path.exists():
             if not _coco_images_covered(
@@ -3510,12 +3571,58 @@ def _detect_categories(cfg: RunConfig) -> list[dict]:
     ]
 
 
+def _export_store_detect(
+    cfg: RunConfig, store: RunStore, drop_stale_ontology: bool = False
+) -> None:
+    """Export canonical SQLite annotations to legacy journal + COCO files.
+
+    The compatibility files keep existing CLI tools (viz/validate/export/
+    verify/deep) working while SQLite remains the transactional source for the
+    run. Uses ``coco_write_from_fragments`` so failure/backup behavior matches
+    the legacy pipeline.
+    """
+    _write_classes_txt(cfg)
+    out_dir = Path(cfg.dataset.out_dir)
+    coco_path = out_dir / "annotations.json"
+    journal_path = fragment_store_path(coco_path)
+    ont = _ontology_hash(cfg)
+    order = _ontology_order_hash(cfg)
+    store.export_journal(
+        journal_path, ontology_hash=ont, ontology_order_hash=order,
+        drop_stale=drop_stale_ontology,
+    )
+    fragments = store.fragment_view(ont, order, drop_stale_ontology)
+    if len(fragments) == 0 and not fragments.stale_names:
+        return
+    categories = _detect_categories(cfg)
+    if coco_path.exists():
+        # Preserve legacy corrupt-aggregate backup behavior; for large valid
+        # files we avoid a full parse and simply rewrite from canonical store.
+        try:
+            if coco_path.stat().st_size <= 8 * 1024 * 1024:
+                with open(coco_path, "r", encoding="utf-8") as f:
+                    json.load(f)
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+            _load_coco_or_recover(coco_path)
+    coco_write_from_fragments(coco_path, fragments, categories)
+
+
 def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> None:
-    """Rebuild annotations.json from the journal.
+    """Rebuild annotations.json from the journal or SQLite store.
 
     Needed when a previous run journaled its fragments but died before the
     final merge (or when ``resume`` finds every image already done).
     """
+    if getattr(cfg, "storage", "sqlite") == "sqlite":
+        db_path = store_path(cfg.dataset.out_dir)
+        if db_path.exists():
+            store = RunStore(db_path, lock=False, migrate_legacy=True)
+            try:
+                if store.annotation_count() > 0:
+                    _export_store_detect(cfg, store, drop_stale_ontology)
+                    return
+            finally:
+                store.release()
     _write_classes_txt(cfg)
     coco_path = Path(cfg.dataset.out_dir) / "annotations.json"
     journal_path = fragment_store_path(coco_path)
@@ -3832,20 +3939,32 @@ def run_pipeline(
         except OSError:
             pass
 
-    manifest = Manifest(
-        out_paths(cfg.dataset.out_dir, images[0])["manifest"],
-        lock=True,
-        lock_timeout=lock_timeout,
-    )
+    if getattr(cfg, "storage", "sqlite") == "sqlite":
+        manifest = RunStore(
+            store_path(cfg.dataset.out_dir),
+            lock=True,
+            lock_timeout=lock_timeout,
+            legacy_out_dir=cfg.dataset.out_dir,
+        )
+    else:
+        manifest = Manifest(
+            out_paths(cfg.dataset.out_dir, images[0])["manifest"],
+            lock=True,
+            lock_timeout=lock_timeout,
+        )
     report = RunReport(total=len(images))
 
     # P1-7: --redo-detect clears detect statuses so resume re-runs them
     redo = set(redo_tasks or [])
     if redo:
-        for rec in manifest.records.values():
-            for task in redo:
-                rec.get("tasks", {}).pop(task, None)
-        manifest.save()
+        if hasattr(manifest, "delete_tasks"):
+            manifest.delete_tasks(sorted(redo))
+            manifest.save()
+        else:
+            for rec in manifest.records.values():
+                for task in redo:
+                    rec.get("tasks", {}).pop(task, None)
+            manifest.save()
 
     shard_note = f" | shard: [cyan]{shard_index + 1}/{shard_count}[/]" if shard_count > 1 else ""
     depth_batch_display = (
@@ -3865,12 +3984,14 @@ def run_pipeline(
         TimeRemainingColumn(),
     )
 
-    # count skipped images once (an image is skipped only when every requested
-    # task is already done), not once per task
-    if resume:
-        report.skipped = sum(
-            1 for im in images if all(manifest.is_done(str(im), t) for t in tasks)
-        )
+    # Unified scheduler: resolves pending work per task from the state store
+    # (SQLite WAL or legacy manifest), skipped count, and parallel policy.
+    scheduler = UnifiedScheduler(build_work_plan(
+        cfg, manifest, tasks, images, resume,
+        can_parallel=lambda pending: _auto_parallel_allowed(cfg, tasks, pending),
+    ))
+    pending_by_task = scheduler.pending_by_task
+    report.skipped = scheduler.plan.skipped
 
     preload_thread: threading.Thread | None = None
     preload_state: dict[str, Any] = {}
@@ -3931,10 +4052,6 @@ def run_pipeline(
                     + " to refresh them consistently."
                 )
                 raise RuntimeError(msg)
-        pending_by_task = {
-            t: [im for im in images if not (resume and manifest.is_done(str(im), t))]
-            for t in tasks
-        }
         detect_pending = bool(pending_by_task.get("detect"))
         preload_ok = (
             "depth" in tasks and detect_pending
@@ -3958,18 +4075,7 @@ def run_pipeline(
                 )
             except Exception as exc:  # noqa: BLE001 - normal detect task retries/reports
                 preload_state["error"] = exc
-        parallel_bridge = (
-            len(tasks) == 2 and set(tasks) == {"depth", "detect"}
-            and not cfg.detect.fuse_depth
-            and all(pending_by_task.get(t) for t in ("depth", "detect"))
-        )
-        if not parallel_bridge:
-            can_parallel = False
-        elif cfg.parallel_tasks == "auto":
-            can_parallel = _auto_parallel_allowed(cfg, tasks, pending_by_task)
-        else:
-            can_parallel = bool(cfg.parallel_tasks)
-        if can_parallel:
+        if scheduler.parallel:
             # depth is CPU/write-heavy while detect is GPU-heavy; run both
             # phases concurrently (separate manifests entries are merged
             # through the thread-safe Manifest, outputs are disjoint).
@@ -4002,9 +4108,10 @@ def run_pipeline(
                 if unload_engines:
                     unload_all_engines()
                 raise
+            parallel_cpu = scheduler.cpu_divisor("depth")
             _log_effective_phase(
                 cfg, depth_engine=depth_engine, detect_engine=detect_engine,
-                images=pending_by_task["depth"], cpu_divisor=2.0,
+                images=pending_by_task["depth"], cpu_divisor=parallel_cpu,
             )
             shared_producer: _SharedDecodeProducer | None = None
             try:
@@ -4016,10 +4123,10 @@ def run_pipeline(
                 depth_pre = _depth_preprocess_callable(depth_engine)
                 d_prefetch, d_workers = _effective_depth_prefetch(
                     cfg.depth, depth_pre is not None,
-                    pending_by_task["depth"], cpu_divisor=2.0,
+                    pending_by_task["depth"], cpu_divisor=parallel_cpu,
                 )
                 c_prefetch, c_workers = _effective_detect_prefetch(
-                    cfg.detect, pending_by_task["detect"], cpu_divisor=2.0
+                    cfg.detect, pending_by_task["detect"], cpu_divisor=parallel_cpu
                 )
                 union_images = list(dict.fromkeys(
                     list(pending_by_task["depth"])
@@ -4065,7 +4172,7 @@ def run_pipeline(
                                 cfg, depth_engine, pending_by_task["depth"],
                                 manifest, rep_depth, progress, pid_depth,
                                 cancel_event=cancel_event,
-                                producer=depth_consumer, cpu_divisor=2.0,
+                                producer=depth_consumer, cpu_divisor=parallel_cpu,
                             )
                         except BaseException:
                             cancel_event.set()
@@ -4087,7 +4194,7 @@ def run_pipeline(
                                 / "annotations.json",
                                 drop_stale_ontology=("detect" in redo),
                                 cancel_event=cancel_event,
-                                producer=detect_consumer, cpu_divisor=2.0,
+                                producer=detect_consumer, cpu_divisor=parallel_cpu,
                             )
                         except BaseException:
                             cancel_event.set()
@@ -4098,39 +4205,12 @@ def run_pipeline(
                                 rep_detect.processed, time.perf_counter() - t0,
                             )
 
-                    first_exc: BaseException | None = None
-                    failures: dict[str, int] = {}
-                    with ThreadPoolExecutor(
-                        max_workers=2, thread_name_prefix="assistlabel-phase"
-                    ) as pool:
-                        fut_names = {
-                            pool.submit(_run_d): "depth",
-                            pool.submit(_run_c): "detect",
-                        }
-                        pending_futs = list(fut_names)
-                        try:
-                            while pending_futs:
-                                for fut in list(pending_futs):
-                                    if not fut.done():
-                                        continue
-                                    pending_futs.remove(fut)
-                                    name = fut_names[fut]
-                                    try:
-                                        failures[name] = fut.result()
-                                    except BaseException as exc:  # noqa: BLE001
-                                        if first_exc is None:
-                                            first_exc = exc
-                                        cancel_event.set()
-                                if pending_futs:
-                                    time.sleep(0.05)
-                        except KeyboardInterrupt:
-                            cancel_event.set()
-                            for fut in pending_futs:
-                                try:
-                                    fut.result()
-                                except BaseException:
-                                    pass
-                            raise
+                    run_result = scheduler.run_parallel_phases(
+                        {"depth": _run_d, "detect": _run_c},
+                        cancel_event=cancel_event,
+                    )
+                    failures = run_result.failures
+                    first_exc = run_result.first_exception
                     if failures.get("depth"):
                         progress.update(
                             pid_depth,
@@ -4154,7 +4234,7 @@ def run_pipeline(
                     unload_all_engines()
             return report
         for task in tasks:
-            pending = [im for im in images if not (resume and manifest.is_done(str(im), task))]
+            pending = pending_by_task.get(task, [])
             if not pending:
                 if task == "detect":
                     # a previous run may have journaled labels but died before

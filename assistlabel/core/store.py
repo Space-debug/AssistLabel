@@ -1,0 +1,1113 @@
+"""SQLite/WAL-backed persistent state and annotation store (v2 architecture).
+
+A single database (``state.sqlite3``) replaces the three separate JSONL/JSON
+state files as the authoritative run state:
+
+- task status/timing/metadata (formerly ``manifest.jsonl``)
+- per-image COCO fragments (formerly ``annotations.jsonl`` journal)
+- images metadata and phase stats
+
+WAL mode gives crash-safe atomic transactions and concurrent readers while a
+single writer commits batches. Legacy ``manifest.jsonl`` / ``annotations.jsonl``
+/ ``annotations.json`` files are still exported as compatibility views at
+checkpoints and at the end of a run so existing tooling/CLI commands keep
+working unchanged. New runs can also auto-migrate an existing legacy out_dir.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+from ..io.annotations import _compact_dumps
+from ..io.dataset import atomic_write, durable_writes_enabled
+
+STATUS_DONE = "done"
+STATUS_FAILED = "failed"
+STATUS_PENDING = "pending"
+
+STORE_FILENAME = "state.sqlite3"
+SCHEMA_VERSION = 1
+
+
+from .pipeline import ManifestLockedError
+
+
+class StoreLockedError(ManifestLockedError):
+    """Raised when another process holds the store lock."""
+
+
+def store_path(out_dir: str | Path) -> Path:
+    return Path(out_dir) / STORE_FILENAME
+
+
+def legacy_manifest_path(out_dir: str | Path) -> Path:
+    return Path(out_dir) / "manifest.jsonl"
+
+
+def _task_entry_from_row(
+    status: str, seconds: float | None, error: str | None, extras: str | None
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {"status": status}
+    if extras:
+        try:
+            data = json.loads(extras)
+            if isinstance(data, dict):
+                entry.update(data)
+        except (TypeError, ValueError):
+            pass
+    if seconds is not None:
+        entry["seconds"] = float(seconds)
+    if error is not None:
+        entry["error"] = error
+    return entry
+
+
+class _RecordView:
+    """Live mapping-like view over ``images``/``tasks`` tables.
+
+    Supports the subset of the legacy ``Manifest.records`` dict interface used
+    by runner/CLI/verify helpers (iteration, ``values``, ``items``, ``get``,
+    ``__setitem__``) without loading everything into Python memory at once.
+    """
+
+    def __init__(self, store: "RunStore"):
+        self._store = store
+
+    def __iter__(self) -> Iterator[str]:
+        with self._store._mu:
+            rows = self._store._conn.execute(
+                "SELECT key FROM images ORDER BY key"
+            ).fetchall()
+        for (key,) in rows:
+            yield key
+
+    def __len__(self) -> int:
+        with self._store._mu:
+            return int(
+                self._store._conn.execute(
+                    "SELECT COUNT(*) FROM images"
+                ).fetchone()[0]
+            )
+
+    def __contains__(self, key: object) -> bool:
+        with self._store._mu:
+            row = self._store._conn.execute(
+                "SELECT 1 FROM images WHERE key=?", (str(key),)
+            ).fetchone()
+        return row is not None
+
+    def keys(self):
+        return list(iter(self))
+
+    def _iter_joined(self) -> Iterator[tuple[str, dict[str, Any]]]:
+        with self._store._mu:
+            rows = self._store._conn.execute(
+                "SELECT i.key, i.total_objects, t.task, t.status, t.seconds, "
+                "t.error, t.extras FROM images i LEFT JOIN tasks t "
+                "ON i.key = t.image_key ORDER BY i.key, t.task"
+            ).fetchall()
+        current_key = None
+        current: dict[str, Any] | None = None
+        total_objects = 0
+        for key, total, task, status, seconds, error, extras in rows:
+            if current is None or key != current_key:
+                if current is not None:
+                    yield current_key, current
+                current_key = key
+                total_objects = int(total or 0)
+                current = {"image": key, "tasks": {}, "total_objects": total_objects}
+            if task is not None:
+                current["tasks"][task] = _task_entry_from_row(
+                    status, seconds, error, extras
+                )
+        if current is not None:
+            yield current_key, current
+
+    def values(self) -> Iterator[dict[str, Any]]:
+        for _key, rec in self._iter_joined():
+            yield rec
+
+    def items(self) -> Iterator[tuple[str, dict[str, Any]]]:
+        yield from self._iter_joined()
+
+    def get(self, key: str, default=None):
+        rec = self._store.get_record(key)
+        return default if rec is None else rec
+
+    def __getitem__(self, key: str) -> dict[str, Any]:
+        rec = self._store.get_record(key)
+        if rec is None:
+            raise KeyError(key)
+        return rec
+
+    def __setitem__(self, key: str, rec: dict[str, Any]) -> None:
+        self._store.upsert_record(str(key), rec)
+
+
+class _StoreFragmentView:
+    """Fragment-store adapter over SQLite rows for COCO/journal exports."""
+
+    def __init__(
+        self,
+        store: "RunStore",
+        ontology_hash: str | None = None,
+        ontology_order_hash: str | None = None,
+        drop_stale: bool = False,
+    ):
+        self._store = store
+        self._ontology_hash = ontology_hash
+        self._ontology_order_hash = ontology_order_hash
+        self._drop_stale = drop_stale
+        self.stale_names: set[str] = set()
+        self.needs_rewrite = False
+        self._meta: dict[str, tuple[int, int, str | None, str | None]] = {}
+        self._load_meta()
+
+    def _load_meta(self) -> None:
+        with self._store._mu:
+            rows = self._store._conn.execute(
+                "SELECT file_name, width, height, ontology_hash, "
+                "ontology_order_hash FROM annotations ORDER BY file_name"
+            ).fetchall()
+        for name, width, height, ont, order in rows:
+            if self._drop_stale:
+                same_ont = ont == self._ontology_hash
+                same_order = (
+                    self._ontology_order_hash is None
+                    or order is None
+                    or order == self._ontology_order_hash
+                )
+                if not (same_ont and same_order):
+                    self.stale_names.add(name)
+                    continue
+            self._meta[name] = (
+                int(width or 0), int(height or 0), ont, order
+            )
+
+    def __len__(self) -> int:
+        return len(self._meta)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._meta
+
+    def __iter__(self):
+        return iter(self._meta)
+
+    def keys(self):
+        return self._meta.keys()
+
+    def image_info(self, name: str) -> dict[str, Any]:
+        width, height, _ont, _order = self._meta[name]
+        return {"file_name": name, "width": width, "height": height}
+
+    def __getitem__(self, name: str) -> dict[str, Any]:
+        with self._store._mu:
+            row = self._store._conn.execute(
+                "SELECT payload FROM annotations WHERE file_name=?",
+                (name,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(name)
+        raw = bytes(row[0])
+        if not raw.strip():
+            raise KeyError(name)
+        return json.loads(raw.decode("utf-8"))
+
+    def get(self, name: str, default=None):
+        try:
+            return self[name]
+        except KeyError:
+            return default
+
+    def iter_fragments_sorted(self):
+        for name in sorted(self._meta):
+            yield name, self[name]
+
+    def items(self):
+        yield from self.iter_fragments_sorted()
+
+    def values(self):
+        for _name, frag in self.iter_fragments_sorted():
+            yield frag
+
+    def iter_raw_fragments_sorted(self):
+        with self._store._mu:
+            for name in sorted(self._meta):
+                row = self._store._conn.execute(
+                    "SELECT payload FROM annotations WHERE file_name=?",
+                    (name,),
+                ).fetchone()
+                if row is None:
+                    continue
+                raw = bytes(row[0])
+                if not raw.endswith(b"\n"):
+                    raw += b"\n"
+                yield name, raw
+
+
+class RunStore:
+    """SQLite/WAL-backed task state + annotation fragment store."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        lock: bool = False,
+        lock_timeout: float = 0.0,
+        legacy_out_dir: str | Path | None = None,
+        migrate_legacy: bool = True,
+    ):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._legacy_out_dir = (
+            Path(legacy_out_dir) if legacy_out_dir is not None
+            else self.path.parent
+        )
+        self._lock_fh = None
+        self._mu = threading.RLock()
+        self._last_save = 0.0
+        self._closed = False
+        if lock:
+            self._acquire(timeout=lock_timeout)
+        timeout_s = 30.0
+        self._conn = sqlite3.connect(
+            str(self.path), timeout=timeout_s, check_same_thread=False,
+            isolation_level=None,
+        )
+        self._conn.execute("PRAGMA busy_timeout = 30000")
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._setup_schema()
+        if migrate_legacy:
+            self._migrate_legacy_if_needed()
+        self._sync_legacy_if_newer()
+
+    # -- locking -----------------------------------------------------------
+    def _lock_path(self) -> Path:
+        # Same lock path as legacy Manifest so tools/tests and v2 runs exclude
+        # each other on one out_dir.
+        return self.path.parent / "manifest.jsonl.lock"
+
+    def _acquire(self, timeout: float = 0.0) -> None:
+        lock_path = self._lock_path()
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            fh = open(lock_path, "a+")
+            try:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write("0")
+                    fh.flush()
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock_fh = fh
+                return
+            except OSError as exc:
+                fh.close()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StoreLockedError(
+                        f"State store is locked by another AssistLabel process "
+                        f"({lock_path}). Stop it, pass --wait-lock <seconds>, or "
+                        "delete the .lock file if left behind by a crash."
+                    ) from exc
+                time.sleep(min(0.5, remaining))
+
+    def release(self) -> None:
+        if self._lock_fh is not None:
+            try:
+                self._lock_fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(self._lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._lock_fh.close()
+                self._lock_fh = None
+        if not self._closed:
+            try:
+                with self._mu:
+                    self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._closed = True
+
+    def close(self) -> None:
+        self.release()
+
+    # -- schema / config ---------------------------------------------------
+    def _setup_schema(self) -> None:
+        durable = durable_writes_enabled()
+        with self._mu:
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn.execute(
+                f"PRAGMA synchronous = {'FULL' if durable else 'NORMAL'}"
+            )
+            try:
+                self._conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS images (
+                        key TEXT PRIMARY KEY,
+                        file_name TEXT,
+                        width INTEGER NOT NULL DEFAULT 0,
+                        height INTEGER NOT NULL DEFAULT 0,
+                        total_objects INTEGER NOT NULL DEFAULT 0,
+                        updated REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE IF NOT EXISTS tasks (
+                        image_key TEXT NOT NULL,
+                        task TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        seconds REAL,
+                        error TEXT,
+                        extras TEXT NOT NULL DEFAULT '{}',
+                        updated REAL NOT NULL DEFAULT 0,
+                        PRIMARY KEY (image_key, task)
+                    );
+                    CREATE TABLE IF NOT EXISTS annotations (
+                        file_name TEXT PRIMARY KEY,
+                        image_key TEXT NOT NULL,
+                        width INTEGER NOT NULL DEFAULT 0,
+                        height INTEGER NOT NULL DEFAULT 0,
+                        ontology_hash TEXT,
+                        ontology_order_hash TEXT,
+                        payload BLOB NOT NULL,
+                        updated REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE IF NOT EXISTS phase_stats (
+                        task TEXT PRIMARY KEY,
+                        wall_seconds REAL NOT NULL DEFAULT 0,
+                        images INTEGER NOT NULL DEFAULT 0,
+                        updated REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_tasks_task ON tasks(task, status);
+                    CREATE INDEX IF NOT EXISTS idx_annotations_image ON annotations(image_key);
+                    """
+                )
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO meta(key,value) VALUES('schema_version',?)",
+                    (str(SCHEMA_VERSION),),
+                )
+            except BaseException:
+                raise
+
+    def _migrate_legacy_if_needed(self) -> None:
+        with self._mu:
+            count = int(
+                self._conn.execute("SELECT COUNT(*) FROM images").fetchone()[0]
+            )
+            ann_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM annotations"
+                ).fetchone()[0]
+            )
+            migrated = self._conn.execute(
+                "SELECT value FROM meta WHERE key='legacy_migrated'"
+            ).fetchone()
+        if count or ann_count or migrated:
+            return
+        out_dir = self._legacy_out_dir
+        manifest_path = out_dir / "manifest.jsonl"
+        journal_path = out_dir / "annotations.jsonl"
+        coco_path = out_dir / "annotations.json"
+        has_legacy = manifest_path.exists() or journal_path.exists() or coco_path.exists()
+        if not has_legacy:
+            return
+        # Import legacy manifest rows.
+        if manifest_path.exists():
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(rec, dict) and "image" in rec:
+                            self.upsert_record(str(rec["image"]), rec)
+            except OSError:
+                pass
+        # Import journal fragments; fall back to reconstructing from COCO.
+        fragments: dict[str, dict] = {}
+        if journal_path.exists():
+            try:
+                from ..io.annotations import fragment_store_iter
+
+                for frag in fragment_store_iter(journal_path):
+                    name = (frag.get("image") or {}).get("file_name")
+                    if name:
+                        fragments[name] = frag
+            except Exception:  # noqa: BLE001
+                pass
+        if not fragments and coco_path.exists():
+            try:
+                from ..io.annotations import coco_load
+
+                coco = coco_load(coco_path)
+                fragments = _fragments_from_coco_dict(coco)
+            except Exception:  # noqa: BLE001
+                fragments = {}
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                for name, frag in fragments.items():
+                    self._upsert_annotation_in_tx(str(name), frag, None)
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES('legacy_migrated','1')"
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+        for key, path in (
+            ("manifest_mtime_ns", manifest_path),
+            ("journal_mtime_ns", journal_path),
+        ):
+            if path.exists():
+                self._record_legacy_mtime(key, path)
+
+    def _meta(self, key: str) -> str | None:
+        with self._mu:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key=?", (key,)
+            ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    def _record_legacy_mtime(self, key: str, path: Path) -> None:
+        try:
+            stat = path.stat()
+        except OSError:
+            return
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES(?, ?)",
+                    (key, str(stat.st_mtime_ns)),
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES(?, ?)",
+                    (key + "_size", str(stat.st_size)),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def _mtime_meta(self, key: str) -> int | None:
+        raw = self._meta(key)
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+
+    def _sync_legacy_if_newer(self) -> None:
+        """Import external edits to legacy manifest/journal files.
+
+        Compatibility files are exported at the end of v2 runs; if a user or
+        legacy tool later edits manifest.jsonl or annotations.jsonl, the next
+        open of the store syncs those edits back into SQLite so resume/verify/
+        repair interoperability matches v1 behavior. Stamps are recorded from
+        the filesystem mtime itself (wall clock can differ by a few ms).
+        """
+        out_dir = self._legacy_out_dir
+        manifest_path = out_dir / "manifest.jsonl"
+        journal_path = out_dir / "annotations.jsonl"
+        try:
+            manifest_stat = (
+                manifest_path.stat() if manifest_path.exists() else None
+            )
+            journal_stat = (
+                journal_path.stat() if journal_path.exists() else None
+            )
+        except OSError:
+            return
+        stamp_manifest = self._mtime_meta("manifest_mtime_ns")
+        stamp_journal = self._mtime_meta("journal_mtime_ns")
+        size_manifest = self._mtime_meta("manifest_mtime_ns_size")
+        size_journal = self._mtime_meta("journal_mtime_ns_size")
+        manifest_changed = (
+            manifest_stat is not None
+            and stamp_manifest is not None
+            and (
+                manifest_stat.st_mtime_ns > stamp_manifest
+                or (
+                    size_manifest is not None
+                    and manifest_stat.st_size != size_manifest
+                )
+            )
+        )
+        journal_changed = (
+            journal_stat is not None
+            and stamp_journal is not None
+            and (
+                journal_stat.st_mtime_ns > stamp_journal
+                or (
+                    size_journal is not None
+                    and journal_stat.st_size != size_journal
+                )
+            )
+        )
+        try:
+            if manifest_changed:
+                self._replace_from_manifest_file(manifest_path)
+                self._record_legacy_mtime("manifest_mtime_ns", manifest_path)
+            if journal_changed:
+                self._replace_annotations_from_journal_file(journal_path)
+                self._record_legacy_mtime("journal_mtime_ns", journal_path)
+        except (OSError, ValueError, sqlite3.Error):
+            return
+
+    def _replace_from_manifest_file(self, manifest_path: Path) -> None:
+        records: dict[str, dict[str, Any]] = {}
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and "image" in rec:
+                    records[str(rec["image"])] = rec
+        now = time.time()
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.execute("DELETE FROM tasks")
+                self._conn.execute("DELETE FROM images")
+                for key, rec in records.items():
+                    tasks = rec.get("tasks") if isinstance(rec.get("tasks"), dict) else {}
+                    total_objects = int(rec.get("total_objects", 0) or 0)
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO images(key, file_name, "
+                        "total_objects, updated) VALUES(?, ?, ?, ?)",
+                        (key, Path(key).name, total_objects, now),
+                    )
+                    for task, entry in tasks.items():
+                        if not isinstance(entry, dict):
+                            continue
+                        extra = dict(entry)
+                        status = str(extra.pop("status", STATUS_PENDING))
+                        seconds, error, extras_json = self._split_extra(extra)
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO tasks(image_key, task, status, "
+                            "seconds, error, extras, updated) VALUES(?,?,?,?,?,?,?)",
+                            (key, str(task), status, seconds, error,
+                             extras_json, now),
+                        )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def _replace_annotations_from_journal_file(self, journal_path: Path) -> None:
+        from ..io.annotations import fragment_store_iter
+
+        fragments: dict[str, dict[str, Any]] = {}
+        for frag in fragment_store_iter(journal_path):
+            if not isinstance(frag, dict):
+                continue
+            name = (frag.get("image") or {}).get("file_name")
+            if name:
+                fragments[str(name)] = frag
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.execute("DELETE FROM annotations")
+                for name, frag in fragments.items():
+                    self._upsert_annotation_in_tx(name, frag, None)
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    # -- manifest-compatible API ------------------------------------------
+    @property
+    def records(self) -> _RecordView:
+        return _RecordView(self)
+
+    def _split_extra(
+        self, extra: dict[str, Any]
+    ) -> tuple[float | None, str | None, str]:
+        seconds = extra.pop("seconds", None)
+        error = extra.pop("error", None)
+        if seconds is not None:
+            try:
+                seconds = float(seconds)
+            except (TypeError, ValueError):
+                seconds = None
+        extras_json = _compact_dumps(extra or {})
+        return seconds, (str(error) if error is not None else None), extras_json
+
+    def mark(self, image_key: str, task: str, status: str, **extra: Any) -> dict[str, Any]:
+        key = str(image_key)
+        task = str(task)
+        status = str(status)
+        seconds, error, extras_json = self._split_extra(dict(extra))
+        now = time.time()
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO images(key, file_name, updated) "
+                    "VALUES(?, ?, ?)",
+                    (key, Path(key).name, now),
+                )
+                self._conn.execute(
+                    "INSERT INTO tasks(image_key, task, status, seconds, error, "
+                    "extras, updated) VALUES(?,?,?,?,?,?,?) "
+                    "ON CONFLICT(image_key, task) DO UPDATE SET "
+                    "status=excluded.status, seconds=excluded.seconds, "
+                    "error=excluded.error, extras=excluded.extras, "
+                    "updated=excluded.updated",
+                    (key, task, status, seconds, error, extras_json, now),
+                )
+                self._conn.execute(
+                    "UPDATE images SET updated=? WHERE key=?", (now, key)
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+        entry: dict[str, Any] = {"status": status}
+        entry.update(extra)
+        if seconds is not None:
+            entry["seconds"] = seconds
+        if error is not None:
+            entry["error"] = error
+        return entry
+
+    def get_record(self, image_key: str) -> dict[str, Any] | None:
+        key = str(image_key)
+        with self._mu:
+            row = self._conn.execute(
+                "SELECT total_objects FROM images WHERE key=?", (key,)
+            ).fetchone()
+            if row is None:
+                return None
+            task_rows = self._conn.execute(
+                "SELECT task, status, seconds, error, extras FROM tasks "
+                "WHERE image_key=? ORDER BY task",
+                (key,),
+            ).fetchall()
+        tasks = {
+            task: _task_entry_from_row(status, seconds, error, extras)
+            for task, status, seconds, error, extras in task_rows
+        }
+        return {
+            "image": key,
+            "tasks": tasks,
+            "total_objects": int(row[0] or 0),
+        }
+
+    def get(self, image_key: str) -> dict[str, Any]:
+        rec = self.get_record(image_key)
+        if rec is None:
+            rec = {"image": str(image_key), "tasks": {}, "total_objects": 0}
+        return rec
+
+    def upsert_record(self, image_key: str, rec: dict[str, Any]) -> None:
+        key = str(image_key)
+        now = time.time()
+        tasks = rec.get("tasks") if isinstance(rec.get("tasks"), dict) else {}
+        total_objects = int(rec.get("total_objects", 0) or 0)
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.execute(
+                    "INSERT INTO images(key, file_name, total_objects, updated) "
+                    "VALUES(?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+                    "total_objects=excluded.total_objects, updated=excluded.updated",
+                    (key, Path(key).name, total_objects, now),
+                )
+                self._conn.execute(
+                    "DELETE FROM tasks WHERE image_key=?", (key,)
+                )
+                for task, entry in tasks.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    extra = dict(entry)
+                    status = str(extra.pop("status", STATUS_PENDING))
+                    seconds, error, extras_json = self._split_extra(extra)
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO tasks(image_key, task, status, "
+                        "seconds, error, extras, updated) VALUES(?,?,?,?,?,?,?)",
+                        (key, str(task), status, seconds, error, extras_json, now),
+                    )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def delete_tasks(self, tasks: list[str] | set[str]) -> int:
+        tasks = [str(t) for t in tasks]
+        if not tasks:
+            return 0
+        placeholders = ",".join("?" for _ in tasks)
+        with self._mu:
+            cur = self._conn.execute(
+                f"DELETE FROM tasks WHERE task IN ({placeholders})", tasks
+            )
+            return int(cur.rowcount or 0)
+
+    def task_status(self, image_key: str, task: str) -> str | None:
+        with self._mu:
+            row = self._conn.execute(
+                "SELECT status FROM tasks WHERE image_key=? AND task=?",
+                (str(image_key), str(task)),
+            ).fetchone()
+        return str(row[0]) if row else None
+
+    def is_done(self, image_key: str, task: str) -> bool:
+        return self.task_status(image_key, task) == STATUS_DONE
+
+    def summary(self) -> dict[str, Any]:
+        with self._mu:
+            images = int(
+                self._conn.execute("SELECT COUNT(*) FROM images").fetchone()[0]
+            )
+            rows = self._conn.execute(
+                "SELECT task, status, COUNT(*) FROM tasks GROUP BY task, status"
+            ).fetchall()
+        per_task: dict[str, dict[str, int]] = {}
+        for task, status, count in rows:
+            bucket = per_task.setdefault(task, {STATUS_DONE: 0, STATUS_FAILED: 0})
+            if status in bucket:
+                bucket[status] += int(count)
+        return {"images": images, "tasks": per_task}
+
+    # -- annotations -------------------------------------------------------
+    def _upsert_annotation_in_tx(
+        self, file_name: str, fragment: dict[str, Any], image_key: str | None
+    ) -> None:
+        image = fragment.get("image") or {}
+        width = int(image.get("width", 0) or 0)
+        height = int(image.get("height", 0) or 0)
+        payload = _compact_dumps(fragment).encode("utf-8")
+        ont = fragment.get("ontology_hash")
+        order = fragment.get("ontology_order_hash")
+        now = time.time()
+        ikey = image_key or ""
+        if image_key is not None:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO images(key, file_name, width, height, updated) "
+                "VALUES(?, ?, ?, ?, ?)",
+                (ikey, Path(ikey).name, width, height, now),
+            )
+        self._conn.execute(
+            "INSERT INTO annotations(file_name, image_key, width, height, "
+            "ontology_hash, ontology_order_hash, payload, updated) "
+            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_name) DO UPDATE SET "
+            "image_key=excluded.image_key, width=excluded.width, "
+            "height=excluded.height, ontology_hash=excluded.ontology_hash, "
+            "ontology_order_hash=excluded.ontology_order_hash, "
+            "payload=excluded.payload, updated=excluded.updated",
+            (file_name, ikey, width, height, ont, order, payload, now),
+        )
+
+    def record_detect_result(
+        self,
+        image_key: str,
+        fragment: dict[str, Any],
+        task_extra: dict[str, Any],
+        raw_line: bytes | None = None,
+    ) -> None:
+        """Atomically store annotation fragment + done task state."""
+        key = str(image_key)
+        image = fragment.get("image") or {}
+        name = str(image.get("file_name") or "")
+        width = int(image.get("width", 0) or 0)
+        height = int(image.get("height", 0) or 0)
+        if raw_line is not None:
+            payload = bytes(raw_line).rstrip(b"\r\n")
+        else:
+            payload = _compact_dumps(fragment).encode("utf-8")
+        ont = fragment.get("ontology_hash")
+        order = fragment.get("ontology_order_hash")
+        extra = dict(task_extra)
+        seconds, error, extras_json = self._split_extra(extra)
+        now = time.time()
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.execute(
+                    "INSERT INTO images(key, file_name, width, height, updated) "
+                    "VALUES(?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+                    "file_name=excluded.file_name, updated=excluded.updated",
+                    (key, Path(key).name, width, height, now),
+                )
+                self._conn.execute(
+                    "INSERT INTO annotations(file_name, image_key, width, height, "
+                    "ontology_hash, ontology_order_hash, payload, updated) "
+                    "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_name) DO UPDATE SET "
+                    "image_key=excluded.image_key, width=excluded.width, "
+                    "height=excluded.height, ontology_hash=excluded.ontology_hash, "
+                    "ontology_order_hash=excluded.ontology_order_hash, "
+                    "payload=excluded.payload, updated=excluded.updated",
+                    (name, key, width, height, ont, order, payload, now),
+                )
+                self._conn.execute(
+                    "INSERT INTO tasks(image_key, task, status, seconds, error, "
+                    "extras, updated) VALUES(?,?,?,?,?,?,?) "
+                    "ON CONFLICT(image_key, task) DO UPDATE SET "
+                    "status=excluded.status, seconds=excluded.seconds, "
+                    "error=excluded.error, extras=excluded.extras, "
+                    "updated=excluded.updated",
+                    (key, "detect", STATUS_DONE, seconds, error, extras_json, now),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def record_detect_batch(
+        self,
+        rows: list[tuple[str, dict[str, Any], dict[str, Any], bytes | None]],
+    ) -> None:
+        """Persist a batch of detect results in one SQLite transaction."""
+        if not rows:
+            return
+        now = time.time()
+        with self._mu:
+            self._conn.execute("BEGIN")
+            try:
+                for image_key, fragment, task_extra, raw_line in rows:
+                    key = str(image_key)
+                    image = fragment.get("image") or {}
+                    name = str(image.get("file_name") or "")
+                    width = int(image.get("width", 0) or 0)
+                    height = int(image.get("height", 0) or 0)
+                    if raw_line is not None:
+                        payload = bytes(raw_line).rstrip(b"\r\n")
+                    else:
+                        payload = _compact_dumps(fragment).encode("utf-8")
+                    ont = fragment.get("ontology_hash")
+                    order = fragment.get("ontology_order_hash")
+                    extra = dict(task_extra)
+                    seconds, error, extras_json = self._split_extra(extra)
+                    self._conn.execute(
+                        "INSERT INTO images(key, file_name, width, height, updated) "
+                        "VALUES(?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+                        "file_name=excluded.file_name, updated=excluded.updated",
+                        (key, Path(key).name, width, height, now),
+                    )
+                    self._conn.execute(
+                        "INSERT INTO annotations(file_name, image_key, width, "
+                        "height, ontology_hash, ontology_order_hash, payload, "
+                        "updated) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(file_name) "
+                        "DO UPDATE SET image_key=excluded.image_key, "
+                        "width=excluded.width, height=excluded.height, "
+                        "ontology_hash=excluded.ontology_hash, "
+                        "ontology_order_hash=excluded.ontology_order_hash, "
+                        "payload=excluded.payload, updated=excluded.updated",
+                        (name, key, width, height, ont, order, payload, now),
+                    )
+                    self._conn.execute(
+                        "INSERT INTO tasks(image_key, task, status, seconds, "
+                        "error, extras, updated) VALUES(?,?,?,?,?,?,?) "
+                        "ON CONFLICT(image_key, task) DO UPDATE SET "
+                        "status=excluded.status, seconds=excluded.seconds, "
+                        "error=excluded.error, extras=excluded.extras, "
+                        "updated=excluded.updated",
+                        (key, "detect", STATUS_DONE, seconds, error,
+                         extras_json, now),
+                    )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def annotation_count(self) -> int:
+        with self._mu:
+            return int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM annotations"
+                ).fetchone()[0]
+            )
+
+    def fragment_view(
+        self,
+        ontology_hash: str | None = None,
+        ontology_order_hash: str | None = None,
+        drop_stale: bool = False,
+    ) -> _StoreFragmentView:
+        return _StoreFragmentView(
+            self, ontology_hash, ontology_order_hash, drop_stale
+        )
+
+    def has_annotation(self, file_name: str) -> bool:
+        with self._mu:
+            row = self._conn.execute(
+                "SELECT 1 FROM annotations WHERE file_name=?",
+                (str(file_name),),
+            ).fetchone()
+        return row is not None
+
+    # -- persistence / compatibility exports -------------------------------
+    def maybe_save(self, interval: float = 5.0) -> None:
+        """Checkpoint WAL periodically (all task writes are already committed)."""
+        now = time.monotonic()
+        if now - self._last_save < interval:
+            return
+        self._maybe_checkpoint()
+        self._last_save = now
+
+    def _maybe_checkpoint(self) -> None:
+        try:
+            with self._mu:
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error:
+            pass
+
+    def save(self) -> None:
+        """Checkpoint WAL and export legacy manifest.jsonl compatibility view."""
+        try:
+            with self._mu:
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error:
+            pass
+        self.export_manifest(self._legacy_out_dir / "manifest.jsonl")
+        self._last_save = time.monotonic()
+
+    def export_manifest(self, path: str | Path | None = None) -> Path:
+        target = Path(path) if path is not None else (
+            self._legacy_out_dir / "manifest.jsonl"
+        )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with atomic_write(
+            target, "w", encoding="utf-8",
+            prefix=".manifest_", suffix=".tmp",
+            durable=durable_writes_enabled(),
+        ) as f:
+            for _key, rec in self.records.items():
+                f.write(_compact_dumps(rec))
+                f.write("\n")
+        self._record_legacy_mtime("manifest_mtime_ns", target)
+        return target
+
+    def export_journal(
+        self,
+        path: str | Path,
+        *,
+        ontology_hash: str | None = None,
+        ontology_order_hash: str | None = None,
+        drop_stale: bool = False,
+    ) -> int:
+        """Write legacy annotations.jsonl from SQLite rows (one line/image)."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        count = 0
+        with self._mu:
+            rows = self._conn.execute(
+                "SELECT file_name, ontology_hash, ontology_order_hash, payload "
+                "FROM annotations ORDER BY file_name"
+            ).fetchall()
+        with atomic_write(
+            target, "wb", prefix=".coco_", suffix=".jsonl",
+            durable=durable_writes_enabled(),
+        ) as f:
+            for _name, ont, order, payload in rows:
+                if drop_stale:
+                    same_ont = ont == ontology_hash
+                    same_order = (
+                        ontology_order_hash is None
+                        or order is None
+                        or order == ontology_order_hash
+                    )
+                    if not (same_ont and same_order):
+                        continue
+                raw = bytes(payload)
+                if not raw.endswith(b"\n"):
+                    raw += b"\n"
+                f.write(raw)
+                count += 1
+        self._record_legacy_mtime("journal_mtime_ns", target)
+        return count
+
+    def export_phase_stats(self, path: str | Path | None = None) -> Path | None:
+        with self._mu:
+            rows = self._conn.execute(
+                "SELECT task, wall_seconds, images FROM phase_stats"
+            ).fetchall()
+        if not rows:
+            return None
+        target = Path(path) if path is not None else (
+            self._legacy_out_dir / "run_stats.json"
+        )
+        payload = {
+            "tasks": {
+                task: {
+                    "wall_seconds": float(wall or 0.0),
+                    "images": int(images or 0),
+                    "updated": time.time(),
+                }
+                for task, wall, images in rows
+            }
+        }
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with atomic_write(
+            target, "w", encoding="utf-8",
+            prefix=".stats_", suffix=".json",
+            durable=durable_writes_enabled(),
+        ) as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        return target
+
+
+def _fragments_from_coco_dict(coco: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    images = {
+        im.get("id"): im
+        for im in coco.get("images", []) if isinstance(im, dict)
+    }
+    frags: dict[str, dict[str, Any]] = {}
+    for im in images.values():
+        name = im.get("file_name")
+        if not name:
+            continue
+        frags[name] = {
+            "image": {
+                "file_name": name,
+                "width": int(im.get("width", 0) or 0),
+                "height": int(im.get("height", 0) or 0),
+            },
+            "annotations": [],
+        }
+    for ann in coco.get("annotations", []):
+        if not isinstance(ann, dict):
+            continue
+        im = images.get(ann.get("image_id"))
+        if not im or im.get("file_name") not in frags:
+            continue
+        item = {
+            k: v for k, v in ann.items() if k not in ("image_id", "id")
+        }
+        frags[im["file_name"]]["annotations"].append(item)
+    return frags

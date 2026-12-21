@@ -55,6 +55,7 @@ dataset:
   out_dir: "data/labeled"
   patterns: ["*.jpg", "*.jpeg", "*.png", "*.bmp"]
 
+# storage: sqlite             # v2 default WAL state.sqlite3 (+ legacy JSON/COCO exports); or jsonl (v1)
 tasks: [depth, detect]          # any of: depth / detect
 # parallel_tasks: auto         # depth/detect concurrency; auto = when CUDA has enough free VRAM
 # png_backend: auto            # PNG backend: auto (imagecodecs if installed, else opencv) / opencv / imagecodecs
