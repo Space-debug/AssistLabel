@@ -14,6 +14,7 @@ names on both hubs — verified 2026-09).
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import threading
@@ -24,6 +25,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 SOURCE_AUTO = "auto"
 SOURCE_MODELSCOPE = "modelscope"
@@ -199,7 +201,7 @@ def _ms_snapshot(repo_id: str, revision: str | None = None) -> str:
 # scanner. Any failure falls back to the official SDK downloader, so auth,
 # private repos and unusual mirrors keep working unchanged.
 ByteProgressFn = Callable[[str, int, int], None] | None
-_DOWNLOAD_CHUNK = 4 * 1024 * 1024
+_DOWNLOAD_CHUNK = 16 * 1024 * 1024
 _RANGE_MIN_BYTES = 8 * 1024 * 1024
 
 
@@ -335,6 +337,28 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _sha256_from_headers(headers: Any) -> str | None:
+    """Extract a SHA-256 digest from common response headers (HF/LFS/S3)."""
+    if headers is None:
+        return None
+    candidates = []
+    for key in ("X-Checksum-Sha256", "X-Linked-Etag", "X-Amz-Meta-Sha256"):
+        value = headers.get(key)
+        if value:
+            candidates.append(value)
+    etag = headers.get("ETag")
+    if etag:
+        candidates.append(etag)
+    for value in candidates:
+        cleaned = str(value).strip()
+        if cleaned.startswith("W/"):
+            cleaned = cleaned[2:].strip()
+        cleaned = cleaned.strip('"').strip().lower()
+        if len(cleaned) == 64 and all(c in "0123456789abcdef" for c in cleaned):
+            return cleaned
+    return None
+
+
 def download_file_parallel(
     url: str,
     dest: str | Path,
@@ -363,11 +387,13 @@ def download_file_parallel(
     destination = Path(dest)
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_name(destination.name + ".part")
+    meta_path = destination.with_name(destination.name + ".part.meta")
     headers = dict(headers or {})
     connections = max(1, int(connections))
     lock = threading.Lock()
     state = {"done": 0, "total": 0}
     preserve_partial = False
+    effective_sha = expected_sha256.strip().lower() if expected_sha256 else None
 
     def report(inc: int = 0, total: int | None = None, reset: bool = False) -> None:
         with lock:
@@ -395,16 +421,16 @@ def download_file_parallel(
                 f"downloaded size mismatch for {destination.name}: "
                 f"{actual} != {expected_size}"
             )
-        if expected_sha256 and tmp.exists():
+        if effective_sha and tmp.exists():
             actual_hash = _sha256_file(tmp)
-            if actual_hash.lower() != expected_sha256.strip().lower():
+            if actual_hash.lower() != effective_sha:
                 try:
                     tmp.unlink()
                 except OSError:
                     pass
                 raise HubError(
                     f"downloaded sha256 mismatch for {destination.name}: "
-                    f"{actual_hash} != {expected_sha256}"
+                    f"{actual_hash} != {effective_sha}"
                 )
         os.replace(tmp, destination)
         if not _file_looks_complete(destination):
@@ -429,6 +455,8 @@ def download_file_parallel(
                     total = parsed
                     range_ok = True
                     probe_etag = resp.headers.get("ETag")
+                    if effective_sha is None:
+                        effective_sha = _sha256_from_headers(resp.headers)
                     try:
                         resp.read(1)
                     except Exception:  # noqa: BLE001
@@ -443,6 +471,8 @@ def download_file_parallel(
                         total = parsed_len
                         range_ok = True
                         probe_etag = resp.headers.get("ETag")
+                        if effective_sha is None:
+                            effective_sha = _sha256_from_headers(resp.headers)
                         try:
                             resp.read(1)
                         except Exception:  # noqa: BLE001
@@ -452,20 +482,77 @@ def download_file_parallel(
 
     try:
         if range_ok and total >= max(1, int(min_range_bytes)):
-            if tmp.exists():
+            range_chunk = max(1, int(chunk_size))
+            num_chunks = max(1, (total + range_chunk - 1) // range_chunk)
+            completed: set[int] = set()
+            if resume and tmp.exists() and meta_path.exists():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(meta, dict)
+                        and int(meta.get("total", -1)) == total
+                        and int(meta.get("chunk_size", -1)) == range_chunk
+                        and tmp.stat().st_size == total
+                        and (
+                            not probe_etag
+                            or not meta.get("etag")
+                            or meta.get("etag") == probe_etag
+                        )
+                    ):
+                        completed = {
+                            int(i) for i in meta.get("completed", [])
+                            if 0 <= int(i) < num_chunks
+                        }
+                    else:
+                        completed = set()
+                except (OSError, ValueError, TypeError):
+                    completed = set()
+            if not completed and (tmp.exists() or meta_path.exists()):
+                for leftover in (tmp, meta_path):
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
+            if not tmp.exists():
+                with open(tmp, "wb") as f:
+                    f.truncate(total)
+            elif tmp.stat().st_size != total:
                 tmp.unlink()
-            parts = min(
-                connections,
-                max(1, (total + max(1, int(chunk_size)) - 1) // max(1, int(chunk_size))),
-            )
-            with open(tmp, "wb") as f:
-                f.truncate(total)
-            report(0, total=total)
+                with open(tmp, "wb") as f:
+                    f.truncate(total)
+                completed.clear()
+            meta_lock = threading.Lock()
+
+            def write_meta() -> None:
+                payload = {
+                    "version": 1, "total": total,
+                    "chunk_size": range_chunk,
+                    "completed": sorted(completed),
+                    "etag": probe_etag,
+                }
+                meta_tmp = meta_path.with_name(meta_path.name + ".tmp")
+                with open(meta_tmp, "w", encoding="utf-8") as mf:
+                    json.dump(payload, mf, separators=(",", ":"))
+                os.replace(meta_tmp, meta_path)
+
+            def chunk_bounds(index: int) -> tuple[int, int]:
+                start_pos = index * range_chunk
+                return start_pos, min(total, start_pos + range_chunk)
+
+            if completed:
+                done_bytes = sum(
+                    chunk_bounds(i)[1] - chunk_bounds(i)[0] for i in completed
+                )
+                report(done_bytes, total=total, reset=True)
+            else:
+                report(0, total=total)
+                with meta_lock:
+                    write_meta()
+            missing = [i for i in range(num_chunks) if i not in completed]
             last_error: list[BaseException] = []
 
-            def fetch_part(index: int) -> None:
-                start = total * index // parts
-                end = total * (index + 1) // parts  # exclusive
+            def fetch_chunk(index: int) -> None:
+                start, end = chunk_bounds(index)
                 pos = start
                 if pos >= end:
                     return
@@ -509,6 +596,9 @@ def download_file_parallel(
                                     raise IOError(
                                         f"short read at {pos} (expected {end})"
                                     )
+                        with meta_lock:
+                            completed.add(index)
+                            write_meta()
                         return
                     except Exception as exc:  # noqa: BLE001
                         last = exc
@@ -519,15 +609,37 @@ def download_file_parallel(
                 raise last
 
             try:
-                with ThreadPoolExecutor(max_workers=parts) as pool:
-                    list(pool.map(fetch_part, range(parts)))
+                with ThreadPoolExecutor(
+                    max_workers=max(1, min(connections, len(missing) or 1))
+                ) as pool:
+                    list(pool.map(fetch_chunk, missing))
+            except HubError:
+                raise
             except Exception as exc:
+                if resume and completed:
+                    preserve_partial = True
                 if last_error:
                     raise last_error[0] from exc
                 raise
-            return validate_and_commit(total)
+            try:
+                return validate_and_commit(total)
+            finally:
+                try:
+                    if meta_path.exists():
+                        meta_path.unlink()
+                except OSError:
+                    pass
 
         # Single streaming request with resume + retries.
+        if meta_path.exists():
+            # Stale range-chunk metadata from a previous multi-connection
+            # attempt: its preallocated .part is not a valid stream prefix.
+            for leftover in (tmp, meta_path):
+                if leftover.exists():
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
         if tmp.exists() and (not resume or tmp.stat().st_size == 0):
             tmp.unlink()
         partial = tmp.stat().st_size if tmp.exists() else 0
@@ -552,6 +664,10 @@ def download_file_parallel(
                         etag = resp.headers.get("ETag")
                         if etag and etag != probe_etag:
                             raise IOError("remote ETag changed during download")
+                    if effective_sha is None:
+                        header_sha = _sha256_from_headers(resp.headers)
+                        if header_sha:
+                            effective_sha = header_sha
                     if pos > 0 and status == 206:
                         mode = "ab"
                         total_expected = cr_total or (pos + declared)
@@ -616,12 +732,18 @@ def download_file_parallel(
         assert last is not None
         raise last
     finally:
-        # Successful commits moved tmp onto destination. Keep a non-empty
-        # partial file on interrupted single-stream downloads so the next call
-        # can continue from it; remove all other leftovers.
-        if tmp.exists() and not preserve_partial:
+        # Successful commits moved tmp onto destination. Keep partial file +
+        # range resume metadata on interrupted downloads; remove leftovers.
+        if not preserve_partial:
+            for leftover in (tmp, meta_path):
+                if leftover.exists():
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
+        elif not tmp.exists() and meta_path.exists():
             try:
-                tmp.unlink()
+                meta_path.unlink()
             except OSError:
                 pass
 

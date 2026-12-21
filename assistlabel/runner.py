@@ -1125,6 +1125,49 @@ def _read_image_bgr(path: Path) -> np.ndarray:
     return img
 
 
+def _read_image_bgr_preview(
+    path: Path, meta_w: int, meta_h: int,
+    preview_size: tuple[int, int],
+) -> np.ndarray | None:
+    """Decode a JPEG directly at preview resolution when metadata matches.
+
+    For ``viz --max-side`` polygon overlays we only need a thumbnail; OpenCV
+    reduced JPEG decode (1/2..1/8) skips unnecessary full-resolution pixels,
+    then one INTER_AREA resize produces the exact preview target. Returns None
+    when the source is not a JPEG or dimensions differ (caller falls back).
+    """
+    if path.suffix.lower() not in (".jpg", ".jpeg"):
+        return None
+    wh = image_dimensions(path)
+    if wh is None or (int(wh[0]), int(wh[1])) != (int(meta_w), int(meta_h)):
+        return None
+    pw, ph = int(preview_size[0]), int(preview_size[1])
+    maxside = max(int(meta_w), int(meta_h))
+    target = max(pw, ph)
+    flags = {
+        2: getattr(cv2, "IMREAD_REDUCED_COLOR_2", None),
+        4: getattr(cv2, "IMREAD_REDUCED_COLOR_4", None),
+        8: getattr(cv2, "IMREAD_REDUCED_COLOR_8", None),
+    }
+    scale = 1
+    for candidate in (8, 4, 2):
+        if flags.get(candidate) is not None and maxside // candidate >= target:
+            scale = candidate
+            break
+    if scale <= 1:
+        return None
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+        img = cv2.imdecode(data, flags[scale])
+    except Exception:  # noqa: BLE001 - fall back to full decode
+        return None
+    if img is None:
+        return None
+    if img.shape[:2] != (ph, pw):
+        img = cv2.resize(img, (pw, ph), interpolation=cv2.INTER_AREA)
+    return img
+
+
 def _write_image_jpg(path: Path, img_bgr: np.ndarray) -> None:
     imwrite_safe(path, img_bgr)
 
@@ -1912,22 +1955,17 @@ def _build_viz(
                 return False, f"detect: source image missing {im['file_name']}, skipped"
             try:
                 h, w = im.get("height", 0), im.get("width", 0)
-                image_bgr = _read_image_bgr(src)
-                if h <= 0 or w <= 0:
-                    h, w = image_bgr.shape[:2]
-                size = _preview_size(h, w)
+                size = _preview_size(h, w) if h > 0 and w > 0 else None
                 poly_only = all(
                     isinstance(a.get("segmentation"), list)
                     and bool(a.get("segmentation"))
                     for a in anns
                 )
-                fast_preview = (
-                    size is not None and poly_only
-                    and image_bgr.shape[:2] == (h, w)
-                )
-                if fast_preview:
-                    # Render overlays at thumbnail resolution: scale polygons /
-                    # boxes first so no full-res mask blend/copy is needed.
+                preview_bgr = None
+                if size is not None and poly_only and h > 0 and w > 0:
+                    preview_bgr = _read_image_bgr_preview(src, w, h, size)
+                if preview_bgr is not None:
+                    # Decoded directly at thumbnail size via reduced JPEG scan.
                     pw, ph = size
                     sx, sy = pw / float(w), ph / float(h)
                     dets: list[Detection] = []
@@ -1947,35 +1985,66 @@ def _build_viz(
                             mask=mask, mask_bbox=mask_bbox,
                         ))
                     vis = draw_detections(
-                        _preview(image_bgr), dets, class_ids=class_ids,
+                        preview_bgr, dets, class_ids=class_ids,
                     )
                 else:
-                    dets = []
-                    for ann in anns:
-                        seg = ann.get("segmentation")
-                        mask_bbox = None
-                        if isinstance(seg, list) and seg:
-                            packed = _polygon_seg_to_roi_mask(seg, h, w)
+                    image_bgr = _read_image_bgr(src)
+                    if h <= 0 or w <= 0:
+                        h, w = image_bgr.shape[:2]
+                        size = _preview_size(h, w)
+                    fast_preview = (
+                        size is not None and poly_only
+                        and image_bgr.shape[:2] == (h, w)
+                    )
+                    if fast_preview:
+                        pw, ph = size
+                        sx, sy = pw / float(w), ph / float(h)
+                        dets = []
+                        for ann in anns:
+                            seg = scale_seg(ann["segmentation"], sx, sy)
+                            packed = _polygon_seg_to_roi_mask(seg, ph, pw)
                             if packed is None:
                                 continue
                             mask, mask_bbox = packed
-                        else:
-                            mask = _seg_to_mask(seg, h, w)
-                            if mask is None or mask.shape != (h, w):
-                                continue
-                        bx = ann.get("bbox", [0, 0, 0, 0])
-                        cat = cats.get(ann["category_id"], "?")
-                        dets.append(Detection(
-                            label=cat, score=float(ann.get("score", 1.0)),
-                            box=(float(bx[0]), float(bx[1]),
-                                 float(bx[0] + bx[2]), float(bx[1] + bx[3])),
-                            mask=mask, mask_bbox=mask_bbox,
+                            bx = ann.get("bbox", [0, 0, 0, 0])
+                            cat = cats.get(ann["category_id"], "?")
+                            dets.append(Detection(
+                                label=cat, score=float(ann.get("score", 1.0)),
+                                box=(float(bx[0]) * sx, float(bx[1]) * sy,
+                                     float(bx[0] + bx[2]) * sx,
+                                     float(bx[1] + bx[3]) * sy),
+                                mask=mask, mask_bbox=mask_bbox,
+                            ))
+                        vis = draw_detections(
+                            _preview(image_bgr), dets, class_ids=class_ids,
+                        )
+                    else:
+                        dets = []
+                        for ann in anns:
+                            seg = ann.get("segmentation")
+                            mask_bbox = None
+                            if isinstance(seg, list) and seg:
+                                packed = _polygon_seg_to_roi_mask(seg, h, w)
+                                if packed is None:
+                                    continue
+                                mask, mask_bbox = packed
+                            else:
+                                mask = _seg_to_mask(seg, h, w)
+                                if mask is None or mask.shape != (h, w):
+                                    continue
+                            bx = ann.get("bbox", [0, 0, 0, 0])
+                            cat = cats.get(ann["category_id"], "?")
+                            dets.append(Detection(
+                                label=cat, score=float(ann.get("score", 1.0)),
+                                box=(float(bx[0]), float(bx[1]),
+                                     float(bx[0] + bx[2]), float(bx[1] + bx[3])),
+                                mask=mask, mask_bbox=mask_bbox,
+                            ))
+                        if dets:
+                            crop_detection_masks(dets, h, w)
+                        vis = _preview(draw_detections(
+                            image_bgr, dets, class_ids=class_ids,
                         ))
-                    if dets:
-                        crop_detection_masks(dets, h, w)
-                    vis = _preview(draw_detections(
-                        image_bgr, dets, class_ids=class_ids,
-                    ))
                 stem = output_stem(src, image_dir)
                 _write_image_jpg(
                     detect_dir / (stem + ".jpg"), vis

@@ -50,10 +50,12 @@ assistlabel models download da3-metric-L   # DA3 米制深度 ~1.3GB（默认深
 缓存位置：`%USERPROFILE%\.cache\modelscope`（可用 `MODELSCOPE_CACHE` 改）。
 文件下载优先走内置直连 Range 下载器：大文件（默认 ≥8MB）最多 4 路并发分块下载并
 支持每块重试（`ASSISTLABEL_DOWNLOAD_CONNECTIONS=1..16` 可调，`0` 关闭直连回退官方
-SDK）；中断的单流下载保留 `.part` 并在下次调用用 `Range: bytes=<offset>-` 续传；
-分块下载校验 Content-Range 总大小与 ETag 一致性，支持可选 `expected_sha256` 校验；
-`models download` 显示文件名与已下载字节/MB/百分比进度；任意网络/鉴权/镜像异常自动
-回退官方 SDK 下载。缓存查找优先匹配请求的 revision 快照，缺少部分文件的
+SDK）；分块按固定 chunk（默认 16MB）切分并用 `.part.meta` 记录已完成块，失败保留
+`.part`+metadata，下次只续传缺失块；中断的单流下载保留 `.part` 并在下次调用用
+`Range: bytes=<offset>-` 续传；分块下载校验 Content-Range 总大小与 ETag 一致性，
+并从响应头 `X-Checksum-Sha256`/`X-Linked-Etag`/64 位 ETag 自动提取 SHA-256 校验
+（也可显式传 `expected_sha256`）；`models download` 显示文件名与已下载字节/MB/百分比
+进度；任意网络/鉴权/镜像异常自动回退官方 SDK 下载。缓存查找优先匹配请求的 revision 快照，缺少部分文件的
 新快照会从同一仓库其他缓存快照硬链接/复制复用完整文件，避免重复下载。
 
 | 命令 | 说明 |
@@ -343,7 +345,8 @@ assistlabel viz -c run.yaml [--kind depth,detect,semantic] [--limit N] [--worker
 可用 `ASSISTLABEL_MAX_WORKERS` 覆盖）；`--skip-empty`
 在 semantic/detect 渲染中跳过零标注图像；`--max-side N` 把预览图等比缩小到最长边 ≤N
 （只影响 viz 预览，不改变 COCO/深度真值；polygon 标注在 semantic/detect 中直接按目标
-分辨率缩放坐标并渲染，不再先生成全分辨率大图再缩小）。
+分辨率缩放坐标并渲染，不再先生成全分辨率大图再缩小；JPEG 源图会按目标尺寸使用
+OpenCV reduced decode（1/2~1/8）再缩放到预览尺寸，减少无用全分辨率解码）。
 
 ### 3.6 validate — QA 质检
 
@@ -639,6 +642,9 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 >   1.81s→1.10s（约 -39%，JSON 解析成为主耗时）。
 > - 本轮 PNG 后端与 depth-only 降分辨率 JPEG：见上方性能段实测（PNG 写盘约 2×；
 >   深度 PNG 读约 -7%；depth-only 64 图含加载 -6.5%；降分辨率 JPEG 深度误差 ~1%）。
+> - 下载与 viz：分块 Range 下载支持 `.part.meta` 跨进程断点续传（只请求缺失 chunk），
+>   并支持响应头 SHA-256 自动校验；viz `--max-side 640` 128 图真实标注 3.26s→3.13s
+>   （JPEG reduced decode，约 -4%，预览像素尺寸/叠加内容不变）。
 > - v2 SQLite/WAL 存储：2000 次 `mark` 顺序写入 0.63s（约 0.32ms/次，含 fsync/WAL 事务），
 >   4 线程并发 1000 次 0.32s；detect 批量结果走单事务 `record_detect_batch`。压缩与去掉自动
 >   兼容副本后，8 图真实标注三文件 4.5MB → 单 `state.sqlite3` 524KB（约 8.6×）；128 图真实
@@ -693,7 +699,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 329 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 333 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、
