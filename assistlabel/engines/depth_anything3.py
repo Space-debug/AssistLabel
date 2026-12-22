@@ -117,47 +117,91 @@ def _fuse_metric_mono_depth(
 ) -> Any:
     """ImageNet-Pseudo style per-image robust affine mono→metric fusion.
 
-    ``label = a * mono + b``: every pixel keeps mono detail while ``(a, b)``
-    are fitted robustly against metric depth per image. Pixels invalid in
-    either source (or producing <=0) become 0 (invalid convention).
+    Batched GPU implementation: all images are fitted in parallel with a
+    vectorized Tukey-biweight IRLS (deterministic strided sampling, up to
+    ``max_samples`` pixels/image, masked invalid pixels). ``label = a * mono
+    + b`` keeps mono detail while ``(a, b)`` come from metric depth per image.
+    Pixels invalid in either source (or producing <=0) become 0.
     """
     if tuple(metric.shape) != tuple(mono.shape):
         raise EngineError(
             "depth fusion expects matching metric/mono shapes, got "
             f"{tuple(metric.shape)} vs {tuple(mono.shape)}"
         )
-    out = torch.zeros_like(metric, dtype=torch.float32)
-    for i in range(int(metric.shape[0])):
-        m = metric[i].float()
-        u = mono[i].float()
-        valid = (
-            torch.isfinite(m) & (m > 0)
-            & torch.isfinite(u) & (u > 0)
+    n_img = int(metric.shape[0])
+    if n_img == 0:
+        return torch.zeros_like(metric, dtype=torch.float32)
+    m = metric.reshape(n_img, -1).float()
+    u = mono.reshape(n_img, -1).float()
+    valid = torch.isfinite(m) & (m > 0) & torch.isfinite(u) & (u > 0)
+    n_pix = int(m.shape[1])
+    if n_pix > max_samples:
+        stride = (n_pix + max_samples - 1) // max_samples
+        idx = torch.arange(0, n_pix, stride, device=m.device)
+    else:
+        idx = torch.arange(n_pix, device=m.device)
+    xs = u[:, idx]
+    ys = m[:, idx]
+    vs = valid[:, idx]
+    w = vs.to(torch.float32)
+    valid_count = w.sum(dim=1)
+    x = xs
+    y = ys
+    nan_value = torch.tensor(float("nan"), device=m.device, dtype=m.dtype)
+    a = torch.ones(n_img, device=m.device, dtype=m.dtype)
+    b = torch.zeros(n_img, device=m.device, dtype=m.dtype)
+    var = torch.zeros(n_img, device=m.device, dtype=m.dtype)
+    eps = 1e-12
+    for _ in range(3):
+        sw = w.sum(dim=1)
+        sw_safe = torch.where(sw > 0, sw, torch.ones_like(sw))
+        mx = (w * x).sum(dim=1) / sw_safe
+        my = (w * y).sum(dim=1) / sw_safe
+        dx = x - mx[:, None]
+        dy = y - my[:, None]
+        var = (w * dx * dx).sum(dim=1)
+        cov = (w * dx * dy).sum(dim=1)
+        good_var = torch.isfinite(var) & (var > eps)
+        a_new = cov / torch.where(good_var, var, torch.ones_like(var))
+        a_new = torch.where(good_var, a_new, torch.ones_like(a_new))
+        b_new = my - a_new * mx
+        b_new = torch.where(good_var, b_new, torch.zeros_like(b_new))
+        a, b = a_new, b_new
+        resid = y - (a[:, None] * x + b[:, None])
+        resid_m = torch.where(vs, resid, nan_value)
+        med = torch.nanmedian(resid_m, dim=1).values
+        med_safe = torch.where(torch.isfinite(med), med, torch.zeros_like(med))
+        mad = torch.nanmedian(
+            torch.where(vs, torch.abs(resid - med_safe[:, None]), nan_value),
+            dim=1,
+        ).values
+        mad_safe = torch.where(torch.isfinite(mad), mad, torch.zeros_like(mad))
+        scale = mad_safe * 1.4826
+        scale_ok = torch.isfinite(scale) & (scale > 1e-9)
+        denom = 4.685 * torch.where(scale_ok, scale, torch.ones_like(scale))
+        u_norm = torch.abs(resid - med_safe[:, None]) / denom[:, None]
+        new_w = torch.where(
+            vs & (u_norm < 1.0),
+            (1.0 - u_norm * u_norm) ** 2,
+            torch.zeros_like(u_norm),
         )
-        x = u[valid]
-        y = m[valid]
-        count = int(x.numel())
-        if count < 16:
-            out[i] = torch.where(valid, m, torch.zeros_like(m))
-            continue
-        if count > max_samples:
-            idx = torch.linspace(
-                0, count - 1, max_samples, device=x.device, dtype=torch.float64
-            ).round().long()
-            x = x[idx]
-            y = y[idx]
-        fit = _robust_affine_fit(x, y, torch)
-        if fit is None:
-            fused = m
-        else:
-            a, b = fit
-            fused = a * u + b
-        out[i] = torch.where(
-            valid & torch.isfinite(fused) & (fused > 0),
-            fused.float(),
-            torch.zeros_like(m),
-        )
-    return out
+        w = torch.where(scale_ok[:, None], new_w, w)
+    fit_ok = (
+        (valid_count >= 16)
+        & torch.isfinite(var)
+        & (var > eps)
+        & torch.isfinite(a)
+        & torch.isfinite(b)
+        & (a > 0)
+    )
+    fused = a[:, None] * u + b[:, None]
+    fused_ok = valid & torch.isfinite(fused) & (fused > 0)
+    out = torch.where(
+        fit_ok[:, None],
+        torch.where(fused_ok, fused, torch.zeros_like(fused)),
+        torch.where(valid, m, torch.zeros_like(m)),
+    )
+    return out.reshape_as(metric).to(dtype=torch.float32)
 
 
 def _nearest_multiple(x: int, p: int = PATCH_SIZE) -> int:

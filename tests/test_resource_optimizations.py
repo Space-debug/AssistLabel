@@ -846,7 +846,7 @@ def test_effective_depth_batch_size_auto_by_vram(tmp_path):
         )
         return SimpleNamespace(_torch=fake_torch, device="cuda")
 
-    assert _effective_depth_batch_size(cfg.depth, engine(80), True) == 32
+    assert _effective_depth_batch_size(cfg.depth, engine(80), True) == 64
     assert _effective_depth_batch_size(cfg.depth, engine(48), True) == 16
     assert _effective_depth_batch_size(cfg.depth, engine(24), True) == 8
     assert _effective_depth_batch_size(cfg.depth, engine(12), True) == 4

@@ -75,7 +75,7 @@ depth:
   # tf32: true                 # default true: TF32 for fp32 DA3 layers (~4x faster, mm-level depth diff); false = strict fp32
   # fusion: false              # optional ImageNet-Pseudo style fusion: da3-mono-L detail + da3-metric-L metric scale
   # mono_model: da3-mono-L     # mono model key when fusion: true
-  # batch_size: 4              # GPU batch; omitted = auto (>=70GB:32, >=40GB:16, >=20GB:8, else 4/2)
+  # batch_size: 4              # GPU batch; omitted = auto (>=70GB:64, >=40GB:16, >=20GB:8, else 4/2)
   # process_res: 504           # DA3 processing resolution (longest edge)
   # prefetch: 4                # buffered items ahead of GPU; omitted = auto (8-32 on >=16 cores)
   # prefetch_workers: 2        # parallel decode+preprocess threads; omitted = auto (cap 16, 32 on >=64 cores; ASSISTLABEL_MAX_WORKERS)

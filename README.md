@@ -135,7 +135,7 @@ depth:
   # tf32: true                   # 默认 true：DA3 fp32 层 TF32（约 4× 提速，深度误差 mm 级）；false = 严格全 fp32
   # fusion: false                # 可选 ImageNet-Pseudo 式双模型融合：da3-mono-L 细节 + da3-metric-L 尺度
   # mono_model: da3-mono-L       # fusion: true 时使用的单目相对深度模型（注册表 key）
-  # batch_size: 4                # GPU 批量；省略时按显存自动（≥70GB→32，≥40GB→16，≥20GB→8，≥8GB→4，否则 2）
+  # batch_size: 4                # GPU 批量；省略时按显存自动（≥70GB→64，≥40GB→16，≥20GB→8，≥8GB→4，否则 2）
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
   # prefetch: 4                  # 预取队列深度；省略时高核数自动用 8-32
   # prefetch_workers: 2          # 并行解码/预处理线程；省略时按 CPU/内存自动（cap 16；≥64 核 32；可用 ASSISTLABEL_MAX_WORKERS 覆盖）
@@ -493,7 +493,7 @@ assistlabel help models download  # 多级子命令
 
 | 参数 | 默认 | 建议 |
 |---|---|---|
-| `batch_size` | 4 | 显存允许尽量调大（8~32）；OOM 则减半。配置省略时按显存自动：≥70GB→32、≥40GB→16、≥20GB→8、≥8GB→4、否则 2 |
+| `batch_size` | 4 | 显存允许尽量调大（8~64）；OOM 则减半。配置省略时按显存自动：≥70GB→64、≥40GB→16、≥20GB→8、≥8GB→4、否则 2 |
 | `half` | true | 仅 SAM3 的 bf16 权重；DA3 权重固定 fp32、不受该字段影响 |
 | `autocast` | false | DA3 backbone 是否用 bf16 autocast；默认 false，`true` 更快但深度误差 MAE ~1.8cm |
 | `tf32` | **true** | 默认开启：DA3 fp32 层 TF32，约 4× 提速；深度误差 MAE ~1.6mm / P99 ~1.4cm / abs_rel 0.017%；`false` 严格全 fp32（慢 4×） |
@@ -533,19 +533,23 @@ imagecodecs` 或 `pip install -e ".[png]"`，`png_backend: auto` 自动启用）
 无稳态加速且首次编译增加 16~18s）。A100 80GB 2048 张 1080p 实测整条 depth 流水线：
 全 fp32 **47.30ms/img（21.1 img/s）**、fp32+TF32 **11.86ms/img（84.3 img/s）**、
 bf16+TF32 **7.73ms/img（129.4 img/s）**；bf16+TF32 较优化前 8.42ms/img（118.8 img/s）
-约 **+9%**，`verify --deep` 通过。
+约 **+9%**，`verify --deep` 通过。此后 ≥70GB 显存卡自动 depth batch 32→64（2048 张
+1080p 全链路 11.89→11.65ms/img，约 +2%，峰值显存 ~4.5GB）；depth 异步双缓冲经实测
+因 PyTorch CUDA 命令队列在 eager 前向 enqueue 阶段就会阻塞主线程（start 耗时≈GPU
+前向时间），无法与下一批形成有效重叠且略慢，故未启用。
 
 **可选双模型融合（ImageNet-Pseudo 方式）**：`depth.fusion: true`（默认
 `mono_model: da3-mono-L`）同时加载 `da3-metric-L` 与 `da3-mono-L`。每张图用 metric
 深度作为米制尺度参考，对 mono 深度做逐图鲁棒仿射拟合 `label = a * mono + b`
-（确定性 Tukey biweight IRLS，最多 16384 个有效像素采样，metric/mono 同像素无效则输出
+（确定性 Tukey biweight IRLS，最多 16384 个像素/图采样，metric/mono 同像素无效则输出
 0），再把 `a,b` 应用到全分辨率 mono 深度得到最终米制深度：细节来自 mono，尺度/平移
-来自 metric，无需相机内参。吞吐优化：两个模型共享一次 CPU 预处理、一次 H2D/归一化、
-在 GPU 上完成拟合与融合、只做一次 pinned D2H；`autocast`/`tf32`/`compile` 精度与加速
-开关对两个模型一致生效。A100 80GB 128 张 1080p 实测（全 fp32、batch auto）：
-单 `da3-metric-L` 52.8ms/img（18.9 img/s），双模型融合 100.5ms/img（10.0 img/s，
-约 1.9×；较两个独立引擎节省重复预处理/传输开销）。启用融合时需额外下载
-`da3-mono-L` 权重；`fusion` 与 `mono_model` 已纳入 `depth_params_hash`。
+来自 metric，无需相机内参。拟合/融合为**整批向量化 GPU** 实现（旧逐图循环约
+2.45ms/img → batch=32 向量化约 0.09ms/img）；两个模型共享一次 CPU 预处理、一次
+H2D/归一化、一次 pinned D2H；`autocast`/`tf32`/`compile` 精度与加速开关对两个模型
+一致生效。A100 80GB 默认 TF32、512 张 1080p 实测整条 fusion 流水线
+**23.37ms/img（42.8 img/s）**（全 fp32 约 100ms/img；融合前两模型前向仍占主导）。
+启用融合时需额外下载 `da3-mono-L` 权重；`fusion` 与 `mono_model` 已纳入
+`depth_params_hash`。
 
 其他已在引擎内启用的优化：DA3 预处理改用 cv2/torch 直接实现（跳过 PIL/ToTensor
 往返，实测快约 3-5 倍）、预分配 fp32 batch 并原地归一化（减少 3 份全量临时数组）、
@@ -560,7 +564,7 @@ bf16+TF32 **7.73ms/img（129.4 img/s）**；bf16+TF32 较优化前 8.42ms/img（
 （不再额外拷贝整张 float32）、DA3 以处理分辨率返回深度并在写盘线程完成
 全分辨率上采样（去掉主线程上串行于 GPU 的 resize 段）、manifest 增量落盘
 （append+fsync）移到后台线程不阻塞推理主循环；A100 80GB 实测 DA3 自动批
-B=8/16/32 为 8.6/7.8/7.4 ms/img（显存峰值约 3.4→4.0GB），大显存卡自动放宽；
+B=8/16/32 为 8.6/7.8/7.4 ms/img（显存峰值约 3.4→4.0GB），大显存卡自动放宽（TF32 实测 B=32→64 11.03→10.82ms/img，≥70GB 自动 64）；
 轮廓/RLE 转换前先裁剪到掩码紧致 bbox（2~4× 加速，输出逐字节一致）；
 默认 TF32（`depth.tf32: true`，mm 级误差换约 4× 提速；严格全 fp32 用 `false`）、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
 也按 bucket 暂存凑满 batch，缓冲上限 `2*batch_size`）、批量推理 OOM 自动降级

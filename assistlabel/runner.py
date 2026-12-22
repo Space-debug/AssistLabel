@@ -193,11 +193,11 @@ def _effective_depth_batch_size(
 ) -> int:
     """VRAM-aware default batch size when not explicitly configured.
 
-    DA3 batch scaling on A100 (steady-state): B=4 12.8ms/img, B=8 11.0ms/img,
-    B=16 7.8ms/img, B=32 7.4ms/img (peak GPU memory stays ~4GB because the
-    processed resolution is fixed at 504). >=70GB cards use 32, >=40GB use 16,
-    >=20GB use 8, smaller cards keep 4 (or 2 under 8GB). OOM still
-    auto-halves runtime_batch.
+    DA3 batch scaling on A100 80GB (TF32 steady-state): B=16 11.54ms/img,
+    B=32 11.03ms/img, B=64 10.82ms/img, B=128 10.92ms/img (peak GPU memory
+    3.25→6.86GB because the processed resolution is fixed at 504). >=70GB cards
+    use 64 (about 2% faster than 32), >=40GB use 16, >=20GB use 8, smaller
+    cards keep 4 (or 2 under 8GB). OOM still auto-halves runtime_batch.
     """
     configured = max(1, int(depth_cfg.batch_size))
     if "batch_size" in getattr(depth_cfg, "model_fields_set", set()):
@@ -208,7 +208,7 @@ def _effective_depth_batch_size(
     if mem_gb is None:
         return configured
     if mem_gb >= 70.0:
-        return 32
+        return 64
     if mem_gb >= 40.0:
         return 16
     if mem_gb >= 20.0:
