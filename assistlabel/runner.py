@@ -4536,6 +4536,17 @@ def _can_load_both_engines(cfg: RunConfig, tasks: list[str]) -> bool:
         return False
 
 
+def _depth_extra_params(cfg: RunConfig) -> dict[str, Any]:
+    """Per-run depth engine params shared by every load site."""
+    return {
+        "process_res": cfg.depth.process_res,
+        "compile": cfg.depth.compile,
+        "compile_mode": cfg.depth.compile_mode,
+        "autocast": cfg.depth.autocast,
+        "tf32": cfg.depth.tf32,
+    }
+
+
 def _detect_extra_params(cfg: RunConfig) -> dict[str, Any]:
     """Per-run detect engine params shared by every load site."""
     params: dict[str, Any] = {
@@ -4562,11 +4573,7 @@ def _load_task_engine(
         return _load_engine(
             cfg, registry, cfg.depth.model, cfg.depth.device,
             cfg.depth.half, cfg.download.source,
-            extra_params={
-                "process_res": cfg.depth.process_res,
-                "compile": cfg.depth.compile,
-                "compile_mode": cfg.depth.compile_mode,
-            },
+            extra_params=_depth_extra_params(cfg),
             announce=announce,
             pending_images=pending_images,
         )
@@ -5581,11 +5588,7 @@ def run_pipeline(
             depth_engine = _load_engine(
                 cfg, registry, cfg.depth.model, cfg.depth.device,
                 cfg.depth.half, cfg.download.source,
-                extra_params={
-                    "process_res": cfg.depth.process_res,
-                    "compile": cfg.depth.compile,
-                    "compile_mode": cfg.depth.compile_mode,
-                },
+                extra_params=_depth_extra_params(cfg),
                 pending_images=len(pending_by_task["depth"]),
             )
             try:
@@ -5743,11 +5746,7 @@ def run_pipeline(
                 engine = _load_engine(
                     cfg, registry, cfg.depth.model, cfg.depth.device,
                     cfg.depth.half, cfg.download.source,
-                    extra_params={
-                        "process_res": cfg.depth.process_res,
-                        "compile": cfg.depth.compile,
-                        "compile_mode": cfg.depth.compile_mode,
-                    },
+                    extra_params=_depth_extra_params(cfg),
                     pending_images=len(pending),
                 )
                 # High-VRAM cards can hold both models: overlap detect model

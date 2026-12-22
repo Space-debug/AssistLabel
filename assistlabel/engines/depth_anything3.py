@@ -261,8 +261,12 @@ class _CompiledDa3Forward:
     the call in the same autocast/no_grad context gives a working compile path.
     """
 
-    def __init__(self, api_model: Any, compile_fn: Any, mode: str = "default"):
+    def __init__(
+        self, api_model: Any, compile_fn: Any, mode: str = "default",
+        autocast: bool = True,
+    ):
         self._api_model = api_model
+        self._autocast = bool(autocast)
         self._inner = _ShapeBucketCompiledForward(
             api_model.model, compile_fn, mode=mode
         )
@@ -279,16 +283,23 @@ class _CompiledDa3Forward:
     ):
         import torch
 
-        autocast_dtype = (
-            torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        )
         layers = export_feat_layers if export_feat_layers is not None else []
-        with torch.no_grad():
-            with torch.autocast(device_type=image.device.type, dtype=autocast_dtype):
-                return self._inner(
-                    image, extrinsics, intrinsics, layers, infer_gs,
-                    use_ray_pose, ref_view_strategy,
-                )
+        if self._autocast:
+            autocast_dtype = (
+                torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            )
+            autocast_ctx = torch.autocast(
+                device_type=image.device.type, dtype=autocast_dtype
+            )
+        else:
+            autocast_ctx = torch.autocast(
+                device_type=image.device.type, enabled=False
+            )
+        with torch.no_grad(), autocast_ctx:
+            return self._inner(
+                image, extrinsics, intrinsics, layers, infer_gs,
+                use_ray_pose, ref_view_strategy,
+            )
 
 
 class DepthAnything3Engine(BaseEngine):
@@ -307,6 +318,8 @@ class DepthAnything3Engine(BaseEngine):
         self._pinned_depth_buf = None
         # cached on-device ImageNet normalization tensors (mean, std, ndim)
         self._norm_affine: tuple[object, object, int] | None = None
+        self._autocast = False
+        self._tf32 = False
 
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         try:
@@ -317,12 +330,16 @@ class DepthAnything3Engine(BaseEngine):
 
         self._torch = torch
         self.device = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
+        self._autocast = bool(self.params.get("autocast", False))
+        self._tf32 = bool(self.params.get("tf32", False))
         if self.device == "cuda":
             # cuDNN autotuning is opt-in: its first-call algorithm search on
             # this model is very slow / memory hungry (see helper docstring).
             torch.backends.cudnn.benchmark = _cudnn_benchmark_enabled()
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
+            # Default to full fp32 math (precision-preserving); TF32 is an
+            # explicit opt-in acceleration for the fp32 layers.
+            torch.backends.cuda.matmul.allow_tf32 = self._tf32
+            torch.backends.cudnn.allow_tf32 = self._tf32
 
         from .. import hub
 
@@ -335,8 +352,8 @@ class DepthAnything3Engine(BaseEngine):
 
         # Weights stay fp32 on purpose: DA3's depth/pose heads run inside
         # ``torch.autocast(enabled=False)`` while feeding fp32 inputs, so bf16
-        # weights would raise dtype mismatches. Compute is already bf16 autocast
-        # (the package picks bf16/fp16 itself), so ``half`` has no extra effect.
+        # weights would raise dtype mismatches. ``half`` has no extra effect.
+        # Full-fp32 compute is the default; autocast/tf32 are explicit opt-ins.
         self._model = DepthAnything3.from_pretrained(
             load_from, local_files_only=offline
         )
@@ -345,7 +362,28 @@ class DepthAnything3Engine(BaseEngine):
         self._norm_affine = None
         self._use_inline_preprocess()
         self._install_per_view_sky()
-        self._forward = self._model.forward
+        if self._autocast:
+            self._forward = self._model.forward
+        else:
+            api_model = self._model
+
+            def _fp32_forward(
+                image, extrinsics=None, intrinsics=None,
+                export_feat_layers=None, infer_gs=False,
+                use_ray_pose=False, ref_view_strategy="saddle_balanced",
+            ):
+                layers = (
+                    export_feat_layers if export_feat_layers is not None else []
+                )
+                with torch.no_grad(), torch.autocast(
+                    device_type=image.device.type, enabled=False
+                ):
+                    return api_model.model(
+                        image, extrinsics, intrinsics, layers, infer_gs,
+                        use_ray_pose, ref_view_strategy,
+                    )
+
+            self._forward = _fp32_forward
         needed = (
             "input_processor", "_prepare_model_inputs", "_normalize_extrinsics",
             "_convert_to_prediction", "_align_to_input_extrinsics_intrinsics",
@@ -359,6 +397,7 @@ class DepthAnything3Engine(BaseEngine):
                 self._forward = _CompiledDa3Forward(
                     self._model, compiler,
                     mode=compile_mode_setting(self.params),
+                    autocast=self._autocast,
                 )
 
     def _install_per_view_sky(self) -> None:
@@ -519,7 +558,10 @@ class DepthAnything3Engine(BaseEngine):
                 "depth_m": d,
                 "meta": {
                     "model": self.hf_id,
-                    "dtype": "fp32-weights/bf16-autocast",
+                    "dtype": (
+                        "fp32-weights/bf16-autocast"
+                        if self._autocast else "fp32"
+                    ) + ("+tf32" if self._tf32 else ""),
                 },
             }
             if not resize:
@@ -714,5 +756,7 @@ class DepthAnything3Engine(BaseEngine):
         self._inline_ready = False
         self._pinned_depth_buf = None
         self._norm_affine = None
+        self._autocast = False
+        self._tf32 = False
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()

@@ -73,7 +73,19 @@ class DepthCfg(BaseModel):
     device: str = "cuda"
     half: bool = Field(
         default=True,
-        description="bf16 model weights on CUDA (see engines; fp16 is not used)",
+        description="bf16 model weights on CUDA (see engines; fp16 is not used; "
+        "DA3 always keeps fp32 weights and uses autocast/tf32 for compute)",
+    )
+    autocast: bool = Field(
+        default=False,
+        description="Use bf16 autocast for DA3 backbone compute (upstream "
+        "default, faster but slightly lower numerical precision). Default "
+        "false runs full fp32 compute for lossless model precision.",
+    )
+    tf32: bool = Field(
+        default=False,
+        description="Allow TF32 matmul/cuDNN ops for fp32 DA3 layers (faster, "
+        "lower precision). Default false keeps full fp32 math.",
     )
     batch_size: int = Field(default=4, ge=1, description="Images per GPU batch")
     process_res: int = Field(

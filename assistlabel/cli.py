@@ -70,7 +70,9 @@ download:
 depth:
   model: "{depth_model}"
   device: cuda
-  half: true                   # bf16 weights (CUDA); DA3 keeps fp32 weights, bf16 autocast
+  half: true                   # SAM3-only bf16 weights; DA3 keeps fp32 weights and runs full fp32 by default
+  # autocast: false            # optional bf16 autocast for DA3 backbone (faster, loses numerical precision)
+  # tf32: false                # optional TF32 for fp32 DA3 layers (faster, loses numerical precision)
   # batch_size: 4              # GPU batch; omitted = auto (>=70GB:32, >=40GB:16, >=20GB:8, else 4/2)
   # process_res: 504           # DA3 processing resolution (longest edge)
   # prefetch: 4                # buffered items ahead of GPU; omitted = auto (8-32 on >=16 cores)

@@ -301,3 +301,32 @@ def test_sam3_compile_ready_marker_written_after_both_graphs_compile(
     eng._model._compiled = object()
     eng._mark_compile_ready_if_compiled()
     assert compile_cache_ready("detect") is True
+
+
+def test_depth_default_is_full_fp32_and_hashed(tmp_path):
+    from assistlabel.core.params import _depth_params_hash
+
+    raw = tmp_path / "raw"
+    raw.mkdir(exist_ok=True)
+    base_dict = {
+        "dataset": {"image_dir": str(raw), "out_dir": str(tmp_path / "out")},
+        "tasks": ["depth"],
+        "depth": {"model": "mock-depth"},
+    }
+    default = RunConfig.model_validate(base_dict)
+    assert default.depth.autocast is False
+    assert default.depth.tf32 is False
+    params = R._depth_extra_params(default)
+    assert params["autocast"] is False and params["tf32"] is False
+
+    base_hash = _depth_params_hash(default)
+    ac = RunConfig.model_validate({
+        **base_dict,
+        "depth": {"model": "mock-depth", "autocast": True},
+    })
+    tf = RunConfig.model_validate({
+        **base_dict,
+        "depth": {"model": "mock-depth", "tf32": True},
+    })
+    assert _depth_params_hash(ac) != base_hash
+    assert _depth_params_hash(tf) != base_hash

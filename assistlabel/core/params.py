@@ -27,6 +27,9 @@ def _depth_params_hash(cfg: Any) -> str:
         "model": cfg.depth.model,
         "process_res": cfg.depth.process_res,
         "half": cfg.depth.half,
+        # Precision-affecting DA3 compute settings (fp32 default; opt-in reductions).
+        "autocast": bool(getattr(cfg.depth, "autocast", False)),
+        "tf32": bool(getattr(cfg.depth, "tf32", False)),
     }
     jpeg_scale = getattr(cfg.depth, "jpeg_decode_scale", 1)
     if jpeg_scale != 1:

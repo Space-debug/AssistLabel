@@ -129,7 +129,9 @@ download:
 depth:
   model: "da3-metric-L"          # 深度引擎（见 models list）
   device: cuda
-  half: true                     # bf16 权重（CUDA；DA3 权重仍为 fp32，计算已是 bf16）
+  half: true                     # 仅 SAM3 的 bf16 权重；DA3 固定 fp32 权重，默认全 fp32 计算
+  # autocast: false              # 可选 DA3 backbone bf16 autocast（更快，但数值精度略降；默认关闭）
+  # tf32: false                  # 可选 DA3 fp32 层 TF32（更快，但数值精度略降；默认关闭）
   # batch_size: 4                # GPU 批量；省略时按显存自动（≥70GB→32，≥40GB→16，≥20GB→8，≥8GB→4，否则 2）
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
   # prefetch: 4                  # 预取队列深度；省略时高核数自动用 8-32
@@ -489,7 +491,9 @@ assistlabel help models download  # 多级子命令
 | 参数 | 默认 | 建议 |
 |---|---|---|
 | `batch_size` | 4 | 显存允许尽量调大（8~32）；OOM 则减半。配置省略时按显存自动：≥70GB→32、≥40GB→16、≥20GB→8、≥8GB→4、否则 2 |
-| `half` | true | bf16 权重（SAM3 生效；DA3 权重固定 fp32、计算走 bf16 autocast） |
+| `half` | true | 仅 SAM3 的 bf16 权重；DA3 权重固定 fp32、不受该字段影响 |
+| `autocast` | false | DA3 backbone 是否用 bf16 autocast；默认 false 为全 fp32 最高精度，`true` 更快但数值精度略降 |
+| `tf32` | false | 是否对 DA3 fp32 层启用 TF32；默认 false，`true` 更快但数值精度略降 |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
 | `prefetch_workers` | 2 | 并行解码/预处理线程；省略时按 CPU/内存自动（cap 16，≥64 核 32，`ASSISTLABEL_MAX_WORKERS` 覆盖，4K PNG 解码可达 ~200ms/张） |
 | `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；低核数 CPU 可降为 2；省略时按 `min(cap, max(2, cpu//2))` 自动（≥64 核 cap 32），多线程时 OpenCV 内部线程自动降为 1 |
@@ -500,6 +504,18 @@ assistlabel help models download  # 多级子命令
 `ASSISTLABEL_MAX_WORKERS` 可覆盖自动上限（2~128）。本机 128 核实测 1080p 解码
 16→24/32 worker 吞吐 1205→1372 img/s（+14%），PNG 写盘 16→32 worker 303→552 img/s
 （+82%），64 worker 反而回落；因此 ≥64 核默认上限设为 32。
+
+**深度精度说明（默认全 fp32 最高精度）**：DA3 权重始终 fp32；默认
+`depth.autocast: false` + `depth.tf32: false`，backbone 与 depth/pose head 全部按 fp32
+计算（`depth.half` 对 DA3 不生效）。如需用精度换速度，可显式开启
+`depth.autocast: true`（上游官方 CUDA 默认的 bf16 autocast）和/或 `depth.tf32: true`。
+A100 16 张 1080p 实测（batch=4，仅引擎）：全 fp32 ~48.3ms/img；bf16 autocast+TF32
+~17.2ms/img（相对全 fp32 深度平均相对差 ~0.235%、p99 ~0.20m）；bf16 autocast 不启用
+TF32 ~23.9ms/img（TF32 相对差 ~0.008%）。这些开关已纳入 `depth_params_hash`，
+切换后旧 depth 记录会被判为 stale。输出仍为项目约定的 16-bit PNG 毫米深度：
+`uint16 mm` 舍入量化误差 ≤0.5mm、最大 65.535m（超出截断）；计算分辨率为
+`process_res=504` 后双线性上采样回原图，这是输出格式/模型原生处理分辨率，不是
+隐藏的精度降级开关。
 
 其他已在引擎内启用的优化：DA3 预处理改用 cv2/torch 直接实现（跳过 PIL/ToTensor
 往返，实测快约 3-5 倍）、预分配 fp32 batch 并原地归一化（减少 3 份全量临时数组）、
@@ -516,7 +532,7 @@ assistlabel help models download  # 多级子命令
 （append+fsync）移到后台线程不阻塞推理主循环；A100 80GB 实测 DA3 自动批
 B=8/16/32 为 8.6/7.8/7.4 ms/img（显存峰值约 3.4→4.0GB），大显存卡自动放宽；
 轮廓/RLE 转换前先裁剪到掩码紧致 bbox（2~4× 加速，输出逐字节一致）；
-TF32、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
+可选 TF32（默认关闭以保证全 fp32 精度，`depth.tf32: true` 可开启）、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
 也按 bucket 暂存凑满 batch，缓冲上限 `2*batch_size`）、批量推理 OOM 自动降级
 （OOM 时清理 CUDA 缓存后降批）。cuDNN benchmark 默认关闭（实测首个 shape
 autotune 约需 4.5~5s 且瞬时占 ~37GB，24/40GB 卡会 OOM；稳态仅快约 7%），
