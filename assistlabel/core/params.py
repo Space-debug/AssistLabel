@@ -72,6 +72,16 @@ def _detect_params_hash(cfg: Any) -> str:
         "seg_format": cfg.detect.seg_format,
         "fuse_depth": cfg.detect.fuse_depth,
     }
+    # Optional precision-changing accelerators: include only when active so
+    # default (precision-preserving) records keep their historical hash, while
+    # toggling them on/off invalidates stale labels instead of mixing outputs.
+    input_size = getattr(cfg.detect, "input_size", None)
+    if input_size is not None:
+        data["input_size"] = int(input_size)
+    if getattr(cfg.detect, "fast_preprocess", False):
+        data["fast_preprocess"] = True
+    if getattr(cfg.detect, "half", False):
+        data["half"] = True
     return hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
 
 

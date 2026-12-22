@@ -536,9 +536,11 @@ def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device
     compile_mode = params.get("compile_mode")
     if not compile_mode:
         compile_mode = os.environ.get("ASSISTLABEL_COMPILE_MODE", "").strip() or "default"
+    input_size = params.get("input_size")
     sig = (
         str(device), bool(half), str(source), bool(compile_flag),
         str(compile_mode) if compile_flag else "",
+        int(input_size) if input_size is not None else None,
     )
     if _engine_loaded(engine) and getattr(engine, "_loaded_sig", None) == sig:
         if announce:
@@ -2711,6 +2713,19 @@ def _stream_overlap_env_setting() -> bool | None:
     return _env_setting()
 
 
+def _decode_groups_per_call(
+    n_images: int, n_prompts: int, prompt_batch: int, decode_batch: int
+) -> int:
+    """Number of decoder groups in one infer call (overlap only helps >1)."""
+    n_images = max(0, int(n_images))
+    n_prompts = max(0, int(n_prompts))
+    if n_images <= 1 or n_prompts <= 0:
+        return 1
+    chunk = max(1, min(int(prompt_batch), n_prompts))
+    max_images = max(1, int(decode_batch) // chunk)
+    return (n_images + max_images - 1) // max_images
+
+
 def _auto_detect_batching(
     cfg: RunConfig, engine: BaseEngine, n_prompts: int
 ) -> None:
@@ -2739,8 +2754,11 @@ def _auto_detect_batching(
             engine.params["decode_batch"] = 32
         else:
             engine.params["decode_batch"] = 16
-    # Stream overlap keeps decoder outputs for one extra group (~1-2GB): enable
-    # automatically only when ample VRAM remains; explicit config/env wins.
+    # Stream overlap keeps decoder outputs for one extra group (~1-2GB) and
+    # only pipelines across groups within an infer call. With few prompts and
+    # the auto decode batch (e.g. 5 prompts x 8 images = 40 <= decode_batch 64)
+    # there is a single group, so auto-disabling avoids extra streams/events
+    # without changing results. Explicit config/env always wins.
     if cfg.detect.stream_overlap is not None:
         engine.params["stream_overlap"] = bool(cfg.detect.stream_overlap)
     else:
@@ -2748,8 +2766,14 @@ def _auto_detect_batching(
         if env_overlap is not None:
             engine.params["stream_overlap"] = env_overlap
         else:
+            prompt_batch = int(engine.params.get("prompt_batch") or 4)
+            decode_batch = int(engine.params.get("decode_batch") or 16)
+            image_batch = _auto_image_batch(cfg, engine)
+            overlap_useful = _decode_groups_per_call(
+                image_batch, n_prompts, prompt_batch, decode_batch
+            ) > 1
             engine.params["stream_overlap"] = bool(
-                free_gb is not None and free_gb >= 20.0
+                free_gb is not None and free_gb >= 20.0 and overlap_useful
             )
 
 
@@ -2999,6 +3023,60 @@ class _DetectInference:
             return [(dets, None) for dets in dets_list]
         except Exception as exc:  # noqa: BLE001 - e.g. vision batch OOM
             return self._prepared_error_fallback(items, exc, prepared)
+
+    def can_async_prepared(self) -> bool:
+        return (
+            str(getattr(self.engine, "device", "")).startswith("cuda")
+            and hasattr(self.engine, "start_many_prepared")
+            and hasattr(self.engine, "finish_many_prepared")
+        )
+
+    def start_batch_prepared(
+        self, items: list, prepared: Any
+    ) -> tuple[Any, list[tuple[list[Detection] | None, str | None]] | None]:
+        """Start a batch without waiting for postprocess.
+
+        Returns ``(job, immediate_results)``. ``job`` non-None means finish it
+        later via :meth:`finish_batch_prepared`; otherwise ``immediate_results``
+        is ready (or both are None, meaning caller should use the synchronous
+        path).
+        """
+        if (
+            not self.can_async_prepared()
+            or prepared is None
+            or not hasattr(self.engine, "infer_many_prepared")
+        ):
+            return None, None
+        try:
+            pv = prepared["pixel_values"]
+            if int(pv.shape[0]) != len(items):
+                return None, None
+            job = self.engine.start_many_prepared(
+                prepared, **self._infer_kwargs()
+            )
+            if job is None:
+                return None, None
+            return job, None
+        except Exception as exc:  # noqa: BLE001 - e.g. vision batch OOM
+            if _is_fatal_cuda_error(exc):
+                raise
+            return None, self._prepared_error_fallback(items, exc, prepared)
+
+    def finish_batch_prepared(
+        self, items: list, prepared: Any, job: Any
+    ) -> tuple[list[tuple[list[Detection] | None, str | None]], float | None]:
+        try:
+            dets_list, gpu_ms = self.engine.finish_many_prepared(job)
+            return [(dets, None) for dets in dets_list], gpu_ms
+        except Exception as exc:  # noqa: BLE001 - e.g. postprocess OOM
+            if _is_fatal_cuda_error(exc):
+                raise exc
+            try:
+                if hasattr(self.engine, "synchronize_streams"):
+                    self.engine.synchronize_streams()
+            except Exception:  # noqa: BLE001 - retry still reports original
+                pass
+            return self._prepared_error_fallback(items, exc, prepared), None
 
 
 class _DetectPhase:
@@ -3389,6 +3467,15 @@ class _DetectPhase:
         else:
             results = self.inference.infer_batch_images([item[1] for item in items])
         per = round((time.perf_counter() - t0) / max(len(items), 1), 4)
+        self._process_results(items, results, per, depth_by_path)
+
+    def _process_results(
+        self,
+        items: list[tuple[Path, np.ndarray | tuple[int, int], str | None]],
+        results: list[tuple[list[Detection] | None, str | None]],
+        per: float,
+        depth_by_path: dict[str, np.ndarray] | None = None,
+    ) -> None:
         for (path, payload, digest), (dets, err) in zip(items, results):
             if err is not None:
                 with self._stats_lock:
@@ -3490,6 +3577,26 @@ class _DetectPhase:
         # thread so it overlaps the previous image's GPU forward (small-VRAM
         # cards default to image_batch=1).
         use_prefetch = self.inference.can_prefetch()
+        async_ok = use_prefetch and self.inference.can_async_prepared()
+        inflight: tuple[Any, Any, Any, float] | None = None
+
+        def _finish_inflight() -> None:
+            nonlocal inflight
+            rec = inflight
+            if rec is None:
+                return
+            inflight = None
+            items_i, prepared_i, job_i, t_start_i = rec
+            results_i, gpu_ms = self.inference.finish_batch_prepared(
+                items_i, prepared_i, job_i
+            )
+            elapsed = time.perf_counter() - t_start_i
+            if gpu_ms is not None and gpu_ms > 0:
+                per = round(gpu_ms / 1000.0 / max(len(items_i), 1), 4)
+            else:
+                per = round(elapsed / max(len(items_i), 1), 4)
+            self._process_results(items_i, results_i, per)
+
         if use_prefetch:
             self._prepared_q = queue.Queue(maxsize=2)
             self._prep_thread = threading.Thread(
@@ -3524,12 +3631,39 @@ class _DetectPhase:
                             valid.append((path, rgb, digest))
                     rgb = None
                     if valid:
-                        self._process_batch(valid, prepared=prepared)
+                        if async_ok:
+                            # Start this batch's GPU work before finishing the
+                            # previous batch's CPU postprocess, so NMS/mask
+                            # postprocess overlaps the next GPU forward and
+                            # steady-state GPU utilization stays full.
+                            t_start = time.perf_counter()
+                            job, immediate = self.inference.start_batch_prepared(
+                                valid, prepared
+                            )
+                            if job is not None:
+                                if inflight is not None:
+                                    _finish_inflight()
+                                inflight = (valid, prepared, job, t_start)
+                            else:
+                                if inflight is not None:
+                                    _finish_inflight()
+                                if immediate is not None:
+                                    per = round(
+                                        (time.perf_counter() - t_start)
+                                        / max(len(valid), 1), 4
+                                    )
+                                    self._process_results(valid, immediate, per)
+                                else:
+                                    self._process_batch(valid, prepared=prepared)
+                        else:
+                            self._process_batch(valid, prepared=prepared)
                     # Drop decoded RGB/preprocessed tensors promptly instead of
                     # keeping them alive while blocked on the next batch.
                     valid = None
                     batch_items = None
                     prepared = None
+                if inflight is not None:
+                    _finish_inflight()
             else:
                 while True:
                     if self.cancel_event is not None and self.cancel_event.is_set():
@@ -3566,6 +3700,13 @@ class _DetectPhase:
                     pending_batch.clear()
         except BaseException as exc:
             pending_exc = exc
+            if inflight is not None:
+                inflight = None
+                try:
+                    if hasattr(self.inference.engine, "synchronize_streams"):
+                        self.inference.engine.synchronize_streams()
+                except Exception:  # noqa: BLE001 - preserve original error
+                    pass
             raise
         finally:
             # also runs on Ctrl+C: stop background threads, finish outstanding
@@ -3988,11 +4129,33 @@ class _ImageCentricPipeline:
                     self.claim_batch = max(
                         1, min(self._claim_cap, mem_cap)
                     )
+                # SAM3 CPU preprocessing of the next batch overlaps the
+                # current batch's GPU inference just like decode/hash does;
+                # without this, detect-only dynamic workers prep serially
+                # before every GPU batch (measured ~5-10% lower throughput).
+                prepared_detect = None
+                dc = self.detect_phase
+                if dc is not None and dc.inference.can_prefetch():
+                    detect_keys = [
+                        key for key in rgb_by_key
+                        if "detect" in jobs.get(key, [])
+                    ]
+                    if detect_keys:
+                        try:
+                            candidate = self.engines["detect"].prepare_images(
+                                [rgb_by_key[key] for key in detect_keys]
+                            )
+                            if int(
+                                candidate["pixel_values"].shape[0]
+                            ) == len(detect_keys):
+                                prepared_detect = candidate
+                        except Exception:  # noqa: BLE001 - inline fallback
+                            prepared_detect = None
                 if not self._queue_put(
                     out_q,
                     (
                         jobs, rgb_by_key, digest_by_key, errors,
-                        depth_payloads, depth_errors,
+                        depth_payloads, depth_errors, prepared_detect,
                     ),
                     stop,
                 ):
@@ -4011,6 +4174,7 @@ class _ImageCentricPipeline:
         depth_errors: dict[str, str],
         store: RunStore,
         owner: str,
+        prepared_detect: Any = None,
     ) -> None:
         for key, error in errors.items():
             for task in jobs.get(key, []):
@@ -4037,11 +4201,23 @@ class _ImageCentricPipeline:
         ]
 
         # Start SAM3 CPU preprocessing in the background so it overlaps the
-        # depth GPU batch; fall back to inline inference if it fails.
+        # depth GPU batch; fall back to inline inference if it fails. When the
+        # producer already prepared the detect batch while the previous GPU
+        # batch ran, reuse it directly (no duplicate preprocessing).
+        prepared_all = prepared_detect
+        if prepared_all is not None:
+            try:
+                if int(
+                    prepared_all["pixel_values"].shape[0]
+                ) != len(detect_keys):
+                    prepared_all = None
+            except Exception:  # noqa: BLE001 - unexpected layout
+                prepared_all = None
         prep_future: Future | None = None
         if (
             detect_keys and self.detect_phase is not None
             and self.detect_phase.inference.can_prefetch()
+            and prepared_all is None
         ):
             prep_future = self.prep_pool.submit(
                 self._prepare_detect,
@@ -4122,7 +4298,6 @@ class _ImageCentricPipeline:
                     dp._enforce_write_backpressure()
                     idx += len(chunk)
 
-        prepared_all = None
         if prep_future is not None:
             try:
                 prepared_all = prep_future.result()
@@ -4246,11 +4421,12 @@ class _ImageCentricPipeline:
                     raise item[1]
                 (
                     jobs, rgb_by_key, digest_by_key, errors,
-                    depth_payloads, depth_errors,
+                    depth_payloads, depth_errors, prepared_detect,
                 ) = item
                 self._process_decoded_batch(
                     jobs, rgb_by_key, digest_by_key, errors,
                     depth_payloads, depth_errors, store, owner,
+                    prepared_detect=prepared_detect,
                 )
             self._poll_completions(store, owner)
             self._finalize(store, owner)
@@ -4321,6 +4497,20 @@ def _can_load_both_engines(cfg: RunConfig, tasks: list[str]) -> bool:
         return False
 
 
+def _detect_extra_params(cfg: RunConfig) -> dict[str, Any]:
+    """Per-run detect engine params shared by every load site."""
+    params: dict[str, Any] = {
+        "prompt_batch": cfg.detect.prompt_batch,
+        "fast_preprocess": cfg.detect.fast_preprocess,
+        "compile": cfg.detect.compile,
+        "compile_mode": cfg.detect.compile_mode,
+        "validate_prompts": list(cfg.detect.class_prompts.values()),
+    }
+    if cfg.detect.input_size is not None:
+        params["input_size"] = int(cfg.detect.input_size)
+    return params
+
+
 def _load_task_engine(
     cfg: RunConfig,
     registry: ModelRegistry,
@@ -4347,13 +4537,7 @@ def _load_task_engine(
         return _load_engine(
             cfg, registry, cfg.detect.model, cfg.detect.device,
             cfg.detect.half, cfg.download.source,
-            extra_params={
-                "prompt_batch": cfg.detect.prompt_batch,
-                "fast_preprocess": cfg.detect.fast_preprocess,
-                "compile": cfg.detect.compile,
-                "compile_mode": cfg.detect.compile_mode,
-                "validate_prompts": list(cfg.detect.class_prompts.values()),
-            },
+            extra_params=_detect_extra_params(cfg),
             announce=announce,
             pending_images=pending_images,
         )
@@ -5343,13 +5527,7 @@ def run_pipeline(
                 preload_state["engine"] = _load_engine(
                     cfg, registry, cfg.detect.model, cfg.detect.device,
                     cfg.detect.half, cfg.download.source,
-                    extra_params={
-                        "prompt_batch": cfg.detect.prompt_batch,
-                        "fast_preprocess": cfg.detect.fast_preprocess,
-                        "compile": cfg.detect.compile,
-                        "compile_mode": cfg.detect.compile_mode,
-                        "validate_prompts": list(cfg.detect.class_prompts.values()),
-                    },
+                    extra_params=_detect_extra_params(cfg),
                     announce=False,
                     pending_images=len(pending_by_task.get("detect", [])),
                 )
@@ -5375,13 +5553,7 @@ def run_pipeline(
                 detect_engine = _load_engine(
                     cfg, registry, cfg.detect.model, cfg.detect.device,
                     cfg.detect.half, cfg.download.source,
-                    extra_params={
-                        "prompt_batch": cfg.detect.prompt_batch,
-                        "fast_preprocess": cfg.detect.fast_preprocess,
-                        "compile": cfg.detect.compile,
-                        "compile_mode": cfg.detect.compile_mode,
-                        "validate_prompts": list(cfg.detect.class_prompts.values()),
-                    },
+                    extra_params=_detect_extra_params(cfg),
                     pending_images=len(pending_by_task["detect"]),
                 )
             except BaseException:
@@ -5563,13 +5735,7 @@ def run_pipeline(
                 engine = _load_engine(
                     cfg, registry, cfg.detect.model, cfg.detect.device,
                     cfg.detect.half, cfg.download.source,
-                    extra_params={
-                        "prompt_batch": cfg.detect.prompt_batch,
-                        "fast_preprocess": cfg.detect.fast_preprocess,
-                        "compile": cfg.detect.compile,
-                        "compile_mode": cfg.detect.compile_mode,
-                        "validate_prompts": list(cfg.detect.class_prompts.values()),
-                    },
+                    extra_params=_detect_extra_params(cfg),
                     pending_images=len(pending),
                 )
             else:

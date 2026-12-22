@@ -614,6 +614,7 @@ class Sam3Engine(BaseEngine):
             dtype=dtype,
             local_files_only=self.resolved_dir is not None,
         ).to(self.device).eval()
+        self._configure_input_size(self.params.get("input_size"))
         self._fast_vision_repeat = self._install_fast_mask_decoder()
         raw_vision_fn = self._model.get_vision_features
         self._vision_features = raw_vision_fn
@@ -631,6 +632,67 @@ class Sam3Engine(BaseEngine):
                 self._model = _ShapeBucketCompiledModel(
                     self._model, compiler, mode=mode
                 )
+
+    def _configure_input_size(self, size: Any) -> None:
+        """Apply an optional square input resolution (precision-lowering opt-in).
+
+        Default ``None`` leaves the model/processor at their native 1008x1008.
+        Lower resolutions reduce ViT tokens (faster vision encoding) but change
+        detection scores/boxes; callers must validate IoU before enabling.
+        """
+        if size is None:
+            return
+        try:
+            size = int(size)
+        except (TypeError, ValueError) as exc:
+            raise EngineError(f"{self.name}: invalid input_size {size!r}") from exc
+        ip = getattr(self._processor, "image_processor", self._processor)
+        cur = getattr(ip, "size", None)
+        if isinstance(cur, dict):
+            native = int(cur.get("height") or 0), int(cur.get("width") or 0)
+        else:
+            native = (
+                int(getattr(cur, "height", 0) or 0),
+                int(getattr(cur, "width", 0) or 0),
+            )
+        if native == (size, size):
+            return
+        backbone = getattr(
+            getattr(self._model, "vision_encoder", None), "backbone", None
+        )
+        cfg = getattr(backbone, "config", None)
+        patch_size = getattr(cfg, "patch_size", None)
+        if isinstance(patch_size, (list, tuple)):
+            patch_size = patch_size[0]
+        patch = int(patch_size or 14)
+        if size <= 0 or size % patch != 0:
+            raise EngineError(
+                f"{self.name}: input_size must be a positive multiple of the "
+                f"patch size {patch} (got {size})"
+            )
+        ip.size = {"height": size, "width": size}
+        self._fast_pre_cfg = None
+        # Global-attention layers precompute absolute position ids for the
+        # native grid at construction; recompute for the configured grid using
+        # the same coordinate scaling as the model's own precompute.
+        if cfg is not None and backbone is not None:
+            grid = size // patch
+            window = int(getattr(cfg, "window_size", 0) or 0)
+            hpos, wpos = self._torch.meshgrid(
+                self._torch.arange(grid, dtype=self._torch.long),
+                self._torch.arange(grid, dtype=self._torch.long),
+                indexing="ij",
+            )
+            position_ids = self._torch.stack(
+                [wpos.flatten(), hpos.flatten()], dim=-1
+            )
+            if window > 0 and grid > 0:
+                position_ids = position_ids * (window / grid)
+            for layer in getattr(backbone, "layers", ()):
+                if getattr(layer, "window_size", 0) == 0:
+                    buf = getattr(layer, "position_ids", None)
+                    dev = buf.device if buf is not None else self.device
+                    layer.position_ids = position_ids.to(device=dev)
 
     def _install_fast_mask_decoder(self) -> bool:
         """Replace ``Sam3MaskDecoder._embed_pixels`` with a broadcast version.
@@ -1133,6 +1195,7 @@ class Sam3Engine(BaseEngine):
         pv = torch.empty(
             (len(images_rgb), 3, height, width),
             dtype=torch.bfloat16 if out_bf16 else torch.float32,
+            pin_memory=bool(out_bf16),
         )
         mean3 = mean_s.view(3, 1, 1)
         std3 = std_s.view(3, 1, 1)
@@ -1176,8 +1239,11 @@ class Sam3Engine(BaseEngine):
             try:
                 pv = prepared["pixel_values"]
                 if pv.dtype != self._torch.bfloat16:
-                    prepared["pixel_values"] = pv.to(self._torch.bfloat16)
-            except Exception:  # noqa: BLE001 - keep float32 if layout differs
+                    pv = pv.to(self._torch.bfloat16)
+                if hasattr(pv, "is_pinned") and not pv.is_pinned():
+                    pv = pv.pin_memory()
+                prepared["pixel_values"] = pv
+            except Exception:  # noqa: BLE001 - keep float32/pageable fallback
                 pass
         return prepared
 
@@ -1246,7 +1312,13 @@ class Sam3Engine(BaseEngine):
                 nms_iou=nms_iou,
             )
         torch = self._torch
-        pixel_values = prepared["pixel_values"].to(self.device)
+        pv_cpu = prepared["pixel_values"]
+        pixel_values = pv_cpu.to(
+            self.device,
+            non_blocking=bool(
+                getattr(pv_cpu, "is_pinned", lambda: False)()
+            ),
+        )
         n_img = int(pixel_values.shape[0])
         if n_img == 0:
             return []
@@ -1318,6 +1390,179 @@ class Sam3Engine(BaseEngine):
                         sl = dets_flat[pos * m_prompt:(pos + 1) * m_prompt]
                         self._extend_labeled(out[idx], chunk, sl)
         return out
+
+    def start_many_prepared(
+        self,
+        prepared: Any,
+        prompts: list[str],
+        conf_thres: float = 0.5,
+        max_objects_per_prompt: int = 50,
+        nms_iou: float = 0.7,
+        **params,
+    ) -> dict[str, Any] | None:
+        """Launch one batch's GPU work without waiting for postprocess.
+
+        Supports the common single-prompt-chunk/single-decoder-group layout
+        (e.g. 5 prompts x 8 images <= decode_batch 64): vision encoder and
+        decoder are queued on ``compute_stream`` and an event is returned so
+        the caller can launch the next batch's GPU work before running this
+        batch's CPU NMS/mask postprocess on ``post_stream`` (keeps the GPU
+        continuously fed, hiding postprocess idle gaps). Returns ``None`` when
+        the layout is not eligible; callers fall back to
+        :meth:`infer_many_prepared`.
+        """
+        if self._model is None or self._processor is None:
+            raise EngineError(f"{self.name}: call load() before infer_many()")
+        torch = self._torch
+        if self.device != "cuda" or torch is None:
+            return None
+        n_img = int(prepared["pixel_values"].shape[0])
+        if n_img == 0 or not prompts:
+            return None
+        orig_sizes = prepared.get("original_sizes")
+        if orig_sizes is None:
+            raise EngineError("prepared batch is missing original_sizes")
+        if hasattr(orig_sizes, "tolist"):
+            orig_sizes = orig_sizes.tolist()
+        targets = [(int(row[0]), int(row[1])) for row in orig_sizes]
+        if len(targets) != n_img:
+            return None
+        chunk_size = max(1, self._prompt_batch)
+        if len(prompts) > chunk_size:
+            return None
+        decode_batch = max(
+            1,
+            int(self.params.get("decode_batch", MAX_DECODE_BATCH) or MAX_DECODE_BATCH),
+        )
+        m_prompt = len(prompts)
+        max_images = max(1, decode_batch // m_prompt)
+        if n_img > max_images:
+            return None
+        # Text embeddings are cached from prewarm_prompts; resolve before
+        # touching CUDA streams so a mask-less fallback leaves no queued work.
+        text_embeds, text_mask = self._text_batch(prompts)
+        if text_mask is None:
+            return None
+
+        device = self.device
+        compute_stream, post_stream = self._get_overlap_streams(device)
+        default_stream = torch.cuda.current_stream(device)
+        start_event = torch.cuda.Event()
+        start_event.record(default_stream)
+        compute_stream.wait_event(start_event)
+        try:
+            with torch.inference_mode(), torch.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=True
+            ):
+                with torch.cuda.stream(compute_stream):
+                    begin_event = torch.cuda.Event(enable_timing=True)
+                    begin_event.record(compute_stream)
+                    pv_cpu = prepared["pixel_values"]
+                    pixel_values = pv_cpu.to(
+                        device,
+                        non_blocking=bool(
+                            getattr(pv_cpu, "is_pinned", lambda: False)()
+                        ),
+                    )
+                    vision_fn = self._vision_features or self._model.get_vision_features
+                    vision = self._freeze_vision(
+                        vision_fn(pixel_values=pixel_values)
+                    )
+                    del pixel_values
+                    combined_vision = self._group_vision(
+                        vision, 0, n_img, m_prompt
+                    )
+                    pooled = text_embeds.pooler_output.repeat(
+                        (n_img,) + (1,) * (text_embeds.pooler_output.dim() - 1)
+                    )
+                    mask_rep = text_mask.repeat(
+                        (n_img,) + (1,) * (text_mask.dim() - 1)
+                    )
+                    outputs = self._call_model(
+                        combined_vision,
+                        types.SimpleNamespace(pooler_output=pooled),
+                        mask_rep, m_prompt,
+                    )
+                    end_event = torch.cuda.Event(enable_timing=True)
+                    end_event.record(compute_stream)
+            self._record_output_stream(outputs, post_stream)
+        except Exception:
+            # Do not leave partially queued work racing a synchronous retry.
+            try:
+                compute_stream.synchronize()
+            except Exception:  # noqa: BLE001 - preserve original error
+                pass
+            raise
+        return {
+            "outputs": outputs,
+            "event": end_event,
+            "begin_event": begin_event,
+            "targets": [targets[i] for i in range(n_img) for _ in range(m_prompt)],
+            "prompts": list(prompts),
+            "n_img": n_img,
+            "m_prompt": m_prompt,
+            "conf_thres": conf_thres,
+            "max_objects": max_objects_per_prompt,
+            "nms_iou": nms_iou,
+        }
+
+    def finish_many_prepared(
+        self, job: dict[str, Any]
+    ) -> tuple[list[list[Detection]], float | None]:
+        """Postprocess a job returned by :meth:`start_many_prepared`.
+
+        Runs on ``post_stream`` so it can overlap the next batch's vision/
+        decoder work on ``compute_stream``. Returns ``(detections_per_image,
+        gpu_batch_ms)`` where ``gpu_batch_ms`` is the vision+decoder kernel
+        span measured with CUDA events (useful for per-image timing stats).
+        """
+        torch = self._torch
+        if torch is None:
+            raise EngineError(f"{self.name}: engine is not loaded")
+        device = self.device
+        compute_stream, post_stream = self._get_overlap_streams(device)
+        outputs = job["outputs"]
+        event = job["event"]
+        with torch.inference_mode(), torch.autocast(
+            "cuda", dtype=torch.bfloat16, enabled=True
+        ):
+            with torch.cuda.stream(post_stream):
+                post_stream.wait_event(event)
+                dets_flat = self._postprocess(
+                    outputs,
+                    job["targets"],
+                    job["conf_thres"],
+                    job["max_objects"],
+                    job["nms_iou"],
+                )
+            post_stream.synchronize()
+        gpu_ms = None
+        try:
+            gpu_ms = float(
+                job["begin_event"].elapsed_time(event)
+            )
+        except Exception:  # noqa: BLE001 - events may be unavailable
+            gpu_ms = None
+        n_img = int(job["n_img"])
+        m_prompt = int(job["m_prompt"])
+        prompts = job["prompts"]
+        out: list[list[Detection]] = [[] for _ in range(n_img)]
+        for idx in range(n_img):
+            sl = dets_flat[idx * m_prompt:(idx + 1) * m_prompt]
+            self._extend_labeled(out[idx], prompts, sl)
+        return out, gpu_ms
+
+    def synchronize_streams(self) -> None:
+        """Wait for internal overlap streams (best-effort cleanup helper)."""
+        torch = self._torch
+        if torch is None:
+            return
+        for pair in list(self._streams.values()):
+            for stream in pair:
+                try:
+                    stream.synchronize()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _group_vision(
         self, vision: Any, start: int, end: int, prompt_repeat: int
@@ -1408,7 +1653,13 @@ class Sam3Engine(BaseEngine):
             "cuda", dtype=torch.bfloat16, enabled=True
         ):
             with torch.cuda.stream(compute_stream):
-                pixel_values = prepared["pixel_values"].to(device)
+                pv_cpu = prepared["pixel_values"]
+                pixel_values = pv_cpu.to(
+                    device,
+                    non_blocking=bool(
+                        getattr(pv_cpu, "is_pinned", lambda: False)()
+                    ),
+                )
                 vision_fn = self._vision_features or self._model.get_vision_features
                 vision = self._freeze_vision(vision_fn(pixel_values=pixel_values))
                 del pixel_values

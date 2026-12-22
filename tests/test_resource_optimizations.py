@@ -1588,6 +1588,8 @@ def test_cli_multi_gpu_forwards_parallel_tasks_and_cpu_budget(tmp_path, monkeypa
         return real_open(path, *a, **k)
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
     monkeypatch.setattr("builtins.open", fake_open)
     monkeypatch.setattr(
@@ -1613,6 +1615,14 @@ def test_cli_multi_gpu_forwards_parallel_tasks_and_cpu_budget(tmp_path, monkeypa
     assert all(env.get("ASSISTLABEL_CPU_SHARDS") == "2" for env in envs)
     assert envs[0].get("CUDA_VISIBLE_DEVICES") == "0"
     assert envs[1].get("CUDA_VISIBLE_DEVICES") == "1"
+    expected_threads = str(cli._worker_cpu_threads(2))
+    assert expected_threads == str(max(1, cli.available_cpu_count() // 2))
+    assert all(
+        env.get("OMP_NUM_THREADS") == expected_threads
+        and env.get("MKL_NUM_THREADS") == expected_threads
+        and env.get("OPENBLAS_NUM_THREADS") == expected_threads
+        for env in envs
+    )
 
 
 def test_cpu_shards_divides_auto_worker_budget(tmp_path, monkeypatch):

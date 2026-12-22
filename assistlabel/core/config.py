@@ -197,8 +197,9 @@ class DetectCfg(BaseModel):
     stream_overlap: bool | None = Field(
         default=None,
         description="Overlap decoder groups with postprocess/mask D2H on a second "
-        "CUDA stream. None = auto (enabled when free VRAM is ample), False "
-        "disables, True forces. ASSISTLABEL_STREAM_OVERLAP env overrides auto.",
+        "CUDA stream. None = auto (enabled when free VRAM is ample AND the "
+        "batch has multiple decoder groups), False disables, True forces. "
+        "ASSISTLABEL_STREAM_OVERLAP env overrides auto.",
     )
     seg_format: str = Field(
         default="polygon", description="COCO segmentation format: polygon | rle"
@@ -218,6 +219,15 @@ class DetectCfg(BaseModel):
         description="Use a cv2-based SAM3 image preprocessing path (~7x faster "
         "on 4K images) instead of the transformers processor. Check detection "
         "IoU on your data before enabling.",
+    )
+    input_size: int | None = Field(
+        default=None,
+        ge=224,
+        le=4096,
+        description="Optional SAM3 square input resolution (multiple of the "
+        "model patch size, e.g. 896/784). None keeps the native 1008 "
+        "(precision-preserving default); lower values trade accuracy for "
+        "faster vision encoding.",
     )
     compile: bool | Literal["auto"] | None = Field(
         default=None,

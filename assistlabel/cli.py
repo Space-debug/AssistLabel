@@ -97,6 +97,7 @@ detect:
   # polygon_simplify: 0.002    # recommended 0.002 for large datasets (default 0 = exact)
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false     # optional cv2 SAM3 preprocessing (~7x faster on 4K; verify IoU first)
+  # input_size: 1008           # optional SAM3 square resolution (e.g. 896/784 faster but changes detections; default native 1008)
   # compile: false              # torch.compile vision+model: false/true/auto (auto: >=1000 pending; None = env)
   # compile_mode: default      # torch.compile mode (ASSISTLABEL_COMPILE_MODE env; e.g. reduce-overhead)
   prefetch: 2                  # decoded images kept ready ahead of the GPU
@@ -249,6 +250,11 @@ def _select_gpu_devices(
     if len(explicit) >= count:
         return explicit[:count]
     return [str(i) for i in range(count)]
+
+def _worker_cpu_threads(worker_count: int) -> int:
+    """Per-worker torch/OpenMP thread budget (at least 1)."""
+    return max(1, available_cpu_count() // max(1, int(worker_count)))
+
 
 def _prefetch_weights(cfg: "RunConfig", task_list: list[str]) -> None:
     """Resolve/download model weights once in the parent before dynamic GPU workers.
@@ -404,10 +410,17 @@ def _run_multi_gpu(
                     rec["requeued"] = 0
 
     try:
+        cpu_threads = _worker_cpu_threads(worker_count)
         for i, dev in enumerate(devices):
             env = os.environ.copy()
             env["CUDA_VISIBLE_DEVICES"] = dev
             env.setdefault("ASSISTLABEL_CPU_SHARDS", str(worker_count))
+            # Keep per-worker torch/OpenMP pools from oversubscribing the
+            # host (8 workers x 64 default threads -> 512 threads competing
+            # with GPU kernel-launch/preprocess threads). Explicit user env
+            # values still win.
+            for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+                env.setdefault(var, str(cpu_threads))
             env["ASSISTLABEL_COORDINATOR_PID"] = str(os.getpid())
             log_path = logs_dir / f"worker_{i}.log"
             log_fh = open(log_path, "w", encoding="utf-8")

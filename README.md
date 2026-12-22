@@ -153,11 +153,12 @@ detect:
   # prompt_batch: 8              # 每次 forward 解码的提示词数（默认按显存自动：≥40GB 最多 22，≥24GB 最多 16，否则 8）
   # image_batch: 8               # 每批视觉编码的图像数（默认按显存自动：≥40GB→8, ≥20GB→4, ≥12GB→2）
   # decode_batch: 16             # 解码器合批；省略时按空闲显存自动（≥45GB→64，≥25GB→32，否则 16）
-  # stream_overlap: true         # 省略=auto（空闲显存≥20GB 自动开启）；双 CUDA stream 重叠 decoder 与后处理/mask D2H
+  # stream_overlap: true         # 省略=auto（空闲显存≥20GB 且存在多个 decoder group 时自动开启）；双 CUDA stream 重叠 decoder 与后处理/mask D2H
   seg_format: polygon            # polygon(默认, ultralytics 兼容) | rle(压缩, 体积小)
   # polygon_simplify: 0.002      # 大标注量/大目标场景推荐 0.002，可显著减小 JSON/fragment 体积（默认 0 保持精确）
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false       # 可选 cv2 快速预处理（4K 约 7x 提速；启用前先核对检测 IoU）
+  # input_size: 1008             # 可选 SAM3 方形输入分辨率（须为 patch=14 的倍数；896/784 更快但会改变检测结果，默认保持原生 1008 全精度）
   # compile: false               # false/true/auto（auto: 待处理 ≥1000 图时启用；None=环境变量；缓存持久化）
   # compile_mode: default      # torch.compile 模式（ASSISTLABEL_COMPILE_MODE；如 reduce-overhead）
   prefetch: 2                    # 解码预取队列深度
@@ -646,14 +647,56 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > 关闭，建议在目标数据上核对后再开启。
 > detect decoder 分组计算与 postprocess/mask D2H 的双 CUDA stream 重叠
 > （实测多提示词场景约快 2~4%，会额外保留一组 decoder 输出显存约 1~2GB；
-> 小提示词数场景收益接近 0）。`detect.stream_overlap` 省略时为空闲显存 ≥20GB
-> 自动开启，`true/false` 显式强制；也可用环境变量 `ASSISTLABEL_STREAM_OVERLAP=1/0`
+> 小提示词数场景收益接近 0）。`detect.stream_overlap` 省略时在空闲显存 ≥20GB 且
+> 当前 batch 存在多个 decoder group 时自动开启（单 group 自动关闭），`true/false` 显式强制；也可用环境变量 `ASSISTLABEL_STREAM_OVERLAP=1/0`
 > 覆盖自动策略（显式配置优先于环境变量）。CUDA stream 对象按设备缓存在引擎内，
 > 卸载时释放。
 > mask D2H 改用引擎内复用 pinned host buffer（8×4K 掩码实测 36ms→~3ms，pageable
 > `.cpu()` 约 2GB/s、pinned 约 20GB/s）；DA3 深度推理在无外参场景跳过上游
 > OutputProcessor 对未使用 sky/conf 的转换并用 pinned 传输 depth（B=32 实测省约
 > 15ms/批），pinned 缓冲均在引擎卸载时释放。
+> **精度优先默认链路与可选推理加速（A100 80GB、1080p 实图、5 类）**：默认配置
+> （`half: false`、`fast_preprocess: false`、无 `input_size` 即 1008×1008、`compile` 未开启）
+> 保持全精度链路不变，512 图实测 SAM3 detect 阶段 **41.9s（81.8ms/img，12.2 img/s）**，
+> 其中视觉编码器约 49ms（62%）、DETR+mask decoder 约 29ms（36%）、后处理约 1ms；
+> 稳态 GPU 活跃期采样利用率 **100%**（GPU 计算受限）。单卡 detect 阶段使用批次级异步
+> 流水线：下一批视觉+decoder 先在 compute stream 入队，上一批 NMS/掩码后处理在
+> post_stream 与下一批 GPU 计算重叠，且 SAM3 输入使用 pinned host 缓冲异步 H2D；
+> 512 图 1080P detect 阶段由 42.7s 降至 41.9s，稳态 GPU 利用率由 97.6% 升至 100%，
+> 输出标注与同步路径逐项完全一致。所有会改变数值/精度的选项
+> 均显式可选，且启用后会自动进入 `detect_params_hash`，切换时旧标注会被判为 stale：
+> - `detect.compile: true`（建议 `compile_mode: default`）：稳态 82→56ms/img（吞吐约
+>   +45%，峰值显存 18.6→10.4GB）；但缓存命中时每个新进程仍有约 14s 编译加载开销，
+>   首次冷编译约 70s，盈亏平衡约 580 图（缓存命中）/2700 图（冷缓存）；`compile: auto`
+>   默认 detect 阈值 1000 图，小数据集建议先试跑权衡。编译的浮点融合会产生极少数边界
+>   分数差异，严格要求逐位复现时保持关闭。
+> - `detect.input_size`（可选，须为 patch=14 的倍数，如 896/784）：896 实测 128 图
+>   detect 阶段 11.35→9.59s（约 -16%），与原生 1008 相比框匹配 IoU≥0.5 占 93.2%、
+>   匹配框平均 IoU 0.872、平均分数差 0.030；属于降精度加速项，默认不启用。
+> - `detect.half: true`（bf16 权重）：实测速度基本不变（约 81.7 vs 80–81ms/img），
+>   显存约省 2.5GB，分数有约 0.01~0.03 差异；仅在显存受限时使用。
+> - `detect.fast_preprocess: true`：仅提速 CPU 预处理（本机 1080p 约 4ms/img 已被预取
+>   线程隐藏，对当前吞吐无收益；4K/CPU 紧张场景才明显），cv2 重采样与 torchvision
+>   存在轻微像素差异。
+> - 多卡 `--gpus N`：动态队列 worker 在后台 claim/decode 线程中提前完成下一批 SAM3
+>   预处理（与上一批 GPU 推理重叠），并按 worker 数分摊 OMP/MKL/OpenBLAS 线程预算
+>   避免 8 进程线程超订。A100 8 卡 1024 图实测稳态任务窗口 10.2~10.4s（约 100 img/s，
+>   接近 8× 单卡线性），含 8 worker 并行加载启动的总耗时 23.3s（启动约 13s，大图集
+>   摊薄）；单卡 `--gpus 1` 128 图稳态窗口 10.32→9.89s（约 -4%）。
+> `stream_overlap` 自动策略仅在有多个 decoder group（如 5 类×8 图=40≤decode_batch 64
+> 为单 group）时开启，5 类场景自动关闭无性能损失。
+> **多分辨率基准（每类 512 图，A100 80GB，5 类，全精度默认链路）**：
+> 1080P(1920×1080) detect 41.88s / 81.8ms/img / 12.23 img/s；720P(1280×720) 41.83s /
+> 81.7ms/img / 12.24 img/s；640P(960×640) 41.85s / 81.7ms/img / 12.24 img/s
+> （640×480 VGA 同样 41.82s / 81.7ms/img / 12.24 img/s）；
+> 三种分辨率稳态 GPU 采样利用率均 100%，吞吐一致——SAM3 预处理会统一 resize 到
+> 1008×1008，源图分辨率只影响 CPU 解码/后处理（已被预取与异步流水线隐藏）。
+> 因源图缩放后像素内容不同，检出数为 1080P 1675 vs 720P/640P 1699（如需最高检出
+> 一致性请使用原始分辨率图像）。
+> **版本吞吐对比（512 图 1080P，5 类，默认全精度 eager，输出均为 1675 条标注）**：
+> v1.34.0 detect 45.58s（11.2 img/s，总墙钟 54.6s）、v2.5.0 45.65s（11.2 img/s，54.7s）、
+> v3.3.0 43.14s（11.9 img/s，52.2s）、当前版本 41.96s（**12.2 img/s，51.1s**）；
+> 当前较 1.x/2.x 最新版 detect 吞吐约 **+8.7%**，较 v3.3.0 +2.8%。
 
 > 本机真机基准补充（A100 80GB，`/data/datasets/grand_tour_dataset` 1920×1080 实图，
 > 只读源数据复制到临时目录，未改动原始数据）：
