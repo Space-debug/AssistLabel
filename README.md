@@ -131,8 +131,8 @@ depth:
   model: "da3-metric-L"          # 深度引擎（见 models list）
   device: cuda
   half: true                     # 仅 SAM3 的 bf16 权重；DA3 固定 fp32 权重，默认全 fp32 计算
-  # autocast: false              # 可选 DA3 backbone bf16 autocast（更快，但数值精度略降；默认关闭）
-  # tf32: false                  # 可选 DA3 fp32 层 TF32（更快，但数值精度略降；默认关闭）
+  # autocast: false              # 可选 DA3 backbone bf16 autocast（更快，但误差 cm 级；默认关闭）
+  # tf32: true                   # 默认 true：DA3 fp32 层 TF32（约 4× 提速，深度误差 mm 级）；false = 严格全 fp32
   # fusion: false                # 可选 ImageNet-Pseudo 式双模型融合：da3-mono-L 细节 + da3-metric-L 尺度
   # mono_model: da3-mono-L       # fusion: true 时使用的单目相对深度模型（注册表 key）
   # batch_size: 4                # GPU 批量；省略时按显存自动（≥70GB→32，≥40GB→16，≥20GB→8，≥8GB→4，否则 2）
@@ -495,8 +495,8 @@ assistlabel help models download  # 多级子命令
 |---|---|---|
 | `batch_size` | 4 | 显存允许尽量调大（8~32）；OOM 则减半。配置省略时按显存自动：≥70GB→32、≥40GB→16、≥20GB→8、≥8GB→4、否则 2 |
 | `half` | true | 仅 SAM3 的 bf16 权重；DA3 权重固定 fp32、不受该字段影响 |
-| `autocast` | false | DA3 backbone 是否用 bf16 autocast；默认 false 为全 fp32 最高精度，`true` 更快但数值精度略降 |
-| `tf32` | false | 是否对 DA3 fp32 层启用 TF32；默认 false，`true` 更快但数值精度略降 |
+| `autocast` | false | DA3 backbone 是否用 bf16 autocast；默认 false，`true` 更快但深度误差 MAE ~1.8cm |
+| `tf32` | **true** | 默认开启：DA3 fp32 层 TF32，约 4× 提速；深度误差 MAE ~1.6mm / P99 ~1.4cm / abs_rel 0.017%；`false` 严格全 fp32（慢 4×） |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
 | `prefetch_workers` | 2 | 并行解码/预处理线程；省略时按 CPU/内存自动（cap 16，≥64 核 32，`ASSISTLABEL_MAX_WORKERS` 覆盖，4K PNG 解码可达 ~200ms/张） |
 | `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；省略时高核自动：≤2.5MP（1080p 及以下）取 `min(8, cpu//2)` 避免与推理线程争用，>2.5MP（4K）按 `min(cap, max(2, cpu//2))`（≥64 核 cap 32）；多线程时 OpenCV 内部线程自动降为 1 |
@@ -508,17 +508,21 @@ assistlabel help models download  # 多级子命令
 16→24/32 worker 吞吐 1205→1372 img/s（+14%），PNG 写盘 16→32 worker 303→552 img/s
 （+82%），64 worker 反而回落；因此 ≥64 核默认上限设为 32。
 
-**深度精度说明（默认全 fp32 最高精度）**：DA3 权重始终 fp32；默认
-`depth.autocast: false` + `depth.tf32: false`，backbone 与 depth/pose head 全部按 fp32
-计算（`depth.half` 对 DA3 不生效）。如需用精度换速度，可显式开启
-`depth.autocast: true`（上游官方 CUDA 默认的 bf16 autocast）和/或 `depth.tf32: true`。
-A100 16 张 1080p 实测（batch=4，仅引擎）：全 fp32 ~48.3ms/img；bf16 autocast+TF32
-~17.2ms/img（相对全 fp32 深度平均相对差 ~0.235%、p99 ~0.20m）；bf16 autocast 不启用
-TF32 ~23.9ms/img（TF32 相对差 ~0.008%）。这些开关已纳入 `depth_params_hash`，
-切换后旧 depth 记录会被判为 stale。输出仍为项目约定的 16-bit PNG 毫米深度：
-`uint16 mm` 舍入量化误差 ≤0.5mm、最大 65.535m（超出截断）；计算分辨率为
-`process_res=504` 后双线性上采样回原图，这是输出格式/模型原生处理分辨率，不是
-隐藏的精度降级开关。
+**深度精度说明（默认 fp32 + TF32 均衡）**：DA3 权重始终 fp32；默认
+`depth.autocast: false` + `depth.tf32: true`（`depth.half` 对 DA3 不生效）。
+A100 128 张 1080p（1806 万像素，参考均值 8.29m，504 处理分辨率）相对严格全 fp32
+（`tf32: false`）实测：
+- 默认 fp32+TF32：**MAE 1.61mm、中位 0.42mm、P95 6.74mm、P99 14.29mm、abs_rel
+  0.017%、δ1 99.9994%**（RMSE 0.051m 受极少数远景离群像素影响）；整条 depth 流水线
+  2048 图 47.30→**11.86ms/img（4.0×，84.3 img/s）**；
+- `autocast: true`（bf16 backbone，含 TF32）：MAE **18.1mm、P95 78.7mm、P99
+  158.7mm、abs_rel 0.210%、δ1 99.9974%**；流水线 **7.73ms/img（129.4 img/s，
+  6.1×）**；仅开 bf16 autocast 不开 TF32 时引擎 22.94ms/img、误差与 bf16+TF32 基本同级；
+- 需要严格全 fp32 时设 `depth.tf32: false`（2048 图 47.30ms/img，21.1 img/s）。
+这些开关已纳入 `depth_params_hash`，切换后旧 depth 记录会被判为 stale。输出仍为
+项目约定的 16-bit PNG 毫米深度：`uint16 mm` 舍入量化误差 ≤0.5mm、最大 65.535m
+（超出截断）；计算分辨率为 `process_res=504` 后双线性上采样回原图，这是输出格式/
+模型原生处理分辨率，不是隐藏的精度降级开关。
 
 **depth 路径 CPU/IO 优化（3.6.1）**：推荐安装 `imagecodecs`（`pip install
 imagecodecs` 或 `pip install -e ".[png]"`，`png_backend: auto` 自动启用）：1080p
@@ -558,7 +562,7 @@ bf16+TF32 **7.73ms/img（129.4 img/s）**；bf16+TF32 较优化前 8.42ms/img（
 （append+fsync）移到后台线程不阻塞推理主循环；A100 80GB 实测 DA3 自动批
 B=8/16/32 为 8.6/7.8/7.4 ms/img（显存峰值约 3.4→4.0GB），大显存卡自动放宽；
 轮廓/RLE 转换前先裁剪到掩码紧致 bbox（2~4× 加速，输出逐字节一致）；
-可选 TF32（默认关闭以保证全 fp32 精度，`depth.tf32: true` 可开启）、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
+默认 TF32（`depth.tf32: true`，mm 级误差换约 4× 提速；严格全 fp32 用 `false`）、按处理分辨率精确分桶批处理（横竖图/不同长宽比交替出现时
 也按 bucket 暂存凑满 batch，缓冲上限 `2*batch_size`）、批量推理 OOM 自动降级
 （OOM 时清理 CUDA 缓存后降批）。cuDNN benchmark 默认关闭（实测首个 shape
 autotune 约需 4.5~5s 且瞬时占 ~37GB，24/40GB 卡会 OOM；稳态仅快约 7%），

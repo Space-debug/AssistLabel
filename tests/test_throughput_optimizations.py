@@ -316,21 +316,21 @@ def test_depth_default_is_full_fp32_and_hashed(tmp_path):
     }
     default = RunConfig.model_validate(base_dict)
     assert default.depth.autocast is False
-    assert default.depth.tf32 is False
+    assert default.depth.tf32 is True  # balanced default: fp32 + TF32
     params = R._depth_extra_params(default)
-    assert params["autocast"] is False and params["tf32"] is False
+    assert params["autocast"] is False and params["tf32"] is True
 
     base_hash = _depth_params_hash(default)
     ac = RunConfig.model_validate({
         **base_dict,
         "depth": {"model": "mock-depth", "autocast": True},
     })
-    tf = RunConfig.model_validate({
+    strict_fp32 = RunConfig.model_validate({
         **base_dict,
-        "depth": {"model": "mock-depth", "tf32": True},
+        "depth": {"model": "mock-depth", "tf32": False},
     })
     assert _depth_params_hash(ac) != base_hash
-    assert _depth_params_hash(tf) != base_hash
+    assert _depth_params_hash(strict_fp32) != base_hash
 
 
 def test_depth_fusion_config_hash_and_extras(tmp_path):

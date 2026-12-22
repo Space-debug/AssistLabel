@@ -79,13 +79,15 @@ class DepthCfg(BaseModel):
     autocast: bool = Field(
         default=False,
         description="Use bf16 autocast for DA3 backbone compute (upstream "
-        "default, faster but slightly lower numerical precision). Default "
-        "false runs full fp32 compute for lossless model precision.",
+        "default, faster but cm-level depth differences). Default false keeps "
+        "fp32 compute (with TF32 enabled by default).",
     )
     tf32: bool = Field(
-        default=False,
-        description="Allow TF32 matmul/cuDNN ops for fp32 DA3 layers (faster, "
-        "lower precision). Default false keeps full fp32 math.",
+        default=True,
+        description="Allow TF32 matmul/cuDNN ops for fp32 DA3 layers. Default "
+        "true is the balanced setting: ~4x faster with only mm-level depth "
+        "differences (MAE ~1.6mm, p99 ~1.4cm, abs_rel 0.017%). Set false for "
+        "strict full-fp32 math.",
     )
     fusion: bool = Field(
         default=False,
