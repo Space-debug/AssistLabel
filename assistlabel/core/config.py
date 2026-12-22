@@ -129,11 +129,12 @@ class DepthCfg(BaseModel):
         return int(v)
 
     compile: bool | Literal["auto"] | None = Field(
-        default=None,
-        description="torch.compile the DA3 inner network (None = ASSISTLABEL_COMPILE "
-        "env, default off; 'auto' enables when pending images >= "
-        "ASSISTLABEL_COMPILE_AUTO_MIN_DEPTH (default 5000); first shape compiles "
-        "~10-85s, cache persists under ~/.cache/assistlabel/torchinductor)",
+        default="auto",
+        description="torch.compile the DA3 inner network. Default 'auto' enables "
+        "when pending images >= threshold (default 5000, "
+        "ASSISTLABEL_COMPILE_AUTO_MIN_DEPTH); None = ASSISTLABEL_COMPILE env; "
+        "first shape compiles ~10-85s, cache persists under "
+        "~/.cache/assistlabel/torchinductor)",
     )
     compile_mode: str | None = Field(
         default=None,
@@ -230,12 +231,14 @@ class DetectCfg(BaseModel):
         "faster vision encoding.",
     )
     compile: bool | Literal["auto"] | None = Field(
-        default=None,
-        description="torch.compile the SAM3 vision encoder and model "
-        "(None = ASSISTLABEL_COMPILE env, default off; 'auto' enables when "
-        "pending images >= ASSISTLABEL_COMPILE_AUTO_MIN_DETECT (default 1000); "
+        default="auto",
+        description="torch.compile the SAM3 vision encoder and model. Default "
+        "'auto' chooses the fastest wall-time path from the persisted compile "
+        "cache state and pending count (warm cache >=650 images, cold >=2800); "
         "first shape compiles ~10-85s, cache persists under "
-        "~/.cache/assistlabel/torchinductor)",
+        "~/.cache/assistlabel/torchinductor. Same precision settings as eager "
+        "(fp32 weights, bf16 autocast, native 1008 input); set false for strict "
+        "bitwise reproducibility.",
     )
     compile_mode: str | None = Field(
         default=None,

@@ -48,7 +48,10 @@ from rich.progress import (
 )
 
 from .core.config import RunConfig
-from .core.engine import BaseEngine, Detection, EngineError, crop_detection_masks
+from .core.engine import (
+    BaseEngine, Detection, EngineError, compile_cache_ready,
+    crop_detection_masks,
+)
 from .core.geometry import mask_to_coco_segmentation_with_bbox
 from .core.pipeline import STATUS_DONE, STATUS_FAILED, Manifest, RunReport, run_image_tasks
 from .core.resources import available_cpu_count, max_auto_workers
@@ -470,10 +473,14 @@ def _engine_kind(provider: str) -> str:
 
 
 _COMPILE_AUTO_MIN_DEFAULT = {"depth": 5000, "detect": 1000}
+# SAM3 detect auto break-even on A100 80GB: compiled steady-state is ~56 vs
+# ~82 ms/img, while first-batch compile/load takes ~14s with a warm persisted
+# graph cache and ~70s cold. Choose compile only when it makes total time faster.
+_COMPILE_AUTO_WARM_MIN = {"detect": 650}
+_COMPILE_AUTO_COLD_MIN = {"detect": 2800}
 
 
-def compile_auto_min_images(kind: str) -> int:
-    """Image-count threshold used to resolve ``compile: auto``."""
+def _compile_auto_env_min(kind: str) -> int | None:
     raw = os.environ.get(
         f"ASSISTLABEL_COMPILE_AUTO_MIN_{kind.upper()}", ""
     ).strip()
@@ -482,22 +489,52 @@ def compile_auto_min_images(kind: str) -> int:
             return max(1, int(raw))
         except ValueError:
             pass
+    return None
+
+
+def compile_auto_min_images(kind: str) -> int:
+    """Image-count threshold used to resolve ``compile: auto``."""
+    env_value = _compile_auto_env_min(kind)
+    if env_value is not None:
+        return env_value
     return _COMPILE_AUTO_MIN_DEFAULT.get(kind, 1000)
 
 
 def resolve_compile_param(
-    value: Any, kind: str, pending_images: int | None = None
+    value: Any,
+    kind: str,
+    pending_images: int | None = None,
+    *,
+    cache_ready: bool | None = None,
 ) -> Any:
     """Resolve config ``compile: auto`` using the pending image count.
 
     Explicit bool/None values pass through unchanged (None still means
-    ``ASSISTLABEL_COMPILE`` env default). Auto uses the ~30% throughput gain
-    from real A100 measurements and conservative break-even thresholds.
+    ``ASSISTLABEL_COMPILE`` env default). ``ASSISTLABEL_COMPILE=1/0`` forces
+    global on/off. For SAM3 detect, auto uses the measured warm/cold cache
+    break-even thresholds so the default path is the fastest wall-clock path;
+    explicit env thresholds still override adaptive selection.
     """
     if isinstance(value, str) and value.strip().lower() == "auto":
+        env_flag = os.environ.get("ASSISTLABEL_COMPILE", "").strip().lower()
+        if env_flag:
+            if env_flag in ("0", "false", "no", "off"):
+                return False
+            return True
+        env_value = _compile_auto_env_min(kind)
+        if env_value is not None:
+            threshold = env_value
+        elif cache_ready is not None and kind in _COMPILE_AUTO_WARM_MIN:
+            threshold = (
+                _COMPILE_AUTO_WARM_MIN[kind]
+                if cache_ready
+                else _COMPILE_AUTO_COLD_MIN[kind]
+            )
+        else:
+            threshold = compile_auto_min_images(kind)
         return bool(
             pending_images is not None
-            and int(pending_images) >= compile_auto_min_images(kind)
+            and int(pending_images) >= threshold
         )
     return value
 
@@ -518,8 +555,10 @@ def _load_engine(cfg: RunConfig, registry: ModelRegistry, model_key: str, device
     if extra_params:
         extra = dict(extra_params)
         if "compile" in extra:
+            kind = _engine_kind(spec.provider)
             extra["compile"] = resolve_compile_param(
-                extra.get("compile"), _engine_kind(spec.provider), pending_images
+                extra.get("compile"), kind, pending_images,
+                cache_ready=compile_cache_ready(kind),
             )
         params.update({k: v for k, v in extra.items() if v is not None})
     engine = build_engine(spec.provider, spec.hf_id, params)

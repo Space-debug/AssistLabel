@@ -23,7 +23,7 @@ import numpy as np
 
 from ..core.engine import (
     BaseEngine, Detection, EngineError, compile_mode_setting, compile_setting,
-    configure_compile_cache, weight_dtype,
+    configure_compile_cache, mark_compile_ready, weight_dtype,
 )
 from ..core.geometry import nms_boxes
 
@@ -550,6 +550,8 @@ class Sam3Engine(BaseEngine):
         # vision outputs must be cloned before a second compiled graph consumes
         # them (otherwise reduce-overhead raises "tensor output overwritten").
         self._compile_cudagraphs = False
+        self._compile_requested = False
+        self._compile_marked = False
 
     def _get_overlap_streams(self, device: str) -> tuple[Any, Any]:
         key = str(device)
@@ -622,6 +624,7 @@ class Sam3Engine(BaseEngine):
             configure_compile_cache()
             compiler = getattr(torch, "compile", None)
             if compiler is not None:
+                self._compile_requested = True
                 mode = compile_mode_setting(self.params)
                 self._compile_cudagraphs = mode in (
                     "reduce-overhead", "max-autotune",
@@ -632,6 +635,21 @@ class Sam3Engine(BaseEngine):
                 self._model = _ShapeBucketCompiledModel(
                     self._model, compiler, mode=mode
                 )
+
+    def _mark_compile_ready_if_compiled(self) -> None:
+        """Record a warm compiled-cache marker after both graphs compile."""
+        if not self._compile_requested or self._compile_marked:
+            return
+        vision = self._vision_features
+        model = self._model
+        if isinstance(vision, _ShapeBucketCompiledCall):
+            if vision._compiled is None or vision._disabled:
+                return
+        if isinstance(model, _ShapeBucketCompiledModel):
+            if model._compiled is None or model._disabled:
+                return
+        mark_compile_ready("detect")
+        self._compile_marked = True
 
     def _configure_input_size(self, size: Any) -> None:
         """Apply an optional square input resolution (precision-lowering opt-in).
@@ -1037,6 +1055,8 @@ class Sam3Engine(BaseEngine):
         self._pinned_mask_buf = None
         self._fast_pre_cfg = None
         self._compile_cudagraphs = False
+        self._compile_requested = False
+        self._compile_marked = False
         _clear_sam3_transformers_caches()
         # The monkeypatched bound methods (and optionally torch.compile)
         # form reference cycles; collect them before returning GPU memory to
@@ -1305,12 +1325,14 @@ class Sam3Engine(BaseEngine):
         if self._model is None or self._processor is None:
             raise EngineError(f"{self.name}: call load() before infer_many()")
         if self.device == "cuda" and self._stream_overlap_requested():
-            return self._infer_many_prepared_pipelined(
+            out = self._infer_many_prepared_pipelined(
                 prepared, prompts,
                 conf_thres=conf_thres,
                 max_objects_per_prompt=max_objects_per_prompt,
                 nms_iou=nms_iou,
             )
+            self._mark_compile_ready_if_compiled()
+            return out
         torch = self._torch
         pv_cpu = prepared["pixel_values"]
         pixel_values = pv_cpu.to(
@@ -1389,6 +1411,7 @@ class Sam3Engine(BaseEngine):
                     for pos, idx in enumerate(group):
                         sl = dets_flat[pos * m_prompt:(pos + 1) * m_prompt]
                         self._extend_labeled(out[idx], chunk, sl)
+        self._mark_compile_ready_if_compiled()
         return out
 
     def start_many_prepared(
@@ -1493,6 +1516,7 @@ class Sam3Engine(BaseEngine):
             except Exception:  # noqa: BLE001 - preserve original error
                 pass
             raise
+        self._mark_compile_ready_if_compiled()
         return {
             "outputs": outputs,
             "event": end_event,

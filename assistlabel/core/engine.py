@@ -127,6 +127,37 @@ def configure_compile_cache() -> str | None:
         return None
 
 
+def compile_ready_marker(kind: str):
+    """Marker file recording that a compiled graph for ``kind`` is cached."""
+    from pathlib import Path
+
+    cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+    base = (
+        Path(cache)
+        if cache
+        else Path.home() / ".cache" / "assistlabel" / "torchinductor"
+    )
+    return base / f".assistlabel_compile_ready_{kind}"
+
+
+def compile_cache_ready(kind: str) -> bool:
+    """True when a previous run successfully populated compiled graphs."""
+    try:
+        return compile_ready_marker(kind).exists()
+    except OSError:
+        return False
+
+
+def mark_compile_ready(kind: str) -> None:
+    """Best-effort write of the compiled-cache-ready marker."""
+    try:
+        marker = compile_ready_marker(kind)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def compile_setting(params: dict | None, env_default: bool) -> bool:
     """Explicit engine ``compile`` param wins over the env-var default."""
     if isinstance(params, dict) and params.get("compile") is not None:

@@ -34,7 +34,9 @@ def test_detect_input_size_is_optional_and_hashed(tmp_path):
     assert default.detect.input_size is None
     assert default.detect.half is False
     assert default.detect.fast_preprocess is False
-    assert default.detect.compile is None
+    # Default fastest wall-time policy: auto compile with adaptive break-even.
+    assert default.detect.compile == "auto"
+    assert default.depth.compile == "auto"
 
     sized = _cfg(tmp_path, input_size=896)
     assert sized.detect.input_size == 896
@@ -247,3 +249,55 @@ def test_phased_detect_starts_next_batch_before_finishing_previous(
     assert fake.events == [
         ("start", 0), ("start", 1), ("finish", 0), ("finish", 1)
     ]
+
+
+def test_compile_auto_adaptive_cache_thresholds_and_marker(tmp_path, monkeypatch):
+    from assistlabel.core.engine import (
+        compile_cache_ready, mark_compile_ready,
+    )
+
+    monkeypatch.delenv("ASSISTLABEL_COMPILE", raising=False)
+    monkeypatch.delenv("ASSISTLABEL_COMPILE_AUTO_MIN_DETECT", raising=False)
+    # Warm-cache break-even ~650 images; cold-cache break-even ~2800.
+    assert R.resolve_compile_param("auto", "detect", 649, cache_ready=True) is False
+    assert R.resolve_compile_param("auto", "detect", 650, cache_ready=True) is True
+    assert R.resolve_compile_param("auto", "detect", 2799, cache_ready=False) is False
+    assert R.resolve_compile_param("auto", "detect", 2800, cache_ready=False) is True
+    # Explicit env overrides win over adaptive cache selection.
+    monkeypatch.setenv("ASSISTLABEL_COMPILE_AUTO_MIN_DETECT", "7")
+    assert R.resolve_compile_param("auto", "detect", 7, cache_ready=False) is True
+    monkeypatch.delenv("ASSISTLABEL_COMPILE_AUTO_MIN_DETECT")
+    monkeypatch.setenv("ASSISTLABEL_COMPILE", "1")
+    assert R.resolve_compile_param("auto", "detect", 1, cache_ready=False) is True
+    monkeypatch.setenv("ASSISTLABEL_COMPILE", "0")
+    assert R.resolve_compile_param("auto", "detect", 99999, cache_ready=True) is False
+
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "ind"))
+    assert compile_cache_ready("detect") is False
+    mark_compile_ready("detect")
+    assert compile_cache_ready("detect") is True
+
+
+def test_sam3_compile_ready_marker_written_after_both_graphs_compile(
+    tmp_path, monkeypatch
+):
+    from assistlabel.core.engine import compile_cache_ready
+    from assistlabel.engines.sam3 import (
+        _ShapeBucketCompiledCall, _ShapeBucketCompiledModel,
+    )
+
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "cache"))
+    eng = Sam3Engine()
+    eng._compile_requested = True
+    eng._vision_features = _ShapeBucketCompiledCall(
+        lambda **k: None, lambda f, **k: f
+    )
+    eng._model = _ShapeBucketCompiledModel(
+        SimpleNamespace(), lambda f, **k: f
+    )
+    eng._mark_compile_ready_if_compiled()
+    assert compile_cache_ready("detect") is False
+    eng._vision_features._compiled = object()
+    eng._model._compiled = object()
+    eng._mark_compile_ready_if_compiled()
+    assert compile_cache_ready("detect") is True

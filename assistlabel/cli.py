@@ -79,7 +79,7 @@ depth:
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
   # png_strategy: auto         # auto/default/filtered/rle/huffman/fixed (auto adapts to depth smoothness)
   # jpeg_decode_scale: 1       # depth-only JPEG reduced decode: 1 | 2 | 4 | 8 | auto (auto: best >= process_res; changes depth ~1%)
-  # compile: false              # torch.compile: false/true/auto (auto: >=5000 pending images; None = env; cached)
+  # compile: auto               # torch.compile: false/true/auto (auto: >=5000 pending images; default auto; None = env; cached)
   # compile_mode: default      # torch.compile mode (ASSISTLABEL_COMPILE_MODE env; e.g. reduce-overhead)
 
 detect:
@@ -98,7 +98,7 @@ detect:
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false     # optional cv2 SAM3 preprocessing (~7x faster on 4K; verify IoU first)
   # input_size: 1008           # optional SAM3 square resolution (e.g. 896/784 faster but changes detections; default native 1008)
-  # compile: false              # torch.compile vision+model: false/true/auto (auto: >=1000 pending; None = env)
+  # compile: auto               # torch.compile vision+model: false/true/auto (default auto: warm cache >=650 / cold >=2800 pending; false = strict bitwise)
   # compile_mode: default      # torch.compile mode (ASSISTLABEL_COMPILE_MODE env; e.g. reduce-overhead)
   prefetch: 2                  # decoded images kept ready ahead of the GPU
   # prefetch_workers: 2        # parallel decode threads; omitted = auto (cap 16, 32 on >=64 cores; ASSISTLABEL_MAX_WORKERS)
