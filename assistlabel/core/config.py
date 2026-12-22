@@ -231,14 +231,14 @@ class DetectCfg(BaseModel):
         "faster vision encoding.",
     )
     compile: bool | Literal["auto"] | None = Field(
-        default="auto",
+        default=True,
         description="torch.compile the SAM3 vision encoder and model. Default "
-        "'auto' chooses the fastest wall-time path from the persisted compile "
-        "cache state and pending count (warm cache >=650 images, cold >=2800); "
-        "first shape compiles ~10-85s, cache persists under "
-        "~/.cache/assistlabel/torchinductor. Same precision settings as eager "
-        "(fp32 weights, bf16 autocast, native 1008 input); set false for strict "
-        "bitwise reproducibility.",
+        "true always enables compile for maximum steady-state throughput; "
+        "'auto' enables from the persisted compile cache state and pending "
+        "count (warm cache >=650 images, cold >=2800); false disables for "
+        "strict bitwise reproducibility. First shape compiles ~10-85s, cache "
+        "persists under ~/.cache/assistlabel/torchinductor. Same precision "
+        "settings as eager (fp32 weights, bf16 autocast, native 1008 input).",
     )
     compile_mode: str | None = Field(
         default=None,

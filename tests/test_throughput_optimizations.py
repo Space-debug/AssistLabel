@@ -34,8 +34,8 @@ def test_detect_input_size_is_optional_and_hashed(tmp_path):
     assert default.detect.input_size is None
     assert default.detect.half is False
     assert default.detect.fast_preprocess is False
-    # Default fastest wall-time policy: auto compile with adaptive break-even.
-    assert default.detect.compile == "auto"
+    # Default maximum steady-state throughput: compile enabled for detect.
+    assert default.detect.compile is True
     assert default.depth.compile == "auto"
 
     sized = _cfg(tmp_path, input_size=896)
