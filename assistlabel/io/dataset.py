@@ -115,50 +115,73 @@ def scan_images(
 
     excl_resolved = Path(exclude_dir).resolve() if exclude_dir is not None else None
     pats = [p.lower() for p in patterns] if patterns else None
-    found: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dir_path = Path(dirpath)
+    found: list[str] = []
+    root_str = str(root)
+    # Depth-first traversal with os.scandir: DirEntry caches file type from
+    # readdir, avoiding a stat per image (scan_images is on every CLI/run
+    # startup path and walks potentially 100k+ files).
+    stack: list[tuple[str, str]] = [(root_str, "")]
+    while stack:
+        dirpath, rel_prefix = stack.pop()
         if excl_resolved is not None:
-            # prune excluded subtrees at directory level so generated outputs
-            # under image_dir are never walked (they can be huge)
             try:
-                dir_res = dir_path.resolve()
+                dir_res = Path(dirpath).resolve()
             except OSError:
-                dir_res = dir_path
+                dir_res = Path(dirpath)
             if dir_res == excl_resolved or excl_resolved in dir_res.parents:
-                dirnames[:] = []
                 continue
-            keep = []
-            for d in dirnames:
-                child = dir_path / d
-                try:
-                    child_res = child.resolve()
-                except OSError:
-                    child_res = child
-                if child_res == excl_resolved or excl_resolved in child_res.parents:
-                    continue
-                keep.append(d)
-            dirnames[:] = keep
-        for name in filenames:
-            p = dir_path / name
-            if pats is None:
-                if p.suffix.lower() not in IMAGE_SUFFIXES:
-                    continue
-            else:
-                # Explicit patterns are authoritative (allows formats outside
-                # the built-in suffix list, e.g. custom/raw extensions).
-                nm = name.lower()
-                rel = p.relative_to(root).as_posix().lower()
-                if not any(fnmatch.fnmatch(nm, pat) or fnmatch.fnmatch(rel, pat) for pat in pats):
-                    continue
-            if not p.is_file():
-                continue
-            # directory pruning above handles normal subtrees; symlinked files
-            # pointing into the excluded tree are still filtered here
-            if excl_resolved is not None and p.is_symlink() and _is_under_resolved(p, excl_resolved):
-                continue
-            found.append(p)
-    return sorted(found, key=lambda p: str(p).lower())
+        try:
+            with os.scandir(dirpath) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if excl_resolved is not None:
+                                try:
+                                    child_res = Path(entry.path).resolve()
+                                except OSError:
+                                    child_res = Path(entry.path)
+                                if (
+                                    child_res == excl_resolved
+                                    or excl_resolved in child_res.parents
+                                ):
+                                    continue
+                            stack.append((
+                                entry.path,
+                                rel_prefix + entry.name.lower() + "/",
+                            ))
+                            continue
+                    except OSError:
+                        continue
+                    name = entry.name
+                    if pats is None:
+                        if os.path.splitext(name)[1].lower() not in IMAGE_SUFFIXES:
+                            continue
+                    else:
+                        name_l = name.lower()
+                        if not any(
+                            fnmatch.fnmatch(name_l, pat) for pat in pats
+                        ):
+                            rel_l = rel_prefix + name_l
+                            if rel_l == name_l or not any(
+                                fnmatch.fnmatch(rel_l, pat) for pat in pats
+                            ):
+                                continue
+                    try:
+                        if not entry.is_file(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        continue
+                    if (
+                        excl_resolved is not None
+                        and entry.is_symlink()
+                        and _is_under_resolved(Path(entry.path), excl_resolved)
+                    ):
+                        continue
+                    found.append(entry.path)
+        except OSError:
+            continue
+    found.sort(key=str.lower)
+    return [Path(p) for p in found]
 
 
 def output_stem(image_path: str | Path, image_dir: str | Path | None = None) -> str:
@@ -175,21 +198,33 @@ def output_stem(image_path: str | Path, image_dir: str | Path | None = None) -> 
     (``a__b/img.png`` / ``a/b__img.png``) therefore still share a stem; use
     :func:`find_output_collisions` to detect such cases before writing.
     """
-    image_path = Path(image_path)
+    image_path = image_path if isinstance(image_path, Path) else Path(image_path)
     stem = image_path.stem
     if image_dir is not None:
-        image_dir = Path(image_dir)
-        try:
-            # lexical relative_to avoids two realpath syscalls per call; both
-            # paths are normally already absolute/consistent (config resolution)
-            rel = image_path.relative_to(image_dir)
-        except ValueError:
+        base = image_dir if isinstance(image_dir, Path) else Path(image_dir)
+        # Fast lexical string-prefix path avoids Path.relative_to parsing
+        # overhead on every image (collision checks run for 100k+ images).
+        p_str = str(image_path)
+        base_str = str(base)
+        prefix = base_str if base_str.endswith(os.sep) else base_str + os.sep
+        rel: str | None = None
+        if p_str.startswith(prefix):
+            rel = p_str[len(prefix):]
+        elif p_str != base_str:
             try:
-                rel = image_path.resolve().relative_to(image_dir.resolve())
-            except (ValueError, OSError):
-                rel = None
-        if rel is not None and len(rel.parts) > 1:
-            stem = "__".join(rel.with_suffix("").parts)
+                # lexical relative_to avoids two realpath syscalls per call;
+                # both paths are normally absolute/consistent (config resolution)
+                rel_path = image_path.relative_to(base)
+            except ValueError:
+                try:
+                    rel_path = image_path.resolve().relative_to(base.resolve())
+                except (ValueError, OSError):
+                    rel_path = None
+            if rel_path is not None:
+                rel = os.sep.join(rel_path.parts)
+        if rel and os.sep in rel:
+            rel_parent = rel.rsplit(os.sep, 1)[0]
+            stem = rel_parent.replace(os.sep, "__") + "__" + stem
     return stem
 
 
@@ -206,7 +241,7 @@ def find_output_collisions(
     """
     by_stem: dict[str, list[Path]] = {}
     for image in images:
-        p = Path(image)
+        p = image if isinstance(image, Path) else Path(image)
         by_stem.setdefault(output_stem(p, image_dir), []).append(p)
     return {stem: paths for stem, paths in by_stem.items() if len(paths) > 1}
 

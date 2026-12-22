@@ -54,20 +54,39 @@ def build_work_plan(
     ``cfg.parallel_tasks == "auto"`` and both phases have pending work.
     """
     task_list = list(tasks)
-    pending_by_task = {
-        task: [
-            im for im in images
-            if not (resume and state.is_done(str(im), task))
-        ]
-        for task in task_list
-    }
-    skipped = (
-        sum(
-            1 for im in images
-            if all(state.is_done(str(im), t) for t in task_list)
+    image_keys = [str(im) for im in images]
+    done_sets = None
+    bulk_done = getattr(state, "done_image_keys", None) if resume else None
+    if bulk_done is not None:
+        done_sets = {t: set(bulk_done(t)) for t in task_list}
+    if done_sets is not None:
+        pending_by_task = {
+            task: [
+                im for im, key in zip(images, image_keys)
+                if key not in done_sets[task]
+            ]
+            for task in task_list
+        }
+        if task_list:
+            common = set.intersection(*(done_sets[t] for t in task_list))
+            skipped = sum(1 for key in image_keys if key in common)
+        else:
+            skipped = len(images)
+    else:
+        pending_by_task = {
+            task: [
+                im for im in images
+                if not (resume and state.is_done(str(im), task))
+            ]
+            for task in task_list
+        }
+        skipped = (
+            sum(
+                1 for im in images
+                if all(state.is_done(str(im), t) for t in task_list)
+            )
+            if resume else 0
         )
-        if resume else 0
-    )
     active = [t for t in task_list if pending_by_task.get(t)]
     parallel_bridge = (
         len(task_list) == 2

@@ -66,6 +66,99 @@ def _nearest_multiple(x: int, p: int = PATCH_SIZE) -> int:
     return up if abs(up - x) <= abs(x - down) else down
 
 
+def _process_mono_sky_per_view(output):
+    """Apply DA3's mono-sky depth fill independently for each image/view.
+
+    The upstream implementation computes one ``sky < 0.3`` mask and one 0.99
+    quantile over the whole ``(B, N, H, W)`` tensor, then draws a random
+    100k-pixel sample.  For our single-image batching (independent images
+    packed along N), that couples unrelated images: a sky-heavy frame changes
+    the max depth written for other frames and repeated runs are
+    nondeterministic.  This helper preserves the same per-image semantics as
+    running each image alone, using deterministic evenly-spaced sampling for
+    large masks so batch order does not affect results.
+    """
+    import torch
+
+    sky = getattr(output, "sky", None)
+    depth = getattr(output, "depth", None)
+    if not (torch.is_tensor(sky) and torch.is_tensor(depth)):
+        return output
+    if sky.shape != depth.shape or sky.dim() < 3:
+        return output
+    lead = sky.shape[:-2]
+    n_views = 1
+    for dim in lead:
+        n_views *= int(dim)
+    hw = int(sky.shape[-2]) * int(sky.shape[-1])
+    if n_views <= 0 or hw <= 0:
+        return output
+    sky_2d = sky.reshape(n_views, hw)
+    depth_2d = depth.reshape(n_views, hw)
+    non_sky = sky_2d < 0.3
+    counts = non_sky.sum(dim=1).detach().cpu().tolist()
+    valid = [int(c) > 10 and (hw - int(c)) > 10 for c in counts]
+    if not any(valid):
+        return output
+
+    max_depths = torch.zeros(n_views, dtype=depth.dtype, device=depth.device)
+    max_samples = 100000
+    counts_int = [int(c) for c in counts]
+    offsets: list[int] = []
+    total = 0
+    for count in counts_int:
+        offsets.append(total)
+        total += count
+    # One boolean-mask extraction for the whole batch keeps per-view sky fill
+    # cheap (~1ms for 32 views): segments are concatenated in view order.
+    all_values = depth_2d[non_sky]
+    big_indices: list[int] = []
+    exact_views: list[tuple[int, object]] = []
+    for view_idx, ok in enumerate(valid):
+        if not ok:
+            continue
+        count = counts_int[view_idx]
+        if count > max_samples:
+            big_indices.append(view_idx)
+        else:
+            start = offsets[view_idx]
+            exact_views.append((
+                view_idx, all_values[start:start + count],
+            ))
+    if big_indices:
+        big_idx_t = torch.tensor(
+            big_indices, device=depth.device, dtype=torch.long
+        )
+        big_counts = torch.tensor(
+            [counts_int[i] for i in big_indices],
+            device=depth.device, dtype=torch.float32,
+        )
+        big_offsets = torch.tensor(
+            [offsets[i] for i in big_indices],
+            device=depth.device, dtype=torch.long,
+        )
+        positions = torch.linspace(
+            0.0, 1.0, steps=max_samples,
+            device=depth.device, dtype=torch.float32,
+        )
+        sample_idx = (
+            positions[None, :] * (big_counts[:, None] - 1.0)
+        ).round().long() + big_offsets[:, None]
+        sampled = all_values[sample_idx]
+        quantiles = torch.quantile(sampled, 0.99, dim=1)
+        max_depths[big_idx_t] = quantiles.to(depth.dtype)
+    for view_idx, values in exact_views:
+        max_depths[view_idx] = torch.quantile(values, 0.99).to(depth.dtype)
+
+    valid_mask = torch.tensor(valid, dtype=torch.bool, device=depth.device)
+    apply = (~non_sky) & valid_mask[:, None]
+    out_depth = torch.where(
+        apply, max_depths[:, None].to(depth.dtype), depth_2d
+    )
+    output.depth = out_depth.reshape(depth.shape)
+    return output
+
+
 def _resize_to_processed(
     im: np.ndarray, process_res: int, method: str = "upper_bound_resize"
 ) -> np.ndarray:
@@ -251,6 +344,7 @@ class DepthAnything3Engine(BaseEngine):
         self._model.eval()
         self._norm_affine = None
         self._use_inline_preprocess()
+        self._install_per_view_sky()
         self._forward = self._model.forward
         needed = (
             "input_processor", "_prepare_model_inputs", "_normalize_extrinsics",
@@ -266,6 +360,32 @@ class DepthAnything3Engine(BaseEngine):
                     self._model, compiler,
                     mode=compile_mode_setting(self.params),
                 )
+
+    def _install_per_view_sky(self) -> None:
+        """Make DA3's mono-sky fill independent per image in a batch."""
+        try:
+            inner = self._model.model
+            original = inner._process_mono_sky_estimation
+        except AttributeError:
+            return
+        if getattr(inner, "_assistlabel_per_view_sky", False):
+            return
+
+        def _process(output):
+            sky = getattr(output, "sky", None)
+            depth = getattr(output, "depth", None)
+            if (
+                self._torch is not None
+                and self._torch.is_tensor(sky)
+                and self._torch.is_tensor(depth)
+                and sky.shape == depth.shape
+                and sky.dim() >= 3
+            ):
+                return _process_mono_sky_per_view(output)
+            return original(output)
+
+        inner._process_mono_sky_estimation = _process
+        inner._assistlabel_per_view_sky = True
 
     def _use_inline_preprocess(self) -> None:
         """Preprocess batches inline instead of DA3's per-batch thread pool,

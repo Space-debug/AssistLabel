@@ -56,6 +56,27 @@ from .core.scheduler import UnifiedScheduler, build_work_plan
 from .core.store import (
     RunStore, encode_annotation_payload, open_read_store, store_path,
 )
+from .core.params import (
+    _depth_params_hash,
+    _detect_geometry_hash,
+    _detect_params_hash,
+    _ontology_hash,
+    _ontology_order_hash,
+    _task_extras_dict,
+    depth_params_mismatch_count,
+    detect_params_mismatch_count,
+    ontology_mismatch_count,
+)
+from .core.phase_stats import (
+    _PHASE_STATS_FILE,
+    _PHASE_STATS_LOCK,
+    _read_phase_stats,
+    _write_phase_stats,
+    load_phase_wall_seconds,
+    record_phase_stats,
+)
+from .core.runtime import quiet_progress
+from .core.sharding import _shard_buckets, _shard_weight
 
 from .core.registry import ModelRegistry
 from .engines.mock import MockDepthEngine, MockDetectEngine
@@ -422,27 +443,6 @@ def _is_fatal_cuda_error(exc: BaseException) -> bool:
     if "out of memory" in msg:
         return False
     return any(marker in msg for marker in _FATAL_CUDA_MARKERS)
-
-
-def quiet_progress() -> None:
-    """Silence third-party noise (tqdm/hub bars, info-level chatter) so the
-    run output only shows AssistLabel's own progress."""
-    os.environ.setdefault("TQDM_DISABLE", "1")
-    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-    os.environ.setdefault("DA3_LOG_LEVEL", "ERROR")  # DA3 官方包自身的 INFO 噪音
-    # reduce allocator fragmentation from the large per-image mask tensors; must
-    # be set before torch initializes CUDA (quiet_progress runs from the CLI
-    # callback). Not supported by the Windows allocator (torch warns), so only
-    # enable it where it works. Users can override via their own env var.
-    if os.name != "nt":
-        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    try:
-        from transformers.utils import logging as hf_logging
-
-        hf_logging.disable_progress_bar()
-        hf_logging.set_verbosity_error()  # 压掉 transformers 弃用/信息级提示
-    except Exception:  # noqa: BLE001 — transformers optional in some paths
-        pass
 
 
 def _engine_loaded(engine: BaseEngine) -> bool:
@@ -4738,27 +4738,38 @@ def initialize_dynamic_run(
                     hints.append("Rerun with --redo-depth")
                 msg += " / ".join(hints) + " to refresh them consistently."
                 raise RuntimeError(msg)
+        done_sets = (
+            {task: store.done_image_keys(task) for task in tasks}
+            if resume else {task: set() for task in tasks}
+        )
+        image_keys = [str(im) for im in images]
         pending_by_task = {
             task: [
-                im for im in images
-                if not (resume and store.is_done(str(im), task))
+                im for im, key in zip(images, image_keys)
+                if key not in done_sets[task]
             ]
             for task in tasks
         }
-        skipped = (
-            sum(
-                1 for im in images
-                if all(resume and store.is_done(str(im), t) for t in tasks)
-            )
-            if resume else 0
-        )
+        if resume:
+            if tasks:
+                common_done = set.intersection(
+                    *(done_sets[task] for task in tasks)
+                )
+                skipped = sum(1 for key in image_keys if key in common_done)
+            else:
+                skipped = len(images)
+        else:
+            skipped = 0
         items: list[tuple[str, str, int]] = []
-        for im in images:
+        for im, key in zip(images, image_keys):
+            pending_tasks = [
+                task for task in tasks if key not in done_sets[task]
+            ]
+            if not pending_tasks:
+                continue
             weight = _shard_weight(im)
-            key = str(im)
-            for task in tasks:
-                if not (resume and store.is_done(key, task)):
-                    items.append((key, task, weight))
+            for task in pending_tasks:
+                items.append((key, task, weight))
         if not force and items:
             pending_precheck = list(dict.fromkeys(
                 key for key, _task, _w in items
@@ -4963,48 +4974,6 @@ def _estimate_output_bytes(
     return int(total), detail
 
 
-def _shard_weight(path: Path) -> int:
-    """Estimated relative cost for multi-GPU shard balancing.
-
-    Pixel count dominates decode + depth PNG write cost; JPEG decoding is
-    roughly 3-4x cheaper per pixel than PNG, and inference adds a per-image
-    fixed cost, so weight = pixels*format_factor + fixed_overhead. Unreadable
-    headers fall back to file size (keeps deterministic behavior on odd files).
-    """
-    try:
-        size = max(1, int(path.stat().st_size))
-    except OSError:
-        size = 1
-    wh = image_dimensions(path)
-    if not wh:
-        return size
-    pixels = max(1, int(wh[0]) * int(wh[1]))
-    factor = 0.35 if path.suffix.lower() in (".jpg", ".jpeg") else 1.0
-    return max(1, int(pixels * factor) + 500_000)
-
-
-def _shard_buckets(images: list[Path], shard_count: int) -> list[list[Path]]:
-    """Deterministic largest-first greedy partition by estimated cost."""
-    if shard_count <= 1 or len(images) <= 1:
-        return [list(images)] + [[] for _ in range(max(0, shard_count - 1))]
-    weighted = []
-    for idx, p in enumerate(images):
-        w = _shard_weight(p)
-        weighted.append((-max(w, 1), idx, p))
-    weighted.sort(key=lambda item: (item[0], item[1]))
-    heap: list[tuple[int, int]] = [(0, s) for s in range(shard_count)]
-    heapq.heapify(heap)
-    buckets: list[list[tuple[int, Path]]] = [[] for _ in range(shard_count)]
-    for neg_w, idx, p in weighted:
-        load, s = heapq.heappop(heap)
-        buckets[s].append((idx, p))
-        heapq.heappush(heap, (load - neg_w, s))
-    return [
-        [p for _idx, p in sorted(bucket, key=lambda item: item[0])]
-        for bucket in buckets
-    ]
-
-
 def _balanced_shard(
     images: list[Path], shard_index: int, shard_count: int
 ) -> list[Path]:
@@ -5110,254 +5079,6 @@ def rebuild_detect_coco(cfg: RunConfig, drop_stale_ontology: bool = False) -> No
         coco_write_from_fragments(coco_path, fragments, categories)
     if getattr(fragments, "needs_rewrite", True):
         fragment_store_rewrite(journal_path, fragments)
-
-
-def _task_extras_dict(extras_json: str) -> dict[str, Any]:
-    try:
-        data = json.loads(extras_json or "{}")
-    except (TypeError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def ontology_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
-    """Detect records whose labels predate an ontology change."""
-    current = _ontology_hash(cfg)
-    current_order = _ontology_order_hash(cfg)
-    count = 0
-    if hasattr(manifest, "iter_task_rows"):
-        rows = manifest.iter_task_rows(["detect"])
-        for _key, _task, status, _sec, _err, extras_json in rows:
-            if status != STATUS_DONE:
-                continue
-            entry = _task_extras_dict(extras_json)
-            if entry.get("ontology_hash") not in (None, current):
-                count += 1
-                continue
-            stored_order = entry.get("ontology_order_hash")
-            if stored_order is not None and stored_order != current_order:
-                count += 1
-        return count
-    for rec in manifest.records.values():
-        entry = rec.get("tasks", {}).get("detect", {})
-        if entry.get("status") != STATUS_DONE:
-            continue
-        if entry.get("ontology_hash") not in (None, current):
-            count += 1
-            continue
-        # order_hash is absent on records written by older versions; those
-        # keep the legacy order-insensitive check so upgrades don't false-positive
-        stored_order = entry.get("ontology_order_hash")
-        if stored_order is not None and stored_order != current_order:
-            count += 1
-    return count
-
-
-def _depth_params_hash(cfg: RunConfig) -> str:
-    """Hash label-affecting depth parameters (model/processing resolution/precision)."""
-    data = {
-        "model": cfg.depth.model,
-        "process_res": cfg.depth.process_res,
-        "half": cfg.depth.half,
-    }
-    jpeg_scale = getattr(cfg.depth, "jpeg_decode_scale", 1)
-    if jpeg_scale != 1:
-        data["jpeg_decode_scale"] = jpeg_scale
-    return hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
-
-
-def depth_params_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
-    """Done depth records produced with a different depth model/process_res/half."""
-    current = _depth_params_hash(cfg)
-    count = 0
-    if hasattr(manifest, "iter_task_rows"):
-        rows = manifest.iter_task_rows(["depth"])
-        for _key, _task, status, _sec, _err, extras_json in rows:
-            if status != STATUS_DONE:
-                continue
-            entry = _task_extras_dict(extras_json)
-            if entry.get("depth_params_hash") not in (None, current):
-                count += 1
-        return count
-    for rec in manifest.records.values():
-        entry = rec.get("tasks", {}).get("depth", {})
-        if entry.get("status") != STATUS_DONE:
-            continue
-        # Records written by older versions have no hash; keep them compatible.
-        if entry.get("depth_params_hash") not in (None, current):
-            count += 1
-    return count
-
-
-def _ontology_hash(cfg: RunConfig) -> str:
-    """Legacy order-insensitive ontology hash (kept for compatibility with
-    manifests/journals written before ontology_order_hash existed)."""
-    return hashlib.sha1(repr(sorted(cfg.detect.classes.items())).encode()).hexdigest()[:12]
-
-
-def _ontology_order_hash(cfg: RunConfig) -> str:
-    """Order-sensitive ontology hash.
-
-    Class order assigns COCO category_ids, so reordering ``detect.classes``
-    changes label semantics even though the set of classes is unchanged.
-    """
-    payload = [
-        [name, v if isinstance(v, str) else v.model_dump()]
-        for name, v in cfg.detect.classes.items()
-    ]
-    return hashlib.sha1(
-        json.dumps(payload, ensure_ascii=False).encode()
-    ).hexdigest()[:12]
-
-
-def _detect_geometry_hash(cfg: RunConfig) -> str:
-    """Hash geometry-affecting detect params (tracked separately so adding a
-    field here does not invalidate hashes in existing manifests)."""
-    data = {"polygon_simplify": cfg.detect.polygon_simplify}
-    return hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
-
-
-def _detect_params_hash(cfg: RunConfig) -> str:
-    """Hash detect parameters that affect label content (not perf knobs)."""
-    data = {
-        "model": cfg.detect.model,
-        "conf_thres": cfg.detect.conf_thres,
-        "max_objects_per_prompt": cfg.detect.max_objects_per_prompt,
-        "nms_iou": cfg.detect.nms_iou,
-        "seg_format": cfg.detect.seg_format,
-        "fuse_depth": cfg.detect.fuse_depth,
-    }
-    return hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
-
-
-def detect_params_mismatch_count(cfg: RunConfig, manifest: Manifest) -> int:
-    """Done detect records whose label-affecting params differ from current."""
-    current = _detect_params_hash(cfg)
-    current_geometry = _detect_geometry_hash(cfg)
-    count = 0
-    if hasattr(manifest, "iter_task_rows"):
-        rows = manifest.iter_task_rows(["detect"])
-        for _key, _task, status, _sec, _err, extras_json in rows:
-            if status != STATUS_DONE:
-                continue
-            entry = _task_extras_dict(extras_json)
-            if entry.get("detect_params_hash") not in (None, current):
-                count += 1
-                continue
-            stored_geometry = entry.get("detect_geometry_hash")
-            if stored_geometry is not None and stored_geometry != current_geometry:
-                count += 1
-        return count
-    for rec in manifest.records.values():
-        entry = rec.get("tasks", {}).get("detect", {})
-        if entry.get("status") != STATUS_DONE:
-            continue
-        if entry.get("detect_params_hash") not in (None, current):
-            count += 1
-            continue
-        stored_geometry = entry.get("detect_geometry_hash")
-        if stored_geometry is not None and stored_geometry != current_geometry:
-            count += 1
-    return count
-
-
-_PHASE_STATS_FILE = "run_stats.json"
-_PHASE_STATS_LOCK = threading.Lock()
-
-
-def _read_phase_stats(out_dir: str | Path) -> dict[str, dict[str, float]]:
-    """Read phase stats from SQLite store when present, else run_stats.json."""
-    db = store_path(out_dir)
-    if db.exists():
-        try:
-            store = RunStore(db, lock=False, migrate_legacy=False)
-            try:
-                stats = store.read_phase_stats()
-            finally:
-                store.release()
-            if stats:
-                return stats
-        except Exception:  # noqa: BLE001 - fall back to legacy file
-            pass
-    path = Path(out_dir) / _PHASE_STATS_FILE
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return {}
-    tasks = data.get("tasks") if isinstance(data, dict) else None
-    if not isinstance(tasks, dict):
-        return {}
-    out: dict[str, dict[str, float]] = {}
-    for task, entry in tasks.items():
-        if not isinstance(entry, dict):
-            continue
-        processed = entry.get("processed")
-        seconds = entry.get("seconds")
-        if (
-            isinstance(processed, (int, float))
-            and isinstance(seconds, (int, float))
-            and processed > 0 and seconds > 0
-        ):
-            out[str(task)] = {
-                "processed": float(processed),
-                "seconds": float(seconds),
-            }
-    return out
-
-
-def _write_phase_stats(out_dir: str | Path, tasks: dict[str, dict[str, float]]) -> None:
-    path = Path(out_dir) / _PHASE_STATS_FILE
-    try:
-        with atomic_write(path, prefix=".stats_", suffix=".json") as f:
-            json.dump(
-                {"version": 1, "tasks": tasks}, f,
-                ensure_ascii=False, separators=(",", ":"),
-            )
-    except OSError:
-        pass
-
-
-def record_phase_stats(
-    out_dir: str | Path, task: str, processed: int, seconds: float
-) -> None:
-    """Persist measured wall throughput for a phase (best effort).
-
-    ``manifest.seconds`` only covers GPU inference, so ETA based on it is
-    optimistic on decode/write-bound datasets (e.g. 4K PNG). Recording the
-    actual phase wall time gives ``status`` a realistic per-image rate.
-    """
-    if processed <= 0 or seconds <= 0:
-        return
-    if store_path(out_dir).exists():
-        try:
-            store = RunStore(
-                store_path(out_dir), lock=False, migrate_legacy=False
-            )
-            try:
-                store.record_phase_stats(
-                    str(task), int(processed), round(float(seconds), 4)
-                )
-            finally:
-                store.release()
-            return
-        except Exception:  # noqa: BLE001 - fall back to legacy stats file
-            pass
-    with _PHASE_STATS_LOCK:
-        tasks = _read_phase_stats(out_dir)
-        tasks[str(task)] = {
-            "processed": float(processed),
-            "seconds": round(float(seconds), 4),
-        }
-        _write_phase_stats(out_dir, tasks)
-
-
-def load_phase_wall_seconds(out_dir: str | Path) -> dict[str, float]:
-    """Per-task wall seconds/image from ``run_stats.json`` (empty if absent)."""
-    return {
-        task: entry["seconds"] / entry["processed"]
-        for task, entry in _read_phase_stats(out_dir).items()
-    }
 
 
 def _merge_phase_stats(shard_dirs: list[Path], root: Path) -> None:
@@ -5552,10 +5273,9 @@ def run_pipeline(
         # P2-2: cheap disk-space precheck, counting only images that still have
         # work to do so resuming a nearly-finished huge dataset is not blocked
         if not force:
-            pending_precheck = [
-                p for p in images
-                if any(not (resume and manifest.is_done(str(p), t)) for t in tasks)
-            ]
+            pending_precheck = list(dict.fromkeys(
+                im for pending in pending_by_task.values() for im in pending
+            ))
             est, detail = _estimate_output_bytes(
                 cfg, pending_precheck, tasks, shard_count=shard_count
             )

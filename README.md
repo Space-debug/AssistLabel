@@ -695,6 +695,25 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 >   逐位一致（score/box/mask 最大差异 0）；共享 GPU 环境多轮中位延迟约
 >   1230→1105ms（约 -10%，最佳 1096→1073ms），profile 中每批同步阻塞约 0.39s
 >   降至 0；`torch.compile` 路径已验证正常编译运行。
+> - v3.3 延时与一致性修复：
+>   - DA3 mono-sky 后处理改为逐图独立且确定性：上游对整个 `(B,N,H,W)` 计算同一个
+>     `sky<0.3` 掩码并用随机 100k 采样求 0.99 分位数，导致独立图像被打包进 batch 时
+>     天空区域深度互相影响、重复/换序运行结果不稳定；现按图像独立计算并采用确定性等距
+>     采样。真实 4 图 batch vs 单图最大差 4.078m→0.002m（>0.01m 像素 7/4/24/30→0），
+>     重复与逆序运行逐位一致；32 图天空填充 GPU 耗时约 5.6ms（约 0.17ms/图）。
+>   - CLI/`status` 冷启动链路轻量化：`quiet_progress`、参数 hash/mismatch、分相统计、
+>     shard 权重拆到轻量模块，store 延迟导入 annotations（不再为 status 拉起
+>     cv2/numpy/runner）；参数一致性检查改为 SQLite `json_extract` 的 C 侧计数，
+>     `iter_task_rows(include_extras=False)` 跳过 extras JSON 解码。20k 图合成库
+>     `status` 0.77s→0.37s（约 2.1×），CLI import 0.19s→0.09s。
+>   - 扫描与启动：`scan_images` 改用 `os.scandir`（复用 DirEntry 类型缓存，20k 文件
+>     233ms→80ms）；`output_stem` 碰撞检查走词法前缀快路径（20k 图 ~40ms）；
+>     resume 预检/调度用 `done_image_keys` 单次索引查询替代逐图 `is_done`（20k done
+>     约 6×20k 次 SQL 查询消失），动态初始化只对仍有 pending 工作的图像计算 shard
+>     weight，20k done 库初始化 629ms→239ms。
+>   - 真机复验（A100 80GB，128 张 1080p 实图）：单进程 `pipeline: auto` 融合
+>     depth+detect 全量 24.7s（含 5.7s 模型加载，10.4 img/s），`verify` 通过、
+>     1413 条标注；`--gpus 2 --limit 16` 动态共享队列 32/32 tasks 完成、`verify` 通过。
 > - v3.2 SAM3 eager 推理精确优化（逐位一致）：DETR decoder 直接构造包含 presence-token
 >   零行的 `[B, heads, Q+1, H*W]` RPB，避免每层两次全尺寸中间 tensor/重排（8 行 decode group
 >   下 RPB 3.37→1.80ms/call）；每层只做一次 `output_layer_norm`，且只物化最后一层 box/presence/
@@ -746,6 +765,10 @@ assistlabel/
 │   ├── store.py      # v2/v3 SQLite/WAL 状态+标注+work_items 动态队列（迁移/导出兼容 JSON/COCO）
 │   ├── scheduler.py  # v2 统一调度：pending 计划、并行判定、共享预算、取消传播
 │   │                 # v3 动态池 worker/claim/fused pipeline 在 runner.py 中复用阶段组件
+│   ├── params.py     # 配置参数 hash / 陈旧记录一致性检查（SQLite JSON1 快速路径）
+│   ├── phase_stats.py# 分相 wall-time 统计读写（SQLite/JSON 兼容）
+│   ├── sharding.py   # 多卡 shard 权重与均衡划分
+│   ├── runtime.py    # CLI 进程级环境初始化（quiet_progress）
 │   └── pipeline.py   # 旧版 manifest.jsonl 断点续跑 + 单图任务执行（兼容保留）
 ├── engines/
 │   ├── depth_anything.py   # DA2（transformers AutoModelForDepthEstimation）
@@ -769,7 +792,7 @@ assistlabel/
 ```bash
 python -m venv .venv && .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest tests/ -q   # 361 passed, 9 skipped (GPU/可选依赖测试自动跳过)
+pytest tests/ -q   # 367 passed, 9 skipped (GPU/可选依赖测试自动跳过)
 ```
 
 测试覆盖：几何（IoU/NMS/掩码转换 roundtrip）、标注格式（COCO store、RLE、

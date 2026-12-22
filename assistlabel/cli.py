@@ -45,7 +45,7 @@ err_console = Console(stderr=True, style="bold red")
 @app.callback()
 def _quiet_third_party() -> None:
     """Every subcommand silences third-party bars/chatter up front."""
-    from .runner import quiet_progress
+    from .core.runtime import quiet_progress
 
     quiet_progress()
 
@@ -912,11 +912,9 @@ def status(
             "detect.classes or detect parameters changed since these labels were "
             "produced. Re-run with --redo-detect to refresh all detect labels."
         )
-    from .runner import (
-        _shard_buckets,
-        depth_params_mismatch_count,
-        load_phase_wall_seconds,
-    )
+    from .core.params import depth_params_mismatch_count
+    from .core.phase_stats import load_phase_wall_seconds
+    from .core.sharding import _shard_buckets
 
     if depth_params_mismatch_count(cfg, manifest):
         warnings.append(
@@ -937,7 +935,7 @@ def status(
     if hasattr(manifest, "iter_task_rows"):
         # Single streaming SQL pass over task rows (no full record dicts).
         for key, task, status, seconds, error, _extras in manifest.iter_task_rows(
-            task_list
+            task_list, include_extras=False
         ):
             if key not in current:
                 continue
@@ -1158,7 +1156,7 @@ def _unmerged_shard_dirs(cfg: "RunConfig") -> list[Path]:
 
 def detect_config_changed(cfg: "RunConfig", manifest: "Manifest") -> bool:
     """True when classes or label-affecting detect params differ from labels."""
-    from .runner import (
+    from .core.params import (
         _detect_geometry_hash,
         _detect_params_hash,
         _ontology_hash,
@@ -1170,6 +1168,14 @@ def detect_config_changed(cfg: "RunConfig", manifest: "Manifest") -> bool:
     current_order = _ontology_order_hash(cfg)
     current_params = _detect_params_hash(cfg)
     current_geometry = _detect_geometry_hash(cfg)
+    fast = getattr(manifest, "task_extras_mismatch_count", None)
+    if fast is not None:
+        return int(fast("detect", {
+            "ontology_hash": current_ont,
+            "ontology_order_hash": current_order,
+            "detect_params_hash": current_params,
+            "detect_geometry_hash": current_geometry,
+        })) > 0
     if hasattr(manifest, "iter_task_rows"):
         rows = manifest.iter_task_rows(["detect"])
         for _key, _task, status, _sec, _err, extras_json in rows:

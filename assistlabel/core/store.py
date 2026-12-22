@@ -26,8 +26,20 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from ..io.annotations import _compact_dumps
 from ..io.dataset import atomic_write, durable_writes_enabled
+
+# Lazy import keeps status/CLI startup free of annotation dependencies
+# (cv2/numpy) while still sharing annotations' optional-orjson encoder.
+_compact_dumps_impl = None
+
+
+def _compact_dumps(obj: Any) -> str:
+    global _compact_dumps_impl
+    if _compact_dumps_impl is None:
+        from ..io.annotations import _compact_dumps as impl
+        _compact_dumps_impl = impl
+    return _compact_dumps_impl(obj)
+
 
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
@@ -1047,23 +1059,32 @@ class RunStore:
 
     def iter_task_rows(
         self, tasks: list[str] | set[str] | None = None,
-        *, chunk_size: int = 1024,
+        *, chunk_size: int = 1024, include_extras: bool = True,
     ) -> Iterator[tuple[str, str, str, float | None, str | None, str]]:
         """Stream task status rows ``(image_key, task, status, seconds, error, extras)``.
 
         Uses a ``(image_key, task)`` keyset cursor so status/parameter checks do
         not materialize full per-image record dicts or rescan the images table;
-        memory stays O(chunk_size) even for million-image stores.
+        memory stays O(chunk_size) even for million-image stores. Pass
+        ``include_extras=False`` for status aggregation to skip decoding the
+        extras JSON column (yielded as ``""``).
         """
         wanted = None if tasks is None else {str(t) for t in tasks}
+        if wanted is not None and not wanted:
+            return
         chunk = max(1, int(chunk_size))
         last_key = ""
         last_task = ""
+        cols = (
+            "image_key, task, status, seconds, error, extras"
+            if include_extras
+            else "image_key, task, status, seconds, error"
+        )
         while True:
             with self._mu:
                 rows = self._conn.execute(
-                    "SELECT image_key, task, status, seconds, error, extras "
-                    "FROM tasks WHERE (image_key, task) > (?, ?) "
+                    f"SELECT {cols} FROM tasks "
+                    "WHERE (image_key, task) > (?, ?) "
                     "ORDER BY image_key, task LIMIT ?",
                     (last_key, last_task, chunk),
                 ).fetchall()
@@ -1071,14 +1092,88 @@ class RunStore:
                 return
             last_key = str(rows[-1][0])
             last_task = str(rows[-1][1])
-            for key, task, status, seconds, error, extras in rows:
-                task_s = str(task)
-                if wanted is not None and task_s not in wanted:
-                    continue
-                yield (
-                    str(key), task_s, str(status), seconds, error,
-                    str(extras or "{}"),
-                )
+            if include_extras:
+                for key, task, status, seconds, error, extras in rows:
+                    task_s = str(task)
+                    if wanted is not None and task_s not in wanted:
+                        continue
+                    yield (
+                        str(key), task_s, str(status), seconds, error,
+                        str(extras or "{}"),
+                    )
+            else:
+                for key, task, status, seconds, error in rows:
+                    task_s = str(task)
+                    if wanted is not None and task_s not in wanted:
+                        continue
+                    yield (
+                        str(key), task_s, str(status), seconds, error, "",
+                    )
+
+    def done_image_keys(self, task: str) -> set[str]:
+        """Image keys with ``task`` marked done (single indexed query)."""
+        with self._mu:
+            rows = self._conn.execute(
+                "SELECT image_key FROM tasks WHERE task=? AND status=?",
+                (str(task), STATUS_DONE),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def task_extras_mismatch_count(
+        self, task: str, expected: dict[str, str]
+    ) -> int:
+        """Count done rows whose extras has any expected key mismatching.
+
+        Missing/JSON-null keys are treated as compatible (legacy records);
+        otherwise a present value unequal to the expected hash is a mismatch.
+        Runs the comparison in SQLite's JSON1 in C instead of materializing and
+        json-decoding every row in Python; falls back to Python on SQLite builds
+        without JSON support or malformed extras JSON.
+        """
+        keys: list[tuple[str, str]] = []
+        for key, value in expected.items():
+            key_s = str(key)
+            if not key_s.replace("_", "").isalnum():
+                raise ValueError(f"invalid extras key: {key_s!r}")
+            keys.append((key_s, str(value)))
+        if not keys:
+            return 0
+        task_s = str(task)
+        clauses = []
+        params: list[Any] = [task_s]
+        for key_s, value in keys:
+            expr = f"json_extract(extras, '$.{key_s}')"
+            clauses.append(f"({expr} IS NOT NULL AND {expr} != ?)")
+            params.append(value)
+        sql = (
+            f"SELECT COUNT(*) FROM tasks WHERE task=? AND status=? AND ("
+            + " OR ".join(clauses) + ")"
+        )
+        params.insert(1, STATUS_DONE)
+        try:
+            with self._mu:
+                row = self._conn.execute(sql, params).fetchone()
+            return int(row[0]) if row else 0
+        except sqlite3.Error:
+            pass
+        count = 0
+        for _key, _task, status, _sec, _err, extras_json in self.iter_task_rows(
+            [task_s], include_extras=True
+        ):
+            if status != STATUS_DONE:
+                continue
+            try:
+                data = json.loads(extras_json or "{}")
+            except (TypeError, ValueError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            if any(
+                data.get(key_s) not in (None, value)
+                for key_s, value in keys
+            ):
+                count += 1
+        return count
 
     def summary(self) -> dict[str, Any]:
         with self._mu:
