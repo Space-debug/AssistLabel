@@ -73,6 +73,8 @@ depth:
   half: true                   # SAM3-only bf16 weights; DA3 keeps fp32 weights and runs full fp32 by default
   # autocast: false            # optional bf16 autocast for DA3 backbone (faster, loses numerical precision)
   # tf32: false                # optional TF32 for fp32 DA3 layers (faster, loses numerical precision)
+  # fusion: false              # optional ImageNet-Pseudo style fusion: da3-mono-L detail + da3-metric-L metric scale
+  # mono_model: da3-mono-L     # mono model key when fusion: true
   # batch_size: 4              # GPU batch; omitted = auto (>=70GB:32, >=40GB:16, >=20GB:8, else 4/2)
   # process_res: 504           # DA3 processing resolution (longest edge)
   # prefetch: 4                # buffered items ahead of GPU; omitted = auto (8-32 on >=16 cores)
@@ -273,19 +275,14 @@ def _prefetch_weights(cfg: "RunConfig", task_list: list[str]) -> None:
         registry = ModelRegistry.load()
     except Exception:  # noqa: BLE001
         return
-    for task in task_list:
-        if task == "depth":
-            model_key = cfg.depth.model
-        elif task == "detect":
-            model_key = cfg.detect.model
-        else:
-            continue
+
+    def _prefetch_one(model_key: str) -> None:
         try:
             spec = registry.get(model_key)
         except KeyError:
-            continue
+            return
         if spec.provider.startswith("mock"):
-            continue
+            return
         try:
             if spec.provider in _FILE_BASED_PROVIDERS:
                 mod = importlib.import_module(_FILE_BASED_PROVIDERS[spec.provider])
@@ -302,6 +299,14 @@ def _prefetch_weights(cfg: "RunConfig", task_list: list[str]) -> None:
             console.print(
                 f"[yellow]Weight prefetch skipped for {model_key}: {exc}[/]"
             )
+
+    for task in task_list:
+        if task == "depth":
+            _prefetch_one(cfg.depth.model)
+            if getattr(cfg.depth, "fusion", False):
+                _prefetch_one(cfg.depth.mono_model)
+        elif task == "detect":
+            _prefetch_one(cfg.detect.model)
 
 
 def _run_multi_gpu(

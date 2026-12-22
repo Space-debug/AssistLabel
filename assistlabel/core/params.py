@@ -34,6 +34,9 @@ def _depth_params_hash(cfg: Any) -> str:
     jpeg_scale = getattr(cfg.depth, "jpeg_decode_scale", 1)
     if jpeg_scale != 1:
         data["jpeg_decode_scale"] = jpeg_scale
+    if getattr(cfg.depth, "fusion", False):
+        data["fusion"] = True
+        data["mono_model"] = cfg.depth.mono_model
     return hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
 
 

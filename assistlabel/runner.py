@@ -4544,6 +4544,8 @@ def _depth_extra_params(cfg: RunConfig) -> dict[str, Any]:
         "compile_mode": cfg.depth.compile_mode,
         "autocast": cfg.depth.autocast,
         "tf32": cfg.depth.tf32,
+        "fusion": cfg.depth.fusion,
+        "mono_model": cfg.depth.mono_model,
     }
 
 

@@ -28,6 +28,7 @@ pip install imagecodecs   # 或 pip install -e ".[png]"
 assistlabel models check
 assistlabel models download sam3           # SAM3 ~3.4GB（默认检测引擎）
 assistlabel models download da3-metric-L   # DA3 米制深度 ~1.3GB（默认深度引擎）
+assistlabel models download da3-mono-L     # 可选：深度融合用 DA3 相对深度 ~1.3GB
 ```
 
 > 依赖约束以 `pyproject.toml` 为单一事实源：`depth` / `detect` / `da3` / `ms` / `dev`
@@ -132,6 +133,8 @@ depth:
   half: true                     # 仅 SAM3 的 bf16 权重；DA3 固定 fp32 权重，默认全 fp32 计算
   # autocast: false              # 可选 DA3 backbone bf16 autocast（更快，但数值精度略降；默认关闭）
   # tf32: false                  # 可选 DA3 fp32 层 TF32（更快，但数值精度略降；默认关闭）
+  # fusion: false                # 可选 ImageNet-Pseudo 式双模型融合：da3-mono-L 细节 + da3-metric-L 尺度
+  # mono_model: da3-mono-L       # fusion: true 时使用的单目相对深度模型（注册表 key）
   # batch_size: 4                # GPU 批量；省略时按显存自动（≥70GB→32，≥40GB→16，≥20GB→8，≥8GB→4，否则 2）
   # process_res: 504             # DA3 处理分辨率（最长边；提高更精细但更慢/更占显存）
   # prefetch: 4                  # 预取队列深度；省略时高核数自动用 8-32
@@ -516,6 +519,18 @@ TF32 ~23.9ms/img（TF32 相对差 ~0.008%）。这些开关已纳入 `depth_para
 `uint16 mm` 舍入量化误差 ≤0.5mm、最大 65.535m（超出截断）；计算分辨率为
 `process_res=504` 后双线性上采样回原图，这是输出格式/模型原生处理分辨率，不是
 隐藏的精度降级开关。
+
+**可选双模型融合（ImageNet-Pseudo 方式）**：`depth.fusion: true`（默认
+`mono_model: da3-mono-L`）同时加载 `da3-metric-L` 与 `da3-mono-L`。每张图用 metric
+深度作为米制尺度参考，对 mono 深度做逐图鲁棒仿射拟合 `label = a * mono + b`
+（确定性 Tukey biweight IRLS，最多 16384 个有效像素采样，metric/mono 同像素无效则输出
+0），再把 `a,b` 应用到全分辨率 mono 深度得到最终米制深度：细节来自 mono，尺度/平移
+来自 metric，无需相机内参。吞吐优化：两个模型共享一次 CPU 预处理、一次 H2D/归一化、
+在 GPU 上完成拟合与融合、只做一次 pinned D2H；`autocast`/`tf32`/`compile` 精度与加速
+开关对两个模型一致生效。A100 80GB 128 张 1080p 实测（全 fp32、batch auto）：
+单 `da3-metric-L` 52.8ms/img（18.9 img/s），双模型融合 100.5ms/img（10.0 img/s，
+约 1.9×；较两个独立引擎节省重复预处理/传输开销）。启用融合时需额外下载
+`da3-mono-L` 权重；`fusion` 与 `mono_model` 已纳入 `depth_params_hash`。
 
 其他已在引擎内启用的优化：DA3 预处理改用 cv2/torch 直接实现（跳过 PIL/ToTensor
 往返，实测快约 3-5 倍）、预分配 fp32 batch 并原地归一化（减少 3 份全量临时数组）、

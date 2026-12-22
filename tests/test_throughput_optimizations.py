@@ -330,3 +330,48 @@ def test_depth_default_is_full_fp32_and_hashed(tmp_path):
     })
     assert _depth_params_hash(ac) != base_hash
     assert _depth_params_hash(tf) != base_hash
+
+
+def test_depth_fusion_config_hash_and_extras(tmp_path):
+    from assistlabel.core.params import _depth_params_hash
+
+    raw = tmp_path / "raw"
+    raw.mkdir(exist_ok=True)
+    base_dict = {
+        "dataset": {"image_dir": str(raw), "out_dir": str(tmp_path / "out")},
+        "tasks": ["depth"],
+        "depth": {"model": "mock-depth"},
+    }
+    default = RunConfig.model_validate(base_dict)
+    assert default.depth.fusion is False
+    assert default.depth.mono_model == "da3-mono-L"
+    assert R._depth_extra_params(default)["fusion"] is False
+    assert "mono_model" in R._depth_extra_params(default)
+
+    fused = RunConfig.model_validate({
+        **base_dict,
+        "depth": {"model": "mock-depth", "fusion": True},
+    })
+    assert _depth_params_hash(fused) != _depth_params_hash(default)
+    extras = R._depth_extra_params(fused)
+    assert extras["fusion"] is True and extras["mono_model"] == "da3-mono-L"
+
+
+def test_metric_mono_robust_affine_fusion_math():
+    torch = pytest.importorskip("torch")
+    from assistlabel.engines.depth_anything3 import _fuse_metric_mono_depth
+
+    torch.manual_seed(0)
+    true = torch.linspace(1.0, 20.0, 64).reshape(1, 8, 8)
+    mono = 2.0 * true + 3.0
+    metric = true + 0.05 * torch.randn_like(true)
+    metric[0, 0, 0] = 0.0          # invalid metric -> invalid fused
+    mono[0, 0, 1] = -1.0           # invalid mono -> invalid fused
+    metric[0, 1, :] = 100.0        # outliers must not skew the robust fit
+    fused = _fuse_metric_mono_depth(metric, mono, torch)
+    assert fused.shape == true.shape
+    assert float(fused[0, 0, 0]) == 0.0 and float(fused[0, 0, 1]) == 0.0
+    # Fused detail stays on the metric scale despite the outlier row.
+    err = float((fused[0, 2:, 1:] - true[0, 2:, 1:]).abs().mean())
+    assert err < 0.05
+    assert float(fused[0, 4, 4]) == pytest.approx(float(true[0, 4, 4]), rel=0.02)

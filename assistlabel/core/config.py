@@ -87,6 +87,18 @@ class DepthCfg(BaseModel):
         description="Allow TF32 matmul/cuDNN ops for fp32 DA3 layers (faster, "
         "lower precision). Default false keeps full fp32 math.",
     )
+    fusion: bool = Field(
+        default=False,
+        description="Optional ImageNet-Pseudo style dual-model fusion: metric "
+        "depth model supplies per-image robust affine scale/shift, mono model "
+        "supplies detailed relative depth (label = a * mono + b). Default "
+        "false keeps single-model output.",
+    )
+    mono_model: str = Field(
+        default="da3-mono-L",
+        description="Registry key of the relative-depth mono model used when "
+        "depth.fusion is enabled.",
+    )
     batch_size: int = Field(default=4, ge=1, description="Images per GPU batch")
     process_res: int = Field(
         default=504, ge=64, le=4096,

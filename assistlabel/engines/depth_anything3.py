@@ -17,6 +17,7 @@ resolved ModelScope-first like every other engine.
 
 from __future__ import annotations
 
+import math
 import os
 import types
 from typing import Any
@@ -58,6 +59,105 @@ def _cudnn_benchmark_enabled() -> bool:
     """
     value = os.environ.get("ASSISTLABEL_CUDNN_BENCHMARK", "").strip().lower()
     return value in ("1", "true", "yes", "on")
+
+
+def _robust_affine_fit(x: Any, y: Any, torch: Any) -> tuple[float, float] | None:
+    """Fit ``y ≈ a*x + b`` with deterministic Tukey-biweight IRLS.
+
+    Used by ImageNet-Pseudo style mono+metric fusion: metric supplies the
+    real scale/shift, mono keeps its per-pixel detail. Returns ``None`` when
+    the fit is degenerate (too few/constant pixels).
+    """
+    n = int(x.numel())
+    if n < 16:
+        return None
+    eps = 1e-12
+    w = torch.ones_like(x)
+    a_t = b_t = None
+    for _ in range(3):
+        sw = w.sum()
+        if not bool(torch.isfinite(sw)) or float(sw) <= eps:
+            return None
+        mx = (w * x).sum() / sw
+        my = (w * y).sum() / sw
+        dx = x - mx
+        dy = y - my
+        var = (w * dx * dx).sum()
+        cov = (w * dx * dy).sum()
+        if not bool(torch.isfinite(var)) or float(var) <= eps:
+            return None
+        a_t = cov / var
+        b_t = my - a_t * mx
+        if not (
+            bool(torch.isfinite(a_t)) and bool(torch.isfinite(b_t))
+        ):
+            return None
+        resid = y - (a_t * x + b_t)
+        med = torch.median(resid)
+        mad = torch.median(torch.abs(resid - med))
+        scale = mad * 1.4826
+        if not bool(torch.isfinite(scale)) or float(scale) <= 1e-9:
+            break
+        # Tukey biweight (c=4.685) converges in ~2 iterations even with a
+        # sizeable outlier fraction (sky/far pixels etc.).
+        u = torch.abs(resid - med) / (4.685 * scale)
+        w = torch.where(
+            u < 1.0, (1.0 - u * u) ** 2, torch.zeros_like(u)
+        )
+    if a_t is None or b_t is None:
+        return None
+    a, b = float(a_t), float(b_t)
+    if not (math.isfinite(a) and math.isfinite(b)) or a <= 0.0:
+        return None
+    return a, b
+
+
+def _fuse_metric_mono_depth(
+    metric: Any, mono: Any, torch: Any, *, max_samples: int = 16384
+) -> Any:
+    """ImageNet-Pseudo style per-image robust affine mono→metric fusion.
+
+    ``label = a * mono + b``: every pixel keeps mono detail while ``(a, b)``
+    are fitted robustly against metric depth per image. Pixels invalid in
+    either source (or producing <=0) become 0 (invalid convention).
+    """
+    if tuple(metric.shape) != tuple(mono.shape):
+        raise EngineError(
+            "depth fusion expects matching metric/mono shapes, got "
+            f"{tuple(metric.shape)} vs {tuple(mono.shape)}"
+        )
+    out = torch.zeros_like(metric, dtype=torch.float32)
+    for i in range(int(metric.shape[0])):
+        m = metric[i].float()
+        u = mono[i].float()
+        valid = (
+            torch.isfinite(m) & (m > 0)
+            & torch.isfinite(u) & (u > 0)
+        )
+        x = u[valid]
+        y = m[valid]
+        count = int(x.numel())
+        if count < 16:
+            out[i] = torch.where(valid, m, torch.zeros_like(m))
+            continue
+        if count > max_samples:
+            idx = torch.linspace(
+                0, count - 1, max_samples, device=x.device, dtype=torch.float64
+            ).round().long()
+            x = x[idx]
+            y = y[idx]
+        fit = _robust_affine_fit(x, y, torch)
+        if fit is None:
+            fused = m
+        else:
+            a, b = fit
+            fused = a * u + b
+        out[i] = torch.where(
+            valid & torch.isfinite(fused) & (fused > 0),
+            fused.float(),
+            torch.zeros_like(m),
+        )
+    return out
 
 
 def _nearest_multiple(x: int, p: int = PATCH_SIZE) -> int:
@@ -320,6 +420,48 @@ class DepthAnything3Engine(BaseEngine):
         self._norm_affine: tuple[object, object, int] | None = None
         self._autocast = False
         self._tf32 = False
+        self._fusion = False
+        self._mono_model = None
+        self._mono_forward = None
+        self._mono_hf_id: str | None = None
+
+    def _build_forward(self, api_model: Any) -> Any:
+        """Build the forward callable for one DA3 API model.
+
+        Preserves the configured compute precision (full fp32 by default,
+        optional bf16 autocast) and wraps torch.compile when enabled.
+        """
+        torch = self._torch
+        if self._autocast:
+            forward = api_model.forward
+        else:
+            def _fp32_forward(
+                image, extrinsics=None, intrinsics=None,
+                export_feat_layers=None, infer_gs=False,
+                use_ray_pose=False, ref_view_strategy="saddle_balanced",
+            ):
+                layers = (
+                    export_feat_layers if export_feat_layers is not None else []
+                )
+                with torch.no_grad(), torch.autocast(
+                    device_type=image.device.type, enabled=False
+                ):
+                    return api_model.model(
+                        image, extrinsics, intrinsics, layers, infer_gs,
+                        use_ray_pose, ref_view_strategy,
+                    )
+
+            forward = _fp32_forward
+        if compile_setting(self.params, _compile_enabled()):
+            configure_compile_cache()
+            compiler = getattr(torch, "compile", None)
+            if compiler is not None:
+                forward = _CompiledDa3Forward(
+                    api_model, compiler,
+                    mode=compile_mode_setting(self.params),
+                    autocast=self._autocast,
+                )
+        return forward
 
     def load(self, device: str = "cuda", half: bool = False, source: str = "auto") -> None:
         try:
@@ -332,6 +474,7 @@ class DepthAnything3Engine(BaseEngine):
         self.device = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
         self._autocast = bool(self.params.get("autocast", False))
         self._tf32 = bool(self.params.get("tf32", False))
+        self._fusion = bool(self.params.get("fusion", False))
         if self.device == "cuda":
             # cuDNN autotuning is opt-in: its first-call algorithm search on
             # this model is very slow / memory hungry (see helper docstring).
@@ -362,48 +505,55 @@ class DepthAnything3Engine(BaseEngine):
         self._norm_affine = None
         self._use_inline_preprocess()
         self._install_per_view_sky()
-        if self._autocast:
-            self._forward = self._model.forward
-        else:
-            api_model = self._model
-
-            def _fp32_forward(
-                image, extrinsics=None, intrinsics=None,
-                export_feat_layers=None, infer_gs=False,
-                use_ray_pose=False, ref_view_strategy="saddle_balanced",
-            ):
-                layers = (
-                    export_feat_layers if export_feat_layers is not None else []
-                )
-                with torch.no_grad(), torch.autocast(
-                    device_type=image.device.type, enabled=False
-                ):
-                    return api_model.model(
-                        image, extrinsics, intrinsics, layers, infer_gs,
-                        use_ray_pose, ref_view_strategy,
-                    )
-
-            self._forward = _fp32_forward
+        self._forward = self._build_forward(self._model)
         needed = (
             "input_processor", "_prepare_model_inputs", "_normalize_extrinsics",
             "_convert_to_prediction", "_align_to_input_extrinsics_intrinsics",
             "forward",
         )
         self._inline_ready = all(hasattr(self._model, name) for name in needed)
-        if compile_setting(self.params, _compile_enabled()):
-            configure_compile_cache()
-            compiler = getattr(torch, "compile", None)
-            if compiler is not None:
-                self._forward = _CompiledDa3Forward(
-                    self._model, compiler,
-                    mode=compile_mode_setting(self.params),
-                    autocast=self._autocast,
-                )
+        self._mono_model = None
+        self._mono_forward = None
+        self._mono_hf_id = None
+        if self._fusion:
+            mono_key = str(self.params.get("mono_model") or "da3-mono-L")
+            from ..core.registry import ModelRegistry
 
-    def _install_per_view_sky(self) -> None:
+            try:
+                mspec = ModelRegistry.load().get(mono_key)
+            except KeyError as exc:
+                raise EngineError(
+                    f"{self.name}: depth.fusion mono_model '{mono_key}' is not "
+                    "in the model registry"
+                ) from exc
+            if mspec.provider != "depth_anything3":
+                raise EngineError(
+                    f"{self.name}: depth.fusion mono_model '{mono_key}' must be "
+                    "a DA3 model"
+                )
+            if mspec.hf_id == self.hf_id:
+                raise EngineError(
+                    f"{self.name}: depth.fusion requires mono_model different "
+                    f"from depth.model ({self.hf_id})"
+                )
+            mono_resolved = hub.resolve_model_dir_files(
+                mspec.hf_id, mspec.ms_id, REQUIRED_FILES,
+                source=source, revision=mspec.revision,
+            )
+            mono_from = mono_resolved or mspec.hf_id
+            self._mono_model = DepthAnything3.from_pretrained(
+                mono_from,
+                local_files_only=mono_resolved is not None,
+            ).to(self.device).eval()
+            self._install_per_view_sky(self._mono_model)
+            self._mono_hf_id = mspec.hf_id
+            self._mono_forward = self._build_forward(self._mono_model)
+
+    def _install_per_view_sky(self, api_model: Any = None) -> None:
         """Make DA3's mono-sky fill independent per image in a batch."""
+        api_model = self._model if api_model is None else api_model
         try:
-            inner = self._model.model
+            inner = api_model.model
             original = inner._process_mono_sky_estimation
         except AttributeError:
             return
@@ -554,15 +704,19 @@ class DepthAnything3Engine(BaseEngine):
                 import cv2
 
                 d = cv2.resize(d, (w, h), interpolation=cv2.INTER_LINEAR)
+            meta = {
+                "model": self.hf_id,
+                "dtype": (
+                    "fp32-weights/bf16-autocast"
+                    if self._autocast else "fp32"
+                ) + ("+tf32" if self._tf32 else ""),
+            }
+            if self._fusion:
+                meta["fusion"] = "mono-metric-robust-affine"
+                meta["mono_model"] = self._mono_hf_id
             out: DepthResult = {
                 "depth_m": d,
-                "meta": {
-                    "model": self.hf_id,
-                    "dtype": (
-                        "fp32-weights/bf16-autocast"
-                        if self._autocast else "fp32"
-                    ) + ("+tf32" if self._tf32 else ""),
-                },
+                "meta": meta,
             }
             if not resize:
                 # Caller upsamples in its write workers (keeps the full-res
@@ -624,6 +778,65 @@ class DepthAnything3Engine(BaseEngine):
         imgs.div_(255.0).sub_(mean).div_(std)
         return imgs
 
+    def _extract_depth_tensor(self, raw: Any, n_images: int) -> Any:
+        """Extract a GPU float32 ``(N, H, W)`` depth tensor from DA3 raw output."""
+        torch = self._torch
+        depth = (
+            raw.get("depth") if hasattr(raw, "get")
+            else getattr(raw, "depth", None)
+        )
+        if torch is None or not torch.is_tensor(depth):
+            return None
+        d = depth
+        if d.dim() == 5 and int(d.shape[0]) == 1:
+            d = d.squeeze(0)
+        if d.dim() == 4:
+            if int(d.shape[0]) == 1:
+                d = d.squeeze(0)
+            elif int(d.shape[-1]) == 1:
+                d = d.squeeze(-1)
+        if d.dim() == 4 and int(d.shape[-1]) == 1:
+            d = d.squeeze(-1)
+        if d.dim() != 3 or int(d.shape[0]) != int(n_images):
+            return None
+        return d.float()
+
+    def _run_fusion_batch(
+        self, imgs, ex_t_norm, in_t, sizes, *, resize: bool = True
+    ) -> list[DepthResult]:
+        """Run metric + mono DA3 models on shared preprocessed input and fuse.
+
+        The two models share one CPU preprocess, one H2D/normalization pass,
+        and one pinned D2H transfer; fusion (robust affine ``a*mono + b``) runs
+        on GPU so GPU stays busy without intermediate host round-trips.
+        """
+        torch = self._torch
+        if self._mono_model is None or self._mono_forward is None:
+            raise EngineError(
+                f"{self.name}: depth.fusion mono model is not loaded"
+            )
+        primary = self._forward or self._model.forward
+        raw_metric = primary(
+            imgs, ex_t_norm, in_t, [], False, False, "saddle_balanced"
+        )
+        metric = self._extract_depth_tensor(raw_metric, len(sizes))
+        del raw_metric
+        raw_mono = self._mono_forward(
+            imgs, ex_t_norm, in_t, [], False, False, "saddle_balanced"
+        )
+        mono = self._extract_depth_tensor(raw_mono, len(sizes))
+        del raw_mono
+        if metric is None or mono is None:
+            raise EngineError(
+                f"{self.name}: depth fusion expected raw (1,N,H,W) tensors"
+            )
+        fused = _fuse_metric_mono_depth(metric, mono, torch)
+        del metric, mono
+        arrays = self._depth_to_cpu_arrays(fused)
+        del fused
+        pred = types.SimpleNamespace(depth=arrays)
+        return self._format_results(pred, sizes, resize=resize)
+
     def _run_model_batch(
         self, batch, extrinsics, intrinsics, sizes, *, resize: bool = True
     ) -> list[DepthResult]:
@@ -646,6 +859,10 @@ class DepthAnything3Engine(BaseEngine):
         ex_t_norm = model._normalize_extrinsics(
             ex_t.clone() if ex_t is not None else None
         )
+        if self._fusion:
+            return self._run_fusion_batch(
+                imgs, ex_t_norm, in_t, sizes, resize=resize
+            )
         forward = self._forward or model.forward
         raw = forward(
             imgs, ex_t_norm, in_t, [], False, False, "saddle_balanced"
@@ -758,5 +975,9 @@ class DepthAnything3Engine(BaseEngine):
         self._norm_affine = None
         self._autocast = False
         self._tf32 = False
+        self._fusion = False
+        self._mono_model = None
+        self._mono_forward = None
+        self._mono_hf_id = None
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()
