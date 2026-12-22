@@ -1,6 +1,6 @@
 """Image discovery, content hashing and output-path conventions.
 
-Output layout (per PLAN.md):
+Output layout:
 
     out_dir/
       manifest.jsonl

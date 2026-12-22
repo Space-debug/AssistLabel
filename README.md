@@ -7,8 +7,6 @@
 - **语义分割**：实例掩码写入 COCO（polygon/RLE），`assistlabel viz` 可按类别上色生成 `semantic_viz/`
 - **断点续跑**：manifest.jsonl 驱动，中断后重跑自动跳过已完成图像
 
-设计文档见 [PLAN.md](PLAN.md)，迭代计划见 [IMPROVEMENTS.md](IMPROVEMENTS.md)。
-
 ---
 
 ## 1. 安装

@@ -1,5 +1,5 @@
-"""Tests for IMPROVEMENTS.md items: P0-1 nested path collisions, P0-2 non-ASCII
-paths, P0-3 manifest lock, P2-3 stale detection, P2-5 depth sentinel."""
+"""Regression tests: P0-1 nested path collisions, P0-2 non-ASCII paths,
+P0-3 manifest lock, P2-3 stale detection, P2-5 depth sentinel."""
 
 import json
 from pathlib import Path
