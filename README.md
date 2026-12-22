@@ -143,7 +143,7 @@ depth:
   png_compression: 1             # PNG 压缩级别：0 最快/最大，1 平衡默认，9 最小/最慢
   # png_strategy: auto           # auto/default/filtered/rle/huffman/fixed（auto 按深度图平滑度自适应）
   # jpeg_decode_scale: 1         # 仅 depth JPEG 降分辨率解码：1(默认全分辨率)/2/4/8/auto（实测加速但深度约 1% 误差；输出尺寸仍为原图）
-  # compile: auto                # false/true/auto（默认 auto：待处理 ≥5000 图时启用；None=ASSISTLABEL_COMPILE 环境变量；缓存持久化）
+  # compile: false               # false(default)/true/auto（DA3 实测无稳态加速且首次编译 +16~18s，默认关闭；auto ≥5000 图）
   # compile_mode: default      # torch.compile 模式（ASSISTLABEL_COMPILE_MODE；如 reduce-overhead）
 
 detect:
@@ -499,7 +499,7 @@ assistlabel help models download  # 多级子命令
 | `tf32` | false | 是否对 DA3 fp32 层启用 TF32；默认 false，`true` 更快但数值精度略降 |
 | `prefetch` | 4 | 磁盘慢（机械盘/网络盘）时调大，解码彻底不挡 GPU |
 | `prefetch_workers` | 2 | 并行解码/预处理线程；省略时按 CPU/内存自动（cap 16，≥64 核 32，`ASSISTLABEL_MAX_WORKERS` 覆盖，4K PNG 解码可达 ~200ms/张） |
-| `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；低核数 CPU 可降为 2；省略时按 `min(cap, max(2, cpu//2))` 自动（≥64 核 cap 32），多线程时 OpenCV 内部线程自动降为 1 |
+| `write_workers` | 4 | PNG 压缩/写盘是 CPU 侧主要开销；省略时高核自动：≤2.5MP（1080p 及以下）取 `min(8, cpu//2)` 避免与推理线程争用，>2.5MP（4K）按 `min(cap, max(2, cpu//2))`（≥64 核 cap 32）；多线程时 OpenCV 内部线程自动降为 1 |
 | `png_compression` | 1 | 0 最快但文件大 6-7 倍；1 平衡（推荐）；9 很慢 |
 
 自动 worker 数基于 `available_cpu_count()`：Linux 下优先 `os.sched_getaffinity(0)`，
@@ -519,6 +519,17 @@ TF32 ~23.9ms/img（TF32 相对差 ~0.008%）。这些开关已纳入 `depth_para
 `uint16 mm` 舍入量化误差 ≤0.5mm、最大 65.535m（超出截断）；计算分辨率为
 `process_res=504` 后双线性上采样回原图，这是输出格式/模型原生处理分辨率，不是
 隐藏的精度降级开关。
+
+**depth 路径 CPU/IO 优化（3.6.1）**：推荐安装 `imagecodecs`（`pip install
+imagecodecs` 或 `pip install -e ".[png]"`，`png_backend: auto` 自动启用）：1080p
+16-bit 深度 PNG 写盘约 cv2 59.9ms → imagecodecs 41.8ms/张（文件大小相近，写盘 CPU
+约 -30%）；1080p 及以下默认 write_workers 自适应为 8（2048×1080p 实测默认 32 workers
+8.42→8.00ms/img），4K 保持高并发；SQLite `mark_many` 移到 manifest 后台线程并限制
+积压（避免每批阻塞主线程/GPU 空窗）；DA3 `depth.compile` 默认改为 `false`（实测
+无稳态加速且首次编译增加 16~18s）。A100 80GB 2048 张 1080p 实测整条 depth 流水线：
+全 fp32 **47.30ms/img（21.1 img/s）**、fp32+TF32 **11.86ms/img（84.3 img/s）**、
+bf16+TF32 **7.73ms/img（129.4 img/s）**；bf16+TF32 较优化前 8.42ms/img（118.8 img/s）
+约 **+9%**，`verify --deep` 通过。
 
 **可选双模型融合（ImageNet-Pseudo 方式）**：`depth.fusion: true`（默认
 `mono_model: da3-mono-L`）同时加载 `da3-metric-L` 与 `da3-mono-L`。每张图用 metric

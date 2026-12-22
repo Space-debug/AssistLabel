@@ -36,7 +36,8 @@ def test_detect_input_size_is_optional_and_hashed(tmp_path):
     assert default.detect.fast_preprocess is False
     # Default auto compile: enabled automatically when enough images.
     assert default.detect.compile == "auto"
-    assert default.depth.compile == "auto"
+    # DA3 compile has no steady speedup + adds compile startup: default off.
+    assert default.depth.compile is False
 
     sized = _cfg(tmp_path, input_size=896)
     assert sized.detect.input_size == 896
@@ -375,3 +376,19 @@ def test_metric_mono_robust_affine_fusion_math():
     err = float((fused[0, 2:, 1:] - true[0, 2:, 1:]).abs().mean())
     assert err < 0.05
     assert float(fused[0, 4, 4]) == pytest.approx(float(true[0, 4, 4]), rel=0.02)
+
+
+def test_depth_write_workers_low_res_and_async_marks(tmp_path):
+    from assistlabel.runner import _effective_write_workers
+    from assistlabel.core.config import DepthCfg
+
+    cfg = DepthCfg()
+    cpu = R._cpu_budget(1.0)
+    # 1080p-class images use a small writer pool to avoid GIL/CPU contention.
+    assert _effective_write_workers(cfg, avg_pixels=1920 * 1080) == max(
+        2, min(8, R.max_auto_workers(cpu), cpu // 2)
+    )
+    # 4K keeps the high-core fan-out.
+    assert _effective_write_workers(cfg, avg_pixels=3840 * 2160) == max(
+        2, min(R.max_auto_workers(cpu), cpu // 2)
+    )

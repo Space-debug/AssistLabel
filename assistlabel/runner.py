@@ -162,22 +162,29 @@ def _cpu_budget(cpu_divisor: float = 1.0) -> int:
 
 
 def _effective_write_workers(
-    depth_or_detect_cfg: Any, *, detect: bool = False, cpu_divisor: float = 1.0
+    depth_or_detect_cfg: Any, *, detect: bool = False, cpu_divisor: float = 1.0,
+    avg_pixels: float | None = None,
 ) -> int:
-    """Explicit write_workers wins; otherwise scale with CPU cores.
+    """Explicit write_workers wins; otherwise scale with CPU cores and image size.
 
     Depth PNG encoding is CPU-bound and benefits from many cores (cap 16,
-    measured 4K PNG throughput +30% on a 128-core host). Detect fragment
-    encoding is light and Python/GIL-heavy: more writer threads contend with
-    the main inference thread (measured 2 workers 3.32s vs 16 workers 3.51s),
-    so detect keeps its configured default of 2. ``ASSISTLABEL_CPU_SHARDS``
-    divides the CPU budget across parallel shard processes.
+    measured 4K PNG throughput +30% on a 128-core host). At ~1080p with the
+    fast imagecodecs backend/compiled-TF32 GPU, 8 writers already keep up
+    (measured 2048×1080p: 8 writers 125 img/s vs 32 writers 119 img/s) while
+    reducing GIL/CPU contention with the inference thread; larger images
+    (>2.5MP, e.g. 4K) keep the high-core fan-out. Detect fragment encoding is
+    light and Python/GIL-heavy: more writer threads contend with the main
+    inference thread (measured 2 workers 3.32s vs 16 workers 3.51s), so detect
+    keeps its configured default of 2. ``ASSISTLABEL_CPU_SHARDS`` divides the
+    CPU budget across parallel shard processes.
     """
     if "write_workers" in getattr(depth_or_detect_cfg, "model_fields_set", set()):
         return max(1, int(depth_or_detect_cfg.write_workers))
     if detect:
         return max(1, int(depth_or_detect_cfg.write_workers))
     cpu = _cpu_budget(cpu_divisor)
+    if avg_pixels is not None and avg_pixels <= 2_500_000:
+        return max(2, min(8, max_auto_workers(cpu), cpu // 2))
     return max(2, min(max_auto_workers(cpu), cpu // 2))
 
 
@@ -1382,8 +1389,19 @@ class _DepthPhase:
         self.batch_size = _effective_depth_batch_size(
             cfg.depth, engine, self.preprocess_mode
         )
+        avg_pixels: float | None = None
+        if images:
+            sample: list[int] = []
+            step = max(1, len(images) // 32)
+            for path in images[::step][:32]:
+                wh = image_dimensions(path)
+                if wh:
+                    sample.append(int(wh[0]) * int(wh[1]))
+            if sample:
+                sample.sort()
+                avg_pixels = float(sample[len(sample) // 2])
         self.write_workers = _effective_write_workers(
-            cfg.depth, cpu_divisor=cpu_divisor
+            cfg.depth, cpu_divisor=cpu_divisor, avg_pixels=avg_pixels
         )
         self.prefetch, self.prefetch_workers = _effective_depth_prefetch(
             cfg.depth, self.preprocess_mode, images, cpu_divisor=cpu_divisor
@@ -1419,6 +1437,7 @@ class _DepthPhase:
             max_workers=1, thread_name_prefix="assistlabel-depth-manifest",
         )
         self._manifest_fut: Future | None = None
+        self._mark_futs: deque[Future] = deque()
         # Allow several batches of writes in flight (not just one): with
         # batch_size 4 only 4 PNG encoders ran at a time even when
         # write_workers=8, and the main thread waited ~20ms per batch for the
@@ -1458,13 +1477,17 @@ class _DepthPhase:
                 )
                 for path, ok, err, extra in deferred_marks
             ]
-            try:
-                self.manifest.mark_many(marks)
-            except Exception:
-                # Batch transaction failed: fall back to individual marks so
-                # non-fatal bookkeeping errors do not hide a good output file.
-                for path, task, status, extra in marks:
-                    self.manifest.mark(path, task, status, **extra)
+            # SQLite mark_many is small but runs on the critical path while the
+            # GPU is idle; run it behind the manifest thread. Writes are already
+            # durable on disk, and crash-before-mark just means a safe replay.
+            self._mark_futs.append(
+                self.manifest_pool.submit(self._apply_depth_marks, marks)
+            )
+            # Bound queued transactions and surface any earlier mark error.
+            while self._mark_futs and (
+                len(self._mark_futs) > 8 or self._mark_futs[0].done()
+            ):
+                self._mark_futs.popleft().result()
         self.progress.advance(self.pid, n)
         if self.phase_failed:
             self.progress.update(
@@ -1473,6 +1496,19 @@ class _DepthPhase:
         # throttled: save() rewrites the whole manifest, so per-batch saves are
         # O(N^2) on large datasets. Crash-safe final save happens in run_pipeline.
         self._schedule_manifest_save()
+
+    def _apply_depth_marks(self, marks: list[tuple]) -> None:
+        try:
+            self.manifest.mark_many(marks)
+        except Exception:
+            # Batch transaction failed: fall back to individual marks so
+            # non-fatal bookkeeping errors do not hide a good output file.
+            for path, task, status, extra in marks:
+                self.manifest.mark(path, task, status, **extra)
+
+    def _wait_marks(self) -> None:
+        while self._mark_futs:
+            self._mark_futs.popleft().result()
 
     def _schedule_manifest_save(self) -> None:
         """Persist the manifest in the background without piling up tasks."""
@@ -1673,6 +1709,7 @@ class _DepthPhase:
             drain_exc: BaseException | None = None
             try:
                 self._drain()
+                self._wait_marks()
             except BaseException as exc:  # noqa: BLE001 - re-raised below
                 drain_exc = exc
             self.manifest_pool.shutdown(wait=True)

@@ -83,7 +83,7 @@ depth:
   png_compression: 1           # 0 fastest/largest, 1 balanced, 9 smallest/slowest
   # png_strategy: auto         # auto/default/filtered/rle/huffman/fixed (auto adapts to depth smoothness)
   # jpeg_decode_scale: 1       # depth-only JPEG reduced decode: 1 | 2 | 4 | 8 | auto (auto: best >= process_res; changes depth ~1%)
-  # compile: auto               # torch.compile: false/true/auto (auto: >=5000 pending images; default auto; None = env; cached)
+  # compile: false              # torch.compile: false(default)/true/auto (DA3 实测无稳态收益，默认关闭；auto ≥5000 图)
   # compile_mode: default      # torch.compile mode (ASSISTLABEL_COMPILE_MODE env; e.g. reduce-overhead)
 
 detect:

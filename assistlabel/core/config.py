@@ -153,12 +153,11 @@ class DepthCfg(BaseModel):
         return int(v)
 
     compile: bool | Literal["auto"] | None = Field(
-        default="auto",
-        description="torch.compile the DA3 inner network. Default 'auto' enables "
-        "when pending images >= threshold (default 5000, "
-        "ASSISTLABEL_COMPILE_AUTO_MIN_DEPTH); None = ASSISTLABEL_COMPILE env; "
-        "first shape compiles ~10-85s, cache persists under "
-        "~/.cache/assistlabel/torchinductor)",
+        default=False,
+        description="torch.compile the DA3 inner network. Default false: "
+        "measured no steady-state speedup for DA3 (fp32 46.55 vs 46.64ms/img, "
+        "fp32+tf32 11.30 vs 11.18ms/img) while first-batch compile adds "
+        "~16-18s; set true/'auto' only to opt in.",
     )
     compile_mode: str | None = Field(
         default=None,
