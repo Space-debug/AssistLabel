@@ -98,7 +98,7 @@ detect:
   # fuse_depth: false          # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false     # optional cv2 SAM3 preprocessing (~7x faster on 4K; verify IoU first)
   # input_size: 1008           # optional SAM3 square resolution (e.g. 896/784 faster but changes detections; default native 1008)
-  # compile: true               # torch.compile vision+model: true(default)/false/auto (auto: warm cache >=650 / cold >=2800 pending; false = strict bitwise)
+  # compile: auto               # torch.compile vision+model: false/true/auto (default auto: warm cache >=650 / cold >=2800 pending; false = strict bitwise)
   # compile_mode: default      # torch.compile mode (ASSISTLABEL_COMPILE_MODE env; e.g. reduce-overhead)
   prefetch: 2                  # decoded images kept ready ahead of the GPU
   # prefetch_workers: 2        # parallel decode threads; omitted = auto (cap 16, 32 on >=64 cores; ASSISTLABEL_MAX_WORKERS)

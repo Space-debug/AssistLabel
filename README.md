@@ -157,7 +157,7 @@ detect:
   # fuse_depth: false            # 若已有 depth PNG，将掩码内深度统计写入 COCO 标注
   # fast_preprocess: false       # 可选 cv2 快速预处理（4K 约 7x 提速；启用前先核对检测 IoU）
   # input_size: 1008             # 可选 SAM3 方形输入分辨率（须为 patch=14 的倍数；896/784 更快但会改变检测结果，默认保持原生 1008 全精度）
-  # compile: true                # false/true/auto（默认 true：强制编译稳态最快；auto：缓存热 ≥650 / 冷 ≥2800 图自适应；false=逐位严格复现；缓存持久化）
+  # compile: auto                # false/true/auto（默认 auto：缓存热 ≥650 / 冷缓存 ≥2800 图自动启用；false=逐位严格复现；缓存持久化）
   # compile_mode: default      # torch.compile 模式（ASSISTLABEL_COMPILE_MODE；如 reduce-overhead）
   prefetch: 2                    # 解码预取队列深度
   # prefetch_workers: 2          # 并行解码线程数；省略时按 CPU/内存自动（cap 16；≥64 核 32；ASSISTLABEL_MAX_WORKERS 覆盖）
@@ -621,14 +621,13 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > （`rle_encode_roi`），不再为每个对象重建整张全分辨率 bool 掩码，输出与全图
 > 编码逐字节一致。
 > SAM3 默认走无精度降级路径（跨 prompt 共享第 0 层 encoder self-attention、仅对幸存
-> query 计算 mask、fp32 权重、原生 1008 输入、非降采样预处理）；`detect.compile` 默认
-> `true`（任意规模强制编译以获得最高稳态吞吐，缓存热启动 ~14s、冷编译 ~70s，稳态
-> 82→56ms/img；小数据集总耗时可能不如 eager 快，可改 `auto` 按盈亏阈值自适应）；
-> `depth.compile` 默认 `auto`（待处理 ≥5000 图启用）。`compile: auto` 对 SAM3 detect
-> 按缓存状态自适应（热缓存 ≥650 图 / 冷缓存 ≥2800 图）；可用
-> `ASSISTLABEL_COMPILE_AUTO_MIN_DETECT` / `ASSISTLABEL_COMPILE_AUTO_MIN_DEPTH` 覆盖
-> 阈值，或用 `ASSISTLABEL_COMPILE=1/0` 全局强制开关；`compile: false` 可关闭编译用于
-> 逐位严格复现。`compile_mode` /
+> query 计算 mask、fp32 权重、原生 1008 输入、非降采样预处理）；`depth.compile` /
+> `detect.compile` 默认均为 `auto`，自动选择实际总耗时最快的路径。SAM3 detect 的
+> auto 阈值按编译缓存状态自适应：缓存已热（存在成功编译标记）时待处理 ≥650 图启用，
+> 冷缓存 ≥2800 图启用（A100 80GB 实测缓存热编译启动 ~14s、冷编译 ~70s，稳态
+> 82→56ms/img）；DA3 默认阈值 5000 图。可用 `ASSISTLABEL_COMPILE_AUTO_MIN_DETECT` /
+> `ASSISTLABEL_COMPILE_AUTO_MIN_DEPTH` 覆盖阈值，或用 `ASSISTLABEL_COMPILE=1/0`
+> 全局强制开关；`compile: false` 可关闭编译用于逐位严格复现。`compile_mode` /
 > `ASSISTLABEL_COMPILE_MODE` 指定 `default` / `reduce-overhead` / `max-autotune` 等模式
 > （建议优先 `default`），编译缓存默认持久化到 `~/.cache/assistlabel/torchinductor`
 > （可用 `TORCHINDUCTOR_CACHE_DIR` 覆盖）；SAM3 视觉编码器与 decoder、DA3 内部网络均
@@ -642,7 +641,7 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > reduce-overhead 5.69ms/img/1.39GB；SAM3（8 提示，crop_masks）eager 114.1ms/img、
 > 峰值 11.7GB → default 79.5ms/img（吞吐 +43%）/7.9GB、reduce-overhead
 > 82.0ms/img/5.16GB；首次编译约 10~85s（按 batch shape 编译，缓存命中后重跑约
-> 10~20s；默认 detect 强制编译，如需按数据集规模自动取舍可设 `auto`）。`torch.compile` 不改变权重/输入分辨率/
+> 10~20s；小数据集经 auto 自动回退 eager）。`torch.compile` 不改变权重/输入分辨率/
 > 预处理等精度设置，但浮点融合可能使极少数边界检出分数/数量略有差异（实测 DA3 平均
 > 相对误差 0.26%、p99 1.8cm；SAM3 匹配框平均 IoU 0.992、mask 像素差均值 0.047%、
 > 128 图 5 类 443→441 个边界实例），如需与 eager 逐位一致请设 `compile: false`。
@@ -657,23 +656,21 @@ POSIX 下惰性 journal 读取使用持久 fd + `os.pread` 避免逐 fragment op
 > OutputProcessor 对未使用 sky/conf 的转换并用 pinned 传输 depth（B=32 实测省约
 > 15ms/批），pinned 缓冲均在引擎卸载时释放。
 > **全精度优先默认链路与可选推理加速（A100 80GB、1080p 实图、5 类）**：默认配置
-> （`half: false`、`fast_preprocess: false`、无 `input_size` 即 1008×1008、
-> `detect.compile: true`）保持原始精度设置不变（fp32 权重、bf16 autocast、原生 1008
-> 输入、原预处理），默认编译稳态 **55.9ms/img（约 17.9 img/s）**；若设
-> `detect.compile: false`（逐位严格复现），eager 512 图实测 SAM3 detect 阶段
-> **41.9s（81.8ms/img，12.2 img/s）**，其中视觉编码器约 49ms（62%）、DETR+mask
-> decoder 约 29ms（36%）、后处理约 1ms；稳态 GPU 活跃期采样利用率 **100%**（GPU
-> 计算受限）。单卡 detect 阶段使用批次级异步流水线：下一批视觉+decoder 先在 compute
-> stream 入队，上一批 NMS/掩码后处理在 post_stream 与下一批 GPU 计算重叠，且 SAM3
-> 输入使用 pinned host 缓冲异步 H2D；512 图 1080P eager detect 阶段由 42.7s 降至
-> 41.9s，稳态 GPU 利用率由 97.6% 升至 100%，输出标注与同步路径逐项完全一致。所有会
-> 改变数值/精度的选项均显式可选，且启用后会自动进入 `detect_params_hash`，切换时旧
-> 标注会被判为 stale：
-> - `detect.compile` 默认 `true`（建议 `compile_mode: default`）：稳态 82→56ms/img
->   （约 +45%，17.9 img/s；峰值显存 18.6→10.4GB）；缓存热时每个新进程约 14s 编译加载
->   开销、首次冷编译约 70s；小数据集如需按总墙钟自动取舍可显式设 `compile: auto`
->   （热缓存 ≥650 图 / 冷缓存 ≥2800 图）。浮点融合不改变精度设置，但可能改变极少数
->   边界分数/检出（128 图 5 类 443→441），要求与 eager 逐位一致时设 `compile: false`。
+> （`half: false`、`fast_preprocess: false`、无 `input_size` 即 1008×1008、compile
+> 默认 `auto` 按实测盈亏阈值选择）保持原始精度设置不变（fp32 权重、bf16 autocast、
+> 原生 1008 输入、原预处理），512 图 eager 实测 SAM3 detect 阶段 **41.9s（81.8ms/img，
+> 12.2 img/s）**，其中视觉编码器约 49ms（62%）、DETR+mask decoder 约 29ms（36%）、
+> 后处理约 1ms；稳态 GPU 活跃期采样利用率 **100%**（GPU 计算受限）。单卡 detect 阶段
+> 使用批次级异步流水线：下一批视觉+decoder 先在 compute stream 入队，上一批 NMS/掩码
+> 后处理在 post_stream 与下一批 GPU 计算重叠，且 SAM3 输入使用 pinned host 缓冲异步
+> H2D；512 图 1080P detect 阶段由 42.7s 降至 41.9s，稳态 GPU 利用率由 97.6% 升至
+> 100%，输出标注与同步路径逐项完全一致。所有会改变数值/精度的选项
+> 均显式可选，且启用后会自动进入 `detect_params_hash`，切换时旧标注会被判为 stale：
+> - `detect.compile` 默认 `auto`（建议 `compile_mode: default`）：稳态 82→56ms/img
+>   （吞吐约 +45%，峰值显存 18.6→10.4GB），缓存热 ≥650 图 / 冷缓存 ≥2800 图自动启用，
+>   小数据集自动回退 eager 以保证总墙钟最快；缓存热时每个新进程仍有约 14s 编译加载
+>   开销，首次冷编译约 70s。浮点融合不改变精度设置，但可能改变极少数边界分数/检出，
+>   要求与 eager 逐位一致时显式设 `compile: false`（约 81.8ms/img）。
 > - `detect.input_size`（可选，须为 patch=14 的倍数，如 896/784）：896 实测 128 图
 >   detect 阶段 11.35→9.59s（约 -16%），与原生 1008 相比框匹配 IoU≥0.5 占 93.2%、
 >   匹配框平均 IoU 0.872、平均分数差 0.030；属于降精度加速项，默认不启用。

@@ -231,11 +231,11 @@ class DetectCfg(BaseModel):
         "faster vision encoding.",
     )
     compile: bool | Literal["auto"] | None = Field(
-        default=True,
+        default="auto",
         description="torch.compile the SAM3 vision encoder and model. Default "
-        "true always enables compile for maximum steady-state throughput; "
-        "'auto' enables from the persisted compile cache state and pending "
-        "count (warm cache >=650 images, cold >=2800); false disables for "
+        "'auto' enables when there are enough pending images and the persisted "
+        "compile cache is warm (cache warm >=650 images, cold >=2800); true "
+        "always enables for maximum steady-state throughput; false disables for "
         "strict bitwise reproducibility. First shape compiles ~10-85s, cache "
         "persists under ~/.cache/assistlabel/torchinductor. Same precision "
         "settings as eager (fp32 weights, bf16 autocast, native 1008 input).",
